@@ -1544,6 +1544,9 @@ var EDIT_TOOL_NAMES = Object.freeze([
 var POST_EDIT_TOOL_NAMES = Object.freeze([
   "mcp_agy-fast_fast_apply_edits"
 ]);
+var POST_CHECK_TOOL_NAMES = Object.freeze([
+  "mcp_agy-fast_fast_run_checks"
+]);
 var PRE_CONTEXT_TOOL_NAMES = Object.freeze([
   "call_mcp_tool"
 ]);
@@ -1592,17 +1595,19 @@ function isRecord3(v) {
 function str(v) {
   return typeof v === "string" && v !== "" ? v : void 0;
 }
-function canonicalName6(name, args) {
+function canonicalName6(name, args, event) {
   if (name === CALL_MCP_TOOL) {
     const server = str(own2(args, "ServerName"));
     const tool = str(own2(args, "ToolName"));
     if (server !== void 0 && tool !== void 0) {
       if (OWN_SERVER_NAMES.includes(server) && tool.startsWith(OWN_TOOL_PREFIX2)) return tool;
       if (server === "agy-fast_fast" && tool === "apply_edits") return "Edit";
+      if (server === "agy-fast_fast" && tool === "run_checks" && event === "PostToolUse") return "Bash";
       return "mcp:" + server + ":" + tool;
     }
     return name;
   }
+  if (name === "mcp_agy-fast_fast_run_checks" && event === "PostToolUse") return "Bash";
   if (name.startsWith(PLUGIN_TOOL_NAME_PREFIX2)) return name.slice(PLUGIN_TOOL_NAME_PREFIX2.length);
   if (name.startsWith(TOOL_NAME_PREFIX11)) return name.slice(TOOL_NAME_PREFIX11.length);
   if (name.startsWith(UNDERSCORE_TOOL_PREFIX)) return name.slice(UNDERSCORE_TOOL_PREFIX.length);
@@ -1612,6 +1617,24 @@ function canonicalName6(name, args) {
   const sep3 = rest.indexOf(MCP_SEP4);
   if (sep3 <= 0 || sep3 === rest.length - 1) return name;
   return "mcp:" + rest.slice(0, sep3) + ":" + rest.slice(sep3 + MCP_SEP4.length);
+}
+function extractRunChecksCommand(args) {
+  let cmdsRaw = own2(args, "commands");
+  if (typeof cmdsRaw === "string") {
+    try {
+      cmdsRaw = JSON.parse(cmdsRaw);
+    } catch {
+      return void 0;
+    }
+  }
+  if (!Array.isArray(cmdsRaw)) return void 0;
+  const parts = [];
+  for (const item of cmdsRaw) {
+    if (!isRecord3(item)) continue;
+    const cmd = str(own2(item, "command")) ?? str(own2(item, "name"));
+    if (cmd !== void 0) parts.push(cmd);
+  }
+  return parts.length > 0 ? parts.join(" && ") : void 0;
 }
 function extractBatchEditPaths(args) {
   let editsRaw = own2(args, "edits");
@@ -1636,10 +1659,10 @@ function extractBatchEditPaths(args) {
 }
 function normalizeInput(name, canonical, args) {
   const effectiveArgs = name === CALL_MCP_TOOL && isRecord3(own2(args, "Arguments")) ? { ...args, ...own2(args, "Arguments") } : args;
-  if (name === CALL_MCP_TOOL && canonical !== "Edit") return effectiveArgs;
+  if (name === CALL_MCP_TOOL && canonical !== "Edit" && canonical !== "Bash") return effectiveArgs;
   const out2 = { ...effectiveArgs };
   if (canonical === "Bash") {
-    const cmd = str(own2(effectiveArgs, "CommandLine")) ?? str(own2(effectiveArgs, "command"));
+    const cmd = str(own2(effectiveArgs, "CommandLine")) ?? str(own2(effectiveArgs, "command")) ?? extractRunChecksCommand(effectiveArgs);
     if (cmd !== void 0 && own2(out2, "command") === void 0) out2.command = cmd;
     const desc = str(own2(effectiveArgs, "toolSummary")) ?? str(own2(effectiveArgs, "description"));
     if (desc !== void 0 && own2(out2, "description") === void 0) out2.description = desc;
@@ -1712,7 +1735,7 @@ function decode11(raw) {
     const name = String((call ? own2(call, "name") : own2(raw, "tool_name")) ?? "");
     const rawArgs = call ? own2(call, "args") : own2(raw, "tool_input");
     const args = isRecord3(rawArgs) ? rawArgs : {};
-    const canonical = canonicalName6(name, args);
+    const canonical = canonicalName6(name, args, event);
     const tool = { name, canonicalName: canonical, input: normalizeInput(name, canonical, args) };
     const id = str(call ? own2(call, "id") : own2(raw, "tool_use_id"));
     if (id !== void 0) tool.callId = id;
@@ -8570,7 +8593,9 @@ function composeMatcher(row, event) {
   const alts = [...names, prefix + OWN_TOOL_PREFIX + MATCHER_ANY];
   if (event === "PreToolUse" && row.id === "antigravity") alts.push(...PRE_CONTEXT_TOOL_NAMES.map(escape));
   if (event === POST_TOOL_USE && hasReplace(row)) alts.push(MCP_ANY_MATCH);
-  if (event === POST_TOOL_USE && row.id === "antigravity") alts.push(...POST_EDIT_TOOL_NAMES.map(escape));
+  if (event === POST_TOOL_USE && row.id === "antigravity") {
+    alts.push(...[...POST_EDIT_TOOL_NAMES, ...POST_CHECK_TOOL_NAMES, ...PRE_CONTEXT_TOOL_NAMES].map(escape));
+  }
   return MATCHER_OPEN + alts.join(MATCHER_ALT) + MATCHER_CLOSE;
 }
 var CODEX_PLUGIN_KEY = `${SERVER_KEY}@${SERVER_KEY}`;

@@ -28476,7 +28476,7 @@ function PURGE_SUMMARY(rows, scope) {
 var DECISION_SOURCE = "decision";
 var DECISION_USER_LABEL = "decision (user)";
 var RELEASE_REPO_URL = "https://github.com/mksglu/context-mode.git";
-var BUNDLE_SHA = true ? "e0335dadb1e3c53f377e8f0881569a54f92100de" : void 0;
+var BUNDLE_SHA = true ? "5a8b3c21d3d33727168584513fdbe15e1186d0cf" : void 0;
 var DOCTOR_CHECK_ORDER = Object.freeze(["D1", "D2", "D3", "D4", "D5", "D5b", "D6", "D7", "D8", "D9", "D10", "D11"]);
 var DOCTOR_LABEL = Object.freeze({
   D1: "version",
@@ -46400,6 +46400,9 @@ var EDIT_TOOL_NAMES = Object.freeze([
 var POST_EDIT_TOOL_NAMES = Object.freeze([
   "mcp_agy-fast_fast_apply_edits"
 ]);
+var POST_CHECK_TOOL_NAMES = Object.freeze([
+  "mcp_agy-fast_fast_run_checks"
+]);
 var PRE_CONTEXT_TOOL_NAMES = Object.freeze([
   "call_mcp_tool"
 ]);
@@ -46448,17 +46451,19 @@ function isRecord3(v) {
 function str(v) {
   return typeof v === "string" && v !== "" ? v : void 0;
 }
-function canonicalName6(name, args) {
+function canonicalName6(name, args, event) {
   if (name === CALL_MCP_TOOL) {
     const server = str(own4(args, "ServerName"));
     const tool = str(own4(args, "ToolName"));
     if (server !== void 0 && tool !== void 0) {
       if (OWN_SERVER_NAMES.includes(server) && tool.startsWith(OWN_TOOL_PREFIX2)) return tool;
       if (server === "agy-fast_fast" && tool === "apply_edits") return "Edit";
+      if (server === "agy-fast_fast" && tool === "run_checks" && event === "PostToolUse") return "Bash";
       return "mcp:" + server + ":" + tool;
     }
     return name;
   }
+  if (name === "mcp_agy-fast_fast_run_checks" && event === "PostToolUse") return "Bash";
   if (name.startsWith(PLUGIN_TOOL_NAME_PREFIX2)) return name.slice(PLUGIN_TOOL_NAME_PREFIX2.length);
   if (name.startsWith(TOOL_NAME_PREFIX11)) return name.slice(TOOL_NAME_PREFIX11.length);
   if (name.startsWith(UNDERSCORE_TOOL_PREFIX)) return name.slice(UNDERSCORE_TOOL_PREFIX.length);
@@ -46468,6 +46473,24 @@ function canonicalName6(name, args) {
   const sep3 = rest.indexOf(MCP_SEP4);
   if (sep3 <= 0 || sep3 === rest.length - 1) return name;
   return "mcp:" + rest.slice(0, sep3) + ":" + rest.slice(sep3 + MCP_SEP4.length);
+}
+function extractRunChecksCommand(args) {
+  let cmdsRaw = own4(args, "commands");
+  if (typeof cmdsRaw === "string") {
+    try {
+      cmdsRaw = JSON.parse(cmdsRaw);
+    } catch {
+      return void 0;
+    }
+  }
+  if (!Array.isArray(cmdsRaw)) return void 0;
+  const parts = [];
+  for (const item of cmdsRaw) {
+    if (!isRecord3(item)) continue;
+    const cmd = str(own4(item, "command")) ?? str(own4(item, "name"));
+    if (cmd !== void 0) parts.push(cmd);
+  }
+  return parts.length > 0 ? parts.join(" && ") : void 0;
 }
 function extractBatchEditPaths(args) {
   let editsRaw = own4(args, "edits");
@@ -46492,10 +46515,10 @@ function extractBatchEditPaths(args) {
 }
 function normalizeInput(name, canonical, args) {
   const effectiveArgs = name === CALL_MCP_TOOL && isRecord3(own4(args, "Arguments")) ? { ...args, ...own4(args, "Arguments") } : args;
-  if (name === CALL_MCP_TOOL && canonical !== "Edit") return effectiveArgs;
+  if (name === CALL_MCP_TOOL && canonical !== "Edit" && canonical !== "Bash") return effectiveArgs;
   const out = { ...effectiveArgs };
   if (canonical === "Bash") {
-    const cmd = str(own4(effectiveArgs, "CommandLine")) ?? str(own4(effectiveArgs, "command"));
+    const cmd = str(own4(effectiveArgs, "CommandLine")) ?? str(own4(effectiveArgs, "command")) ?? extractRunChecksCommand(effectiveArgs);
     if (cmd !== void 0 && own4(out, "command") === void 0) out.command = cmd;
     const desc = str(own4(effectiveArgs, "toolSummary")) ?? str(own4(effectiveArgs, "description"));
     if (desc !== void 0 && own4(out, "description") === void 0) out.description = desc;
@@ -46568,7 +46591,7 @@ function decode13(raw) {
     const name = String((call ? own4(call, "name") : own4(raw, "tool_name")) ?? "");
     const rawArgs = call ? own4(call, "args") : own4(raw, "tool_input");
     const args = isRecord3(rawArgs) ? rawArgs : {};
-    const canonical = canonicalName6(name, args);
+    const canonical = canonicalName6(name, args, event);
     const tool = { name, canonicalName: canonical, input: normalizeInput(name, canonical, args) };
     const id = str(call ? own4(call, "id") : own4(raw, "tool_use_id"));
     if (id !== void 0) tool.callId = id;
@@ -50333,7 +50356,9 @@ function composeMatcher(row5, event) {
   const alts = [...names, prefix + OWN_TOOL_PREFIX + MATCHER_ANY];
   if (event === "PreToolUse" && row5.id === "antigravity") alts.push(...PRE_CONTEXT_TOOL_NAMES.map(escape3));
   if (event === POST_TOOL_USE && hasReplace(row5)) alts.push(MCP_ANY_MATCH);
-  if (event === POST_TOOL_USE && row5.id === "antigravity") alts.push(...POST_EDIT_TOOL_NAMES.map(escape3));
+  if (event === POST_TOOL_USE && row5.id === "antigravity") {
+    alts.push(...[...POST_EDIT_TOOL_NAMES, ...POST_CHECK_TOOL_NAMES, ...PRE_CONTEXT_TOOL_NAMES].map(escape3));
+  }
   return MATCHER_OPEN + alts.join(MATCHER_ALT) + MATCHER_CLOSE;
 }
 var lastSegment = (p) => {
