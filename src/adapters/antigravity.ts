@@ -21,12 +21,15 @@ export const WEBFETCH_TOOL_NAMES: readonly string[] = Object.freeze(["read_url_c
 export const EDIT_TOOL_NAMES: readonly string[] = Object.freeze([
   "write_to_file", "replace_file_content", "multi_replace_file_content", "write_file", "edit_file",
 ]);
-// Companion multi-file edit MCP tools tracked on PostToolUse only (never on PreToolUse so latency stays ~0).
+// Companion multi-file edit & batch check MCP tools tracked on PostToolUse only (never on PreToolUse so latency stays ~0).
 export const POST_EDIT_TOOL_NAMES: readonly string[] = Object.freeze([
   "mcp_agy-fast_fast_apply_edits",
 ]);
-// Antigravity lazy MCP dispatcher matched on PreToolUse so lazy ctx_* tools (ctx_stats, ctx_doctor, ctx_upgrade, ctx_purge)
-// refresh antigravity-context.json with the active window's cwd/conversationId immediately before MCP execution.
+export const POST_CHECK_TOOL_NAMES: readonly string[] = Object.freeze([
+  "mcp_agy-fast_fast_run_checks",
+]);
+// Antigravity lazy MCP dispatcher matched on PreToolUse (to refresh antigravity-context.json for lazy ctx_* tools)
+// and on PostToolUse (so lazy agy-fast apply_edits / run_checks calls are journaled too).
 export const PRE_CONTEXT_TOOL_NAMES: readonly string[] = Object.freeze([
   "call_mcp_tool",
 ]);
@@ -85,17 +88,19 @@ function str(v: unknown): string | undefined {
   return typeof v === "string" && v !== "" ? v : undefined;
 }
 
-function canonicalName(name: string, args: Record<string, unknown>): string {
+function canonicalName(name: string, args: Record<string, unknown>, event: Event): string {
   if (name === CALL_MCP_TOOL) {
     const server = str(own(args, "ServerName"));
     const tool = str(own(args, "ToolName"));
     if (server !== undefined && tool !== undefined) {
       if (OWN_SERVER_NAMES.includes(server) && tool.startsWith(OWN_TOOL_PREFIX)) return tool;
       if (server === "agy-fast_fast" && tool === "apply_edits") return "Edit";
+      if (server === "agy-fast_fast" && tool === "run_checks" && event === "PostToolUse") return "Bash";
       return "mcp:" + server + ":" + tool;
     }
     return name;
   }
+  if (name === "mcp_agy-fast_fast_run_checks" && event === "PostToolUse") return "Bash";
   if (name.startsWith(PLUGIN_TOOL_NAME_PREFIX)) return name.slice(PLUGIN_TOOL_NAME_PREFIX.length);
   if (name.startsWith(TOOL_NAME_PREFIX)) return name.slice(TOOL_NAME_PREFIX.length);
   if (name.startsWith(UNDERSCORE_TOOL_PREFIX)) return name.slice(UNDERSCORE_TOOL_PREFIX.length);
@@ -105,6 +110,22 @@ function canonicalName(name: string, args: Record<string, unknown>): string {
   const sep = rest.indexOf(MCP_SEP);
   if (sep <= 0 || sep === rest.length - 1) return name;
   return "mcp:" + rest.slice(0, sep) + ":" + rest.slice(sep + MCP_SEP.length);
+}
+
+/** Extract command summary from agy-fast run_checks `{ commands: [{ name?, command }] }` (supports JSON string commands). */
+function extractRunChecksCommand(args: Record<string, unknown>): string | undefined {
+  let cmdsRaw = own(args, "commands");
+  if (typeof cmdsRaw === "string") {
+    try { cmdsRaw = JSON.parse(cmdsRaw); } catch { return undefined; }
+  }
+  if (!Array.isArray(cmdsRaw)) return undefined;
+  const parts: string[] = [];
+  for (const item of cmdsRaw) {
+    if (!isRecord(item)) continue;
+    const cmd = str(own(item, "command")) ?? str(own(item, "name"));
+    if (cmd !== undefined) parts.push(cmd);
+  }
+  return parts.length > 0 ? parts.join(" && ") : undefined;
 }
 
 /** Extract file paths from agy-fast apply_edits `{ cwd?, edits: [{ path }] }` (supports JSON string edits). */
@@ -131,10 +152,10 @@ function normalizeInput(name: string, canonical: string, args: Record<string, un
   const effectiveArgs = name === CALL_MCP_TOOL && isRecord(own(args, "Arguments"))
     ? { ...args, ...(own(args, "Arguments") as Record<string, unknown>) }
     : args;
-  if (name === CALL_MCP_TOOL && canonical !== "Edit") return effectiveArgs;
+  if (name === CALL_MCP_TOOL && canonical !== "Edit" && canonical !== "Bash") return effectiveArgs;
   const out: Record<string, unknown> = { ...effectiveArgs };
   if (canonical === "Bash") {
-    const cmd = str(own(effectiveArgs, "CommandLine")) ?? str(own(effectiveArgs, "command"));
+    const cmd = str(own(effectiveArgs, "CommandLine")) ?? str(own(effectiveArgs, "command")) ?? extractRunChecksCommand(effectiveArgs);
     if (cmd !== undefined && own(out, "command") === undefined) out.command = cmd;
     const desc = str(own(effectiveArgs, "toolSummary")) ?? str(own(effectiveArgs, "description"));
     if (desc !== undefined && own(out, "description") === undefined) out.description = desc;
@@ -210,7 +231,7 @@ export function decode(raw: unknown): CanonicalHookEvent {
     const name = String((call ? own(call, "name") : own(raw, "tool_name")) ?? "");
     const rawArgs = call ? own(call, "args") : own(raw, "tool_input");
     const args = isRecord(rawArgs) ? rawArgs : {};
-    const canonical = canonicalName(name, args);
+    const canonical = canonicalName(name, args, event);
     const tool: ToolCall = { name, canonicalName: canonical, input: normalizeInput(name, canonical, args) };
     const id = str(call ? own(call, "id") : own(raw, "tool_use_id"));
     if (id !== undefined) tool.callId = id;

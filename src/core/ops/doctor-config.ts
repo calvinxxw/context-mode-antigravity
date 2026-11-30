@@ -17,6 +17,7 @@ import {
 } from "../contracts/constants.ts";
 import {
   PLUGIN_TOOL_NAME_PREFIX as ANTIGRAVITY_PLUGIN_TOOL_PREFIX,
+  POST_CHECK_TOOL_NAMES as ANTIGRAVITY_POST_CHECK_TOOLS,
   POST_EDIT_TOOL_NAMES as ANTIGRAVITY_POST_EDIT_TOOLS,
   PRE_CONTEXT_TOOL_NAMES as ANTIGRAVITY_PRE_CONTEXT_TOOLS,
 } from "../../adapters/antigravity.ts";
@@ -67,7 +68,9 @@ export function composeMatcher(row: AdapterRow, event?: string): string {
   const alts = [...names, prefix + OWN_TOOL_PREFIX + MATCHER_ANY];
   if (event === "PreToolUse" && row.id === "antigravity") alts.push(...ANTIGRAVITY_PRE_CONTEXT_TOOLS.map(escape));
   if (event === POST_TOOL_USE && hasReplace(row)) alts.push(MCP_ANY_MATCH); // D-M2-MCP-1
-  if (event === POST_TOOL_USE && row.id === "antigravity") alts.push(...ANTIGRAVITY_POST_EDIT_TOOLS.map(escape));
+  if (event === POST_TOOL_USE && row.id === "antigravity") {
+    alts.push(...[...ANTIGRAVITY_POST_EDIT_TOOLS, ...ANTIGRAVITY_POST_CHECK_TOOLS, ...ANTIGRAVITY_PRE_CONTEXT_TOOLS].map(escape));
+  }
   return MATCHER_OPEN + alts.join(MATCHER_ALT) + MATCHER_CLOSE;
 }
 

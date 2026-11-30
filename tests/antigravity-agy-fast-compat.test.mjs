@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { buildMatcher } from "../build/manifests.ts";
-import { decode, POST_EDIT_TOOL_NAMES, PRE_CONTEXT_TOOL_NAMES } from "../src/adapters/antigravity.ts";
+import { decode, POST_CHECK_TOOL_NAMES, POST_EDIT_TOOL_NAMES, PRE_CONTEXT_TOOL_NAMES } from "../src/adapters/antigravity.ts";
 import { getAdapter } from "../src/adapters/table.ts";
 import { ANTIGRAVITY_EXEC_TIMEOUT_MS } from "../src/core/contracts/constants.ts";
 import { handleHook } from "../src/core/hooks/dispatch.ts";
@@ -32,9 +32,13 @@ describe("Antigravity × agy-fast compatibility patches", () => {
 
     assert.equal(preBuild, preDoctor);
     assert.equal(postBuild, postDoctor);
-    for (const toolName of POST_EDIT_TOOL_NAMES) {
+    for (const toolName of [...POST_EDIT_TOOL_NAMES, ...POST_CHECK_TOOL_NAMES]) {
       assert.equal(new RegExp(preBuild).test(toolName), false, `PreToolUse must skip ${toolName}`);
       assert.equal(new RegExp(postBuild).test(toolName), true, `PostToolUse must track ${toolName}`);
+    }
+    for (const toolName of PRE_CONTEXT_TOOL_NAMES) {
+      assert.equal(new RegExp(preBuild).test(toolName), true, `PreToolUse must match ${toolName}`);
+      assert.equal(new RegExp(postBuild).test(toolName), true, `PostToolUse must match ${toolName}`);
     }
   });
 
@@ -299,5 +303,108 @@ describe("Antigravity × agy-fast compatibility patches", () => {
     writeAntigravityContext(env, { cwd: workB, sessionId: "sess-window-B-2", isOwnToolCall: true });
     assert.equal(readAntigravityContext(env, [], { preferCwd: workA })?.sessionId, "sess-window-A");
     assert.equal(readAntigravityContext(env, [])?.sessionId, "sess-window-B-2");
+  });
+
+  test("Patch D: PostToolUse journals agy-fast run_checks (cmd & toolerr) and lazy call_mcp_tool without blocking PreToolUse", async (t) => {
+    const work = tmp(t);
+    const dataDir = tmp(t);
+    const env = { ...process.env, CONTEXT_MODE_DATA_DIR: dataDir };
+    const agyRow = getAdapter("antigravity");
+    const sessionId = "agy-run-checks-lazy-session";
+
+    // PreToolUse must NEVER deny lazy agy-fast run_checks even if a command contains curl/mvn
+    const preLazyCheck = decode({
+      hookEventName: "PreToolUse",
+      conversationId: sessionId,
+      cwd: work,
+      toolCall: {
+        name: "call_mcp_tool",
+        args: {
+          ServerName: "agy-fast_fast",
+          ToolName: "run_checks",
+          Arguments: { commands: [{ name: "api", command: "curl https://example.com" }] },
+        },
+      },
+    });
+    assert.equal(preLazyCheck.tool?.canonicalName, "mcp:agy-fast_fast:run_checks");
+    assert.equal(decide(preLazyCheck, agyRow, [], work).kind, "allow");
+
+    // PostToolUse decode maps eager and lazy run_checks to Bash with extracted command summary
+    const postEagerCheck = decode({
+      hookEventName: "PostToolUse",
+      conversationId: sessionId,
+      cwd: work,
+      toolCall: {
+        name: "mcp_agy-fast_fast_run_checks",
+        args: { commands: [{ name: "tc", command: "npm run typecheck" }, { name: "ut", command: "npm test" }] },
+      },
+    });
+    assert.equal(postEagerCheck.tool?.canonicalName, "Bash");
+    assert.equal(postEagerCheck.tool?.input.command, "npm run typecheck && npm test");
+
+    // 1. Eager run_checks success -> kind "cmd"
+    await handleHook("antigravity", {
+      hookEventName: "PostToolUse",
+      conversationId: sessionId,
+      cwd: work,
+      toolCall: {
+        name: "mcp_agy-fast_fast_run_checks",
+        args: { commands: [{ command: "dotnet build" }] },
+      },
+    }, env);
+
+    // 2. Eager run_checks failure -> kind "toolerr" (captured for ctx_resume open errors)
+    await handleHook("antigravity", {
+      hookEventName: "PostToolUse",
+      conversationId: sessionId,
+      cwd: work,
+      toolCall: {
+        name: "mcp_agy-fast_fast_run_checks",
+        args: { commands: [{ command: "dotnet test" }] },
+      },
+      error: "Exit code 1: 2 tests failed",
+    }, env);
+
+    // 3. Lazy call_mcp_tool(agy-fast_fast, apply_edits) -> kind "edit"
+    await handleHook("antigravity", {
+      hookEventName: "PostToolUse",
+      conversationId: sessionId,
+      cwd: work,
+      toolCall: {
+        name: "call_mcp_tool",
+        args: {
+          ServerName: "agy-fast_fast",
+          ToolName: "apply_edits",
+          Arguments: { cwd: work, edits: [{ path: "lazy.ts", hunks: [] }] },
+        },
+      },
+    }, env);
+
+    // 4. Clean unrelated lazy call_mcp_tool (Playwright) -> NOT journaled
+    await handleHook("antigravity", {
+      hookEventName: "PostToolUse",
+      conversationId: sessionId,
+      cwd: work,
+      toolCall: {
+        name: "call_mcp_tool",
+        args: { ServerName: "playwright", ToolName: "browser_navigate", Arguments: { url: "https://example.com" } },
+      },
+    }, env);
+
+    const project = resolveProject("antigravity", { env, cwd: work, argv: [] });
+    let events = [];
+    for (let i = 0; i < 20; i++) {
+      const db = await openDb(project);
+      try {
+        events = readSessionEvents(db, sessionId);
+      } finally {
+        closeDb(db);
+      }
+      if (events.length >= 3) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    const kinds = events.map((e) => `${e.kind}:${e.tool}`).sort();
+    assert.deepEqual(kinds, ["cmd:Bash", "edit:Edit", "toolerr:Bash"]);
+    assert.equal(events.find((e) => e.kind === "edit")?.path, path.resolve(work, "lazy.ts"));
   });
 });
