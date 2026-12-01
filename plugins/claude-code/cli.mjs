@@ -2702,7 +2702,7 @@ var ESC2 = "\x1B";
 var CSI2 = `${ESC2}[`;
 var cursor = {
   to(x2, y) {
-    if (!y)
+    if (y === void 0)
       return `${CSI2}${x2 + 1}G`;
     return `${CSI2}${y + 1};${x2 + 1}H`;
   },
@@ -2718,10 +2718,10 @@ var cursor = {
       ret += `${CSI2}${y}B`;
     return ret;
   },
-  up: (count = 1) => `${CSI2}${count}A`,
-  down: (count = 1) => `${CSI2}${count}B`,
-  forward: (count = 1) => `${CSI2}${count}C`,
-  backward: (count = 1) => `${CSI2}${count}D`,
+  up: (count = 1) => count === 0 ? "" : `${CSI2}${count}A`,
+  down: (count = 1) => count === 0 ? "" : `${CSI2}${count}B`,
+  forward: (count = 1) => count === 0 ? "" : `${CSI2}${count}C`,
+  backward: (count = 1) => count === 0 ? "" : `${CSI2}${count}D`,
   nextLine: (count = 1) => `${CSI2}E`.repeat(count),
   prevLine: (count = 1) => `${CSI2}F`.repeat(count),
   left: `${CSI2}G`,
