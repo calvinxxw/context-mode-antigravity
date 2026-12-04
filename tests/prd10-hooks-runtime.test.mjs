@@ -25,7 +25,7 @@ import { generateManifests } from "../build/manifests.ts";
 import { resolveProject } from "../src/core/project/resolve.ts";
 import { decide } from "../src/core/policy/decide.ts";
 import { decode as copilotDecode } from "../src/adapters/copilot-cli.ts";
-import { READ_DENY_MESSAGE } from "../src/core/policy/read-deny.ts";
+import { ANTIGRAVITY_READ_DENY_MESSAGE, READ_DENY_MESSAGE } from "../src/core/policy/read-deny.ts";
 import { pathToFileURL } from "node:url";
 import { shouldHint } from "../src/core/hooks/throttle.ts";
 import { renderState } from "../src/core/compaction/render.ts";
@@ -3319,7 +3319,10 @@ describe("PRD-v2 section 10: host tool names in hook output", () => {
       for (const row of ADAPTERS) {
         const d = decide(ev(row, dir, "Read", "Read", { file_path: big }), row, []);
         assert.equal(d.kind, "deny", row.id);
-        assert.equal(d.reason, READ_DENY_MESSAGE(big, 300 * 1024, row.toolNamePrefix), row.id);
+        const want = row.id === "antigravity"
+          ? ANTIGRAVITY_READ_DENY_MESSAGE(big, 300 * 1024, row.toolNamePrefix)
+          : READ_DENY_MESSAGE(big, 300 * 1024, row.toolNamePrefix);
+        assert.equal(d.reason, want, row.id);
         assert.ok(d.reason.includes(row.toolNamePrefix + "ctx_execute("), row.id + ": " + d.reason);
         assert.ok(allPrefixed(d.reason, row.toolNamePrefix), row.id + ": " + d.reason);
       }

@@ -6,7 +6,7 @@
 const { statSync } = process.getBuiltinModule("node:fs") as typeof import("node:fs");
 import { resolve } from "node:path";
 import {
-  BUILD_COMMANDS, CURL_COMMANDS, CURL_DUMP_HEADER_FLAG, CURL_SILENT_FLAGS, CURL_VERBOSE_FLAGS,
+  ANTIGRAVITY_READ_CAP, BUILD_COMMANDS, CURL_COMMANDS, CURL_DUMP_HEADER_FLAG, CURL_SILENT_FLAGS, CURL_VERBOSE_FLAGS,
   DENY_EXEC_TOOL, DENY_INTENT_DEFAULT, DENY_PREFIX, DENY_RUN_HERE_LINE, DENY_TOOL_LABEL, DENY_WEBFETCH_JOIN,
   DENY_WEBFETCH_TOOLS, DENY_WHAT, DENY_WHAT_SUFFIX, DUMP_COUNT_COMMANDS, DUMP_COUNT_FLAGS, FETCH_CALL, FETCH_QUOTES,
   HTTP_SCHEME, INLINE_HTTP_CALLS, JQ_COMMAND, JQ_WHITELIST, LOOPBACK_HOSTS, NEVER_DENY_HOSTS,
@@ -21,7 +21,7 @@ import { psDumpFiles } from "./powershell.ts";
 import { isSubagentCall } from "./subagent.ts";
 import { unwrap } from "./unwrap.ts";
 import { denyPatternFromAny, matchesAnyDenyPattern } from "./user-deny.ts";
-import { READ_DENY_MESSAGE, READ_DENY_RANGE_MESSAGE } from "./read-deny.ts";
+import { ANTIGRAVITY_READ_DENY_MESSAGE, READ_DENY_MESSAGE, READ_DENY_RANGE_MESSAGE } from "./read-deny.ts";
 import { isOwnFile } from "./own-file.ts";
 import { isInsideAny } from "../project/contain.ts";
 import { isMediaRead } from "./read-media.ts";
@@ -317,12 +317,20 @@ function fileSize(abs: string): number {
   }
 }
 
+function readCapFor(agent: CanonicalHookEvent["agent"]): number {
+  return agent === "antigravity" ? ANTIGRAVITY_READ_CAP : OUTPUT_CAP;
+}
+
 /** D-R48-OWN-FILE-1 (#1326): the agent's own skill and rule files pass whole. D-R48-DENY-ROUTE-1 (#1326): the deny names
  *  ctx_execute(file=) only for a path ctx_execute can open (inside `root`); any other path gets the ranged-read route. */
-function bigDeny(ev: CanonicalHookEvent, row: AdapterRow, cwd: string, p: string, size: number, root: DenyRoot): Decision | null {
+function bigDeny(ev: CanonicalHookEvent, row: AdapterRow, cwd: string, p: string, size: number, root: DenyRoot, cap = OUTPUT_CAP): Decision | null {
   const abs = resolve(cwd, p);
-  if (size <= OUTPUT_CAP || isOwnFile(ev.agent, cwd, p)) return null;
-  return deny(executeCanOpen(root, abs) ? READ_DENY_MESSAGE(abs, size, row.toolNamePrefix) : READ_DENY_RANGE_MESSAGE(abs, size));
+  if (size <= cap || isOwnFile(ev.agent, cwd, p)) return null;
+  if (!executeCanOpen(root, abs)) return deny(READ_DENY_RANGE_MESSAGE(abs, size));
+  const msg = ev.agent === "antigravity" && cap === ANTIGRAVITY_READ_CAP
+    ? ANTIGRAVITY_READ_DENY_MESSAGE(abs, size, row.toolNamePrefix)
+    : READ_DENY_MESSAGE(abs, size, row.toolNamePrefix);
+  return deny(msg);
 }
 
 /** True when ctx_execute(file=abs) passes its containment check. A failed git lookup counts as outside: the ranged
@@ -339,12 +347,13 @@ function executeCanOpen(root: DenyRoot, abs: string): boolean {
 
 function read(ev: CanonicalHookEvent, row: AdapterRow, input: Record<string, unknown>, root: DenyRoot): Decision {
   if (!present(input.offset) && !present(input.limit)) {
+    const cap = readCapFor(ev.agent);
     for (const p of readPaths(input)) {
       const abs = resolve(ev.cwd, p);
       const size = fileSize(abs);
       // D-R47-READ-MEDIA-1 (#1321, #1324): an image or PDF the host shows as a block costs no text bytes.
-      if (size > OUTPUT_CAP && !isMediaRead(ev.agent, abs)) {
-        const d = bigDeny(ev, row, ev.cwd, p, size, root);
+      if (size > cap && !isMediaRead(ev.agent, abs)) {
+        const d = bigDeny(ev, row, ev.cwd, p, size, root, cap);
         if (d !== null) return d;
       }
     }

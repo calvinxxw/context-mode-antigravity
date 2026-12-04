@@ -154,6 +154,7 @@ var DECAY_X1000 = Object.freeze([
 ]);
 var SOURCE_HANDLE_MAX_DIGITS = 10;
 var EXEC_TIMEOUT_MS = 6e5;
+var ANTIGRAVITY_READ_CAP = 46080;
 var KILL_GRACE_MS = 1e3;
 var PIPE_EOF_GRACE_MS = 250;
 var PIPE_DRAIN_MAX_MS = 2e3;
@@ -5869,6 +5870,9 @@ function READ_DENY_MESSAGE(path3, size, prefix = "") {
 function READ_DENY_RANGE_MESSAGE(path3, size) {
   return READ_DENY_RANGE_TEMPLATE.split(SIZE).join(String(size)).split(PATH).join(path3);
 }
+function ANTIGRAVITY_READ_DENY_MESSAGE(path3, size, prefix = "") {
+  return READ_DENY_MESSAGE(path3, size, prefix) + " Or read in ranges with StartLine/EndLine (use quick_outline first for code).";
+}
 
 // src/core/policy/own-file.ts
 import { extname, join as join5, resolve as resolve5 } from "node:path";
@@ -6218,10 +6222,15 @@ function fileSize(abs) {
     return -1;
   }
 }
-function bigDeny(ev, row, cwd, p, size, root) {
+function readCapFor(agent) {
+  return agent === "antigravity" ? ANTIGRAVITY_READ_CAP : OUTPUT_CAP;
+}
+function bigDeny(ev, row, cwd, p, size, root, cap = OUTPUT_CAP) {
   const abs = resolve6(cwd, p);
-  if (size <= OUTPUT_CAP || isOwnFile(ev.agent, cwd, p)) return null;
-  return deny(executeCanOpen(root, abs) ? READ_DENY_MESSAGE(abs, size, row.toolNamePrefix) : READ_DENY_RANGE_MESSAGE(abs, size));
+  if (size <= cap || isOwnFile(ev.agent, cwd, p)) return null;
+  if (!executeCanOpen(root, abs)) return deny(READ_DENY_RANGE_MESSAGE(abs, size));
+  const msg = ev.agent === "antigravity" && cap === ANTIGRAVITY_READ_CAP ? ANTIGRAVITY_READ_DENY_MESSAGE(abs, size, row.toolNamePrefix) : READ_DENY_MESSAGE(abs, size, row.toolNamePrefix);
+  return deny(msg);
 }
 function executeCanOpen(root, abs) {
   if (typeof root === "string") return isInsideAny([root], abs);
@@ -6234,11 +6243,12 @@ function executeCanOpen(root, abs) {
 }
 function read(ev, row, input, root) {
   if (!present(input.offset) && !present(input.limit)) {
+    const cap = readCapFor(ev.agent);
     for (const p of readPaths(input)) {
       const abs = resolve6(ev.cwd, p);
       const size = fileSize(abs);
-      if (size > OUTPUT_CAP && !isMediaRead(ev.agent, abs)) {
-        const d = bigDeny(ev, row, ev.cwd, p, size, root);
+      if (size > cap && !isMediaRead(ev.agent, abs)) {
+        const d = bigDeny(ev, row, ev.cwd, p, size, root, cap);
         if (d !== null) return d;
       }
     }

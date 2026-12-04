@@ -19,3 +19,8 @@ export function READ_DENY_MESSAGE(path: string, size: number | string, prefix = 
 export function READ_DENY_RANGE_MESSAGE(path: string, size: number | string): string {
   return READ_DENY_RANGE_TEMPLATE.split(SIZE).join(String(size)).split(PATH).join(path);
 }
+
+/** Antigravity read_file deny (>46 KB): preserves ctx_execute guidance and adds StartLine/EndLine + quick_outline route. */
+export function ANTIGRAVITY_READ_DENY_MESSAGE(path: string, size: number | string, prefix = ""): string {
+  return READ_DENY_MESSAGE(path, size, prefix) + " Or read in ranges with StartLine/EndLine (use quick_outline first for code).";
+}

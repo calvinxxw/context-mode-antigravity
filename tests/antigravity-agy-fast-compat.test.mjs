@@ -1,12 +1,12 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { buildMatcher } from "../build/manifests.ts";
 import { decode, POST_CHECK_TOOL_NAMES, POST_EDIT_TOOL_NAMES, PRE_CONTEXT_TOOL_NAMES } from "../src/adapters/antigravity.ts";
 import { getAdapter } from "../src/adapters/table.ts";
-import { ANTIGRAVITY_EXEC_TIMEOUT_MS } from "../src/core/contracts/constants.ts";
+import { ANTIGRAVITY_EXEC_TIMEOUT_MS, ANTIGRAVITY_READ_CAP, OUTPUT_CAP } from "../src/core/contracts/constants.ts";
 import { handleHook } from "../src/core/hooks/dispatch.ts";
 import { readSessionEvents } from "../src/core/journal/read.ts";
 import { composeMatcher } from "../src/core/ops/doctor-config.ts";
@@ -406,5 +406,72 @@ describe("Antigravity × agy-fast compatibility patches", () => {
     const kinds = events.map((e) => `${e.kind}:${e.tool}`).sort();
     assert.deepEqual(kinds, ["cmd:Bash", "edit:Edit", "toolerr:Bash"]);
     assert.equal(events.find((e) => e.kind === "edit")?.path, path.resolve(work, "lazy.ts"));
+  });
+
+  test("Patch E: Antigravity unranged read_file allows up to 46 KB (aligned with agy-fast) and guides ranged/quick_outline over 46 KB", (t) => {
+    assert.equal(ANTIGRAVITY_READ_CAP, 46080);
+    assert.equal(OUTPUT_CAP, 16384);
+    const work = tmp(t);
+    const agyRow = getAdapter("antigravity");
+    const codexRow = getAdapter("codex");
+
+    const medium = path.join(work, "medium.ts");
+    writeFileSync(medium, "a".repeat(25_000));
+    const atCap = path.join(work, "at-cap.ts");
+    writeFileSync(atCap, "b".repeat(ANTIGRAVITY_READ_CAP));
+    const huge = path.join(work, "huge.ts");
+    writeFileSync(huge, "c".repeat(ANTIGRAVITY_READ_CAP + 1));
+
+    // Antigravity allows 16 KB..46 KB unranged read_file
+    assert.equal(decide(decode({
+      hookEventName: "PreToolUse",
+      conversationId: "c-read",
+      cwd: work,
+      toolCall: { name: "read_file", args: { Path: medium } },
+    }), agyRow, [], work).kind, "allow");
+
+    assert.equal(decide(decode({
+      hookEventName: "PreToolUse",
+      conversationId: "c-read",
+      cwd: work,
+      toolCall: { name: "read_file", args: { Path: atCap } },
+    }), agyRow, [], work).kind, "allow");
+
+    // Antigravity denies >46 KB unranged read_file with both ctx_execute and StartLine/EndLine + quick_outline guidance
+    const hugeDecision = decide(decode({
+      hookEventName: "PreToolUse",
+      conversationId: "c-read",
+      cwd: work,
+      toolCall: { name: "read_file", args: { Path: huge } },
+    }), agyRow, [], work);
+    assert.equal(hugeDecision.kind, "deny");
+    assert.ok(hugeDecision.reason.includes("ctx_execute("), hugeDecision.reason);
+    assert.ok(hugeDecision.reason.includes("StartLine/EndLine"), hugeDecision.reason);
+    assert.ok(hugeDecision.reason.includes("quick_outline"), hugeDecision.reason);
+
+    // Ranged read_file over 46 KB stays allowed
+    assert.equal(decide(decode({
+      hookEventName: "PreToolUse",
+      conversationId: "c-read",
+      cwd: work,
+      toolCall: { name: "read_file", args: { Path: huge, StartLine: 1, EndLine: 200 } },
+    }), agyRow, [], work).kind, "allow");
+
+    // Shell cat of a 25 KB file stays denied at OUTPUT_CAP (16 KB) even on Antigravity
+    assert.equal(decide(decode({
+      hookEventName: "PreToolUse",
+      conversationId: "c-read",
+      cwd: work,
+      toolCall: { name: "run_command", args: { CommandLine: `cat "${medium}"` } },
+    }), agyRow, [], work).kind, "deny");
+
+    // Non-Antigravity hosts keep strict 16 KB Read cap
+    assert.equal(decide({
+      event: "PreToolUse",
+      agent: "codex",
+      sessionId: "c-codex",
+      cwd: work,
+      tool: { name: "Read", canonicalName: "Read", input: { file_path: medium } },
+    }, codexRow, [], work).kind, "deny");
   });
 });
