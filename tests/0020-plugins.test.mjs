@@ -437,6 +437,41 @@ describe("ADR-0020 plugins", () => {
       await hooks.event({ event: {} });
     });
 
+    test("[D-1447-OC2-LOC-1] OpenCode 2 serve: one session.step.ended event lands only in the project DB of the location that owns the session (#1447)", async () => {
+      // `opencode serve --service` loads the plugin once per location; ctx.event.subscribe is the host's global bus, so
+      // every instance sees every session's step event. Red run (main 285ae98b): S1's cost row landed in both project DBs.
+      const repo2 = join(root, "repo2");
+      mkdirSync(repo2);
+      execFileSync("git", ["init", "-q", repo2]);
+      const bus = [];
+      const ctxAt = (directory) => {
+        const hooks = { tool: {}, session: {} };
+        const ctx = {
+          location: { directory },
+          tool: { hook: async (n, cb) => { hooks.tool[n] = cb; return {}; }, transform: async () => ({}), list: async () => [] },
+          session: { hook: async (n, cb) => { hooks.session[n] = cb; return {}; } },
+          event: { subscribe: (o) => ({ async *[Symbol.asyncIterator]() {
+            const q = []; let wake;
+            bus.push((e) => { q.push(e); wake?.(); });
+            while (!o.signal.aborted) { if (q.length) yield q.shift(); else await new Promise((r) => { wake = r; o.signal.addEventListener("abort", r, { once: true }); }); }
+          } }) },
+        };
+        return { ctx, hooks };
+      };
+      const a = ctxAt(repo);
+      const b = ctxAt(repo2);
+      const disposeA = await opencodePlugin.default.setup(a.ctx);
+      const disposeB = await opencodePlugin.default.setup(b.ctx);
+      const sid = "s-1447-owner";
+      await a.hooks.session.prompt({ sessionID: sid, prompt: { text: "hello" } });
+      for (const push of bus) push({ data: { sessionID: sid } });
+      await sleep(300);
+      disposeA(); disposeB();
+      const rowsAt = async (dir) => readSessionEvents(await openDb(resolveProject("opencode", { env: process.env, argv: [], cwd: dir })), sid, "cost");
+      assert.equal((await rowsAt(repo)).length, 1, "the owning location keeps its one cost row");
+      assert.equal((await rowsAt(repo2)).length, 0, "an unrelated location's project DB gets no row for this session");
+    });
+
     test("registered ctx_stats executes in process without an MCP child (#574 smoke)", async () => {
       const { registered } = await load();
       const out = await registered.get("ctx_stats").execute({}, { sessionID: "s-stats" });
@@ -512,10 +547,12 @@ describe("ADR-0020 plugins", () => {
       };
     }
 
-    test("#534/#809 pi-help-skip-bootstrap: loading the extension registers no tool and runs no hook", () => {
+    // #1435 (D-1435-PI-LOAD-1): the in-process tools register at load; no child process exists (next test), so
+    // `pi --help` still starts nothing and runs no hook.
+    test("#534/#809 pi-help-skip-bootstrap: loading the extension registers the in-process tools and runs no hook", () => {
       const pi = mockPi();
       piExtension(pi);
-      assert.deepEqual(pi.registered, []);
+      assert.equal(pi.registered.length, 9);
       assert.ok(pi.handlers.before_agent_start?.length >= 1, "bootstrap is bound to before_agent_start");
     });
 
@@ -631,8 +668,10 @@ describe("ADR-0020 plugins", () => {
       assert.equal(tools.size, 9);
       for (const [name, t] of tools) {
         assert.equal(t.loadMode, "essential", name);
-        const { loadMode, execute, ...rest } = t;
+        // D-1438-CORRECTED-CALL-1: prepareArguments runs before Pi's own schema check so a bad call gets checkCall's line.
+        const { loadMode, execute, prepareArguments, ...rest } = t;
         assert.equal(typeof execute, "function", name);
+        assert.equal(typeof prepareArguments, "function", name);
         assert.deepEqual(Object.keys(rest), ["name", "label", "description", "parameters"], name);
         assert.equal(rest.label, name);
         assert.equal(typeof rest.description, "string");
@@ -679,8 +718,9 @@ describe("ADR-0020 plugins", () => {
     });
 
     test("before_agent_start: a registerTool failure is retried on the next turn (#1098)", async () => {
-      const { pi, handlers, tools } = fakePi({ failRegister: { n: 1 } });
+      const { pi, handlers, tools } = fakePi({ failRegister: { n: 2 } }); // #1435: load and turn 1 both fail
       piExtension(pi);
+      assert.equal(tools.size, 0, "the load registration failed");
       await handlers.get("before_agent_start")({ systemPrompt: "" }, ctxFor("s3"));
       assert.equal(tools.size, 0);
       await handlers.get("before_agent_start")({ systemPrompt: "" }, ctxFor("s3"));
@@ -865,6 +905,36 @@ describe("ADR-0020 plugins", () => {
       const toolResult = await start("pi-1352-d", () => ({ contextMode: { excludeTools: ["fetch_content"] } }));
       assert.equal(await toolResult(resultEvent("fetch_content", "d1", { isError: true })), undefined);
       assert.equal((await rowsOf("pi-1352-d", "toolerr")).length, 1, "the error row is written");
+    });
+
+    test("[#1439] the stub names the ordered read, and that exact call gives the output back from byte 0 with its responseId", async () => {
+      // #1439: the pointer named only the ranked call; with prompt words (D-HA-GEMINI-HINT-1) that call returns ranked
+      // hits, so a responseId at the head of a fetch_content text was gone. ADR-0027 FR2: the stub names the exact way back.
+      const handlers = new Map();
+      const tools = new Map();
+      const pi = { on: (n, f) => handlers.set(n, f), registerTool: (t) => tools.set(t.name, t) };
+      piExtension(pi);
+      const ctx = { cwd: repo, sessionManager: { getSessionId: () => "pi-1439-a" } };
+      await handlers.get("before_agent_start")({ systemPrompt: "" }, ctx);
+      await handlers.get("input")?.({ text: "quote the install template verbatim" }, ctx);
+      const body = Array.from({ length: 300 }, (_, i) => "Para " + i + ": install template step " + i + " with words.\n").join("");
+      const text = "Response ID: rsp_HEAD01\n\n" + body;
+      const out = await handlers.get("tool_result")({
+        toolName: "fetch_content", toolCallId: "e1", input: { url: "https://example.invalid/e1" },
+        content: [{ type: "text", text }], details: {}, isError: false,
+      }, ctx);
+      const stub = out.content[0].text;
+      assert.ok(Buffer.byteLength(stub) < Buffer.byteLength(text) / 2, "the content is replaced");
+      // D-1439-ORDERED-HANDLE-1: the handle line names the ranked call, then the same call with queries:[""] for the ordered read.
+      const head = ', source:"';
+      const at = stub.indexOf(head);
+      assert.ok(at >= 0 && stub.endsWith('; queries:[""] is in order.'), "the stub names the ordered read: " + stub);
+      const source = stub.slice(at + head.length, stub.indexOf('"', at + head.length));
+      const r = await tools.get("ctx_search").execute("e2", { queries: [""], source }, undefined, undefined, ctx);
+      const back = r.content.map((c) => c.text).join("");
+      const id = back.indexOf("Response ID: rsp_HEAD01");
+      assert.ok(id >= 0, "the ordered read returns the responseId line");
+      assert.ok(id < back.indexOf("Para 0:") && back.indexOf("Para 0:") < back.indexOf("Para 1:"), "in order, from byte 0");
     });
   });
 
@@ -1113,8 +1183,10 @@ describe("ADR-0020 plugins", () => {
       }
     });
 
-    test("[T11] the OMP entry registers the 9 tools at load; the Pi entry in the first before_agent_start", async () => {
-      for (const [agent, atLoad] of [["omp", 9], ["pi", 0]]) {
+    // #1435: Pi entry registers at load too (Pi loader: "registerTool() is valid during extension load"), so a host
+    // that builds call 1's tool list before before_agent_start still sees the 9 tools. Call-1 bytes stay the same.
+    test("[T11] the OMP and Pi entries register the 9 tools at load; before_agent_start adds none twice", async () => {
+      for (const [agent, atLoad] of [["omp", 9], ["pi", 9]]) {
         const names = [];
         const handlers = new Map();
         piEntry.hostExtension({ on: (name, fn) => handlers.set(name, fn), registerTool: (t) => names.push(t.name) }, agent);
@@ -1127,7 +1199,7 @@ describe("ADR-0020 plugins", () => {
       }
       const names = [];
       piExtension({ on() {}, registerTool: (t) => names.push(t.name) });
-      assert.equal(names.length, 0, "the Pi default export registers nothing at load");
+      assert.equal(names.length, 9, "the Pi default export registers the 9 tools at load (#1435)");
     });
 
     test("[T12] two prompts: turns 1 and 2 on both entries, also with the same prompt text", async () => {

@@ -5,7 +5,7 @@ import { describe, test } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import ts from "typescript";
@@ -352,6 +352,43 @@ rl.on("line", (l) => {
     assert.equal(res.exitCode, 1);
     assert.match(res.error, /lock/);
     assert.equal(readFileSync(codexToml, "utf8"), CODEX_V1);
+  });
+
+  // #1429: a lock names its holder (pid, runId, age) so the user can tell a live run from a left-over lock.
+  test("[#1429] setup: a held lock error names the holder pid, its runId and its age", async (t) => {
+    const s = sandbox(t);
+    put(path.join(s.home, ".context-mode", LOCK_FILE), JSON.stringify({ pid: process.pid, runId: "other", startedAt: Date.now() - 5_000 }));
+    put(path.join(s.home, ".codex", "config.toml"), CODEX_V1);
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"], runId: "r" });
+    assert.equal(res.exitCode, 1);
+    assert.ok(res.error.includes(`pid ${process.pid}`), res.error);
+    assert.ok(res.error.includes("other"), `names the holder runId: ${res.error}`);
+    assert.match(res.error, /\b[0-9]+ ?s\b/, `names the lock age: ${res.error}`);
+  });
+
+  // #1429: a live pid is not proof of a live setup run (pid reused after kill -9 or a closed terminal, pid 1).
+  // A lock older than any setup run is left over: the next run takes it over (ADR-0019: "the next run sees the lock,
+  // finishes or rolls back"), it does not refuse forever.
+  test("[#1429] setup: a lock older than a setup run is taken over, even when its pid is alive", async (t) => {
+    const s = sandbox(t);
+    const lock = put(path.join(s.home, ".context-mode", LOCK_FILE), JSON.stringify({ pid: process.pid, runId: "old", startedAt: Date.now() - 3_600_000 }));
+    const codexToml = put(path.join(s.home, ".codex", "config.toml"), CODEX_V1);
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"], runId: "r" });
+    assert.equal(res.error, undefined, res.error);
+    assert.equal(res.exitCode, 0, JSON.stringify(res, null, 2));
+    assert.notEqual(readFileSync(codexToml, "utf8"), CODEX_V1, "setup applied");
+    assert.equal(existsSync(lock), false, "lock released");
+  });
+
+  test("[#1429] setup: a 2.2.4 lock ({pid, runId}, no start time) older than a setup run is taken over (age from the file)", async (t) => {
+    const s = sandbox(t);
+    const lock = put(path.join(s.home, ".context-mode", LOCK_FILE), JSON.stringify({ pid: process.pid, runId: "old" }));
+    const hourAgo = new Date(Date.now() - 3_600_000);
+    utimesSync(lock, hourAgo, hourAgo);
+    put(path.join(s.home, ".codex", "config.toml"), CODEX_V1);
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"], runId: "r" });
+    assert.equal(res.error, undefined, res.error);
+    assert.equal(res.exitCode, 0, JSON.stringify(res, null, 2));
   });
 
   test("setup: a failed verify rolls that agent back byte for byte", async (t) => {
@@ -1004,6 +1041,41 @@ exit 127`);
     });
   }
 
+  // D-COPILOT-PRIVATE-DIR-1 (#1432): Copilot CLI refuses a storage dir that group or others can write ("The storage
+  // directory is writable by group or other users ..."), and makes ~/.copilot itself with mode 700. The VS Code hook file
+  // and the shared skills dir live under ~/.copilot (ADR-0020), so setup makes that dir the same private way, under any
+  // umask. A dir that is already open to group or others is named with its one fix, from its mode bits.
+  test("setup: under umask 002 a vscode setup leaves ~/.copilot private (700), the mode Copilot CLI makes it with (D-COPILOT-PRIVATE-DIR-1, #1432)", { skip: process.platform === "win32" && "POSIX dir modes" }, async (t) => {
+    const s = sandbox(t);
+    const old = process.umask(0o002); // the Linux user-private-group default
+    t.after(() => process.umask(old));
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["vscode"], runId: "u" });
+    assert.equal(res.exitCode, 0, JSON.stringify(res.agents));
+    const dir = path.join(s.home, ".copilot");
+    assert.equal(existsSync(dir), true, "the vscode hook file sits under ~/.copilot");
+    assert.equal((statSync(dir).mode & 0o777).toString(8), "700", "Copilot CLI refuses a group- or other-writable storage dir");
+  });
+
+  test("setup and doctor: a group-writable ~/.copilot is FAIL with the one fix chmod go-w <dir>, not setup again (D-COPILOT-PRIVATE-DIR-1, #1432)", { skip: process.platform === "win32" && "fake agent binaries are sh scripts" }, async (t) => {
+    const s = sandbox(t);
+    const dir = path.join(s.home, ".copilot");
+    mkdirSync(dir, { recursive: true });
+    chmodSync(dir, 0o775);
+    // The host check of Copilot CLI 1.0.119: the storage dir (not HOME, not its subdirs) must not be group/other-writable.
+    fakeBin(s.root, "copilot", `if [ -n "$(find "${dir}" -maxdepth 0 \\( -perm -020 -o -perm -002 \\))" ]; then
+  echo "Error: The storage directory is writable by group or other users. Choose a private COPILOT_HOME, or review write permissions on a directory you own; preserve installation metadata." >&2
+  exit 1
+fi
+exit 0`);
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["copilot-cli"], runId: "p" });
+    const a = res.agents[0];
+    assert.equal(a.status, "FAIL", JSON.stringify(a, null, 2));
+    assert.equal(a.fix, `chmod go-w ${dir}`, JSON.stringify(a, null, 2));
+    const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["copilot-cli"] });
+    assert.equal(doc.agents[0].status, "FAIL", JSON.stringify(doc.agents[0], null, 2));
+    assert.equal(doc.agents[0].fix, `chmod go-w ${dir}`, JSON.stringify(doc.agents[0], null, 2));
+  });
+
   // D-US-1 (upgrade-sync): Claude Code runs a copy of the package under ~/.claude/plugins/cache/<mp>/context-mode/<version>
   // and records it in ~/.claude/plugins/installed_plugins.json. npm i -g does not refresh that copy.
   function installedPlugins(home, version) {
@@ -1120,6 +1192,39 @@ exit 0`);
     assert.ok(doc.agents[0].reason.endsWith(`run ${q}claude plugin marketplace update context-mode && ${q}claude plugin update context-mode@context-mode`), doc.agents[0].reason);
   });
 
+  // #1434 (D-US-1 order): the Claude Code plugin copy is 2.2.4 and the npm global package is 2.1.5. The plugin is the newer
+  // side, so `claude plugin update` cannot help. Setup runs no plugin refresh; doctor gives a WARN that names the npm
+  // package as the old side with npm's own update command, never a FAIL.
+  test("[US] claude-code (#1434): a plugin copy newer than the installed package is a WARN naming npm's update, and setup runs no plugin update", { skip: process.platform === "win32" && "fake agent binaries are sh scripts" }, async (t) => {
+    const s = sandbox(t);
+    const log = path.join(s.root, "claude.log");
+    put(path.join(s.home, ".claude", "plugins", "installed_plugins.json"), installedPlugins(s.home, "2.2.4"));
+    writeFileSync(path.join(s.pkgDir, "package.json"), JSON.stringify({ name: "context-mode", version: "2.1.5" }));
+    fakeClaude(s.root, s.bin, `echo "$@" >> "${log}"
+case "$1 $2" in
+  "plugin list") echo "context-mode@context-mode" ;;
+esac
+exit 0`);
+    const opts = { home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["claude-code"] };
+    const doc = await runDoctor(opts);
+    assert.notEqual(doc.agents[0].status, "FAIL", JSON.stringify(doc.agents[0], null, 2));
+    const copy = doc.agents[0].checks.find((c) => c.name === "copy");
+    assert.ok(copy?.ok && copy.warn, JSON.stringify(copy));
+    assert.match(copy.detail, /2\.2\.4/);
+    assert.match(copy.detail, /2\.1\.5/);
+    assert.ok(copy.detail.includes("npm install -g context-mode@"), copy.detail);
+    assert.equal(copy.detail.includes("claude plugin update"), false, copy.detail);
+    writeFileSync(log, "");
+    const res = await runSetup({ ...opts, runId: "r" });
+    assert.equal(res.agents[0].status, "PASS", JSON.stringify(res.agents[0], null, 2));
+    assert.equal(res.agents[0].rolledBack, undefined);
+    const calls = readFileSync(log, "utf8");
+    assert.equal(calls.includes("plugin update"), false, calls);
+    assert.equal(calls.includes("plugin marketplace update"), false, calls);
+    const scopy = res.agents[0].checks.find((c) => c.name === "copy");
+    assert.ok(scopy?.ok && scopy.warn && scopy.detail.includes("npm install -g context-mode@"), JSON.stringify(scopy));
+  });
+
   // D-NI-CODEX-DOCTOR-1 (ADR-0023): `codex plugin add context-mode@context-mode` installs the npm package as a Codex plugin.
   // The plugin ships the MCP server, hooks (.codex-plugin) and skills (codex/skills); setup writes nothing under ~/.codex.
   // Live run (codex-cli 0.156.1, temp HOME): codex plugin list showed "installed, enabled", doctor said "not set up".
@@ -1187,8 +1292,46 @@ kill -9 $$`);
     const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"] });
     const a = doc.agents[0];
     assert.equal(a.status, "FAIL", JSON.stringify(a, null, 2));
-    assert.equal(a.reason, "codex plugin list --json stopped before it finished (SIGKILL); it names context-mode@context-mode, run codex plugin list --json in a terminal");
+    assert.equal(a.reason, "codex plugin list --json --marketplace context-mode stopped before it finished (SIGKILL); it names context-mode@context-mode, run codex plugin list --json --marketplace context-mode in a terminal");
     assert.equal(existsSync(path.join(s.home, ".codex", "config.toml")), false, "doctor writes nothing");
+  });
+
+  // #1427 (D-1427-CODEX-PLUGIN-SCOPE-1): the unscoped `codex plugin list --json` waits on every marketplace and ran past the
+  // 10 s budget. nativeState got ETIMEDOUT with no stdout, returned "no answer" and doctor fell back to the setup path: a
+  // clean HOME said "not set up", the reporter's HOME (old setup entries) said PASS with no plugin hook-trust check.
+  // codex-cli 0.156.1+ has `plugin list --marketplace <name>` (same JSON); live, empty CODEX_HOME: 0.09 s unscoped, 0.03 s scoped.
+  function codexSlowList(s, log, scoped) {
+    cpSync(path.join(import.meta.dirname, "..", "skills"), path.join(s.pkgDir, "codex", "skills"), { recursive: true });
+    fakeBin(s.root, "codex", `echo "$*" >> "${log}"
+case "$*" in
+  "plugin list --json --marketplace context-mode") ${scoped} printf '%s\\n' '${codexListJson([codexEntry("context-mode@context-mode", true)])}' ;;
+  "plugin list --json") sleep 12; printf '%s\\n' '${codexListJson([codexEntry("context-mode@context-mode", true)])}' ;;
+  "mcp list") echo "context-mode  node  ./server.mjs --agent codex  enabled" ;;
+esac
+exit 0`);
+  }
+
+  test("[#1427] doctor: codex reads its plugin scoped to the context-mode marketplace, so a slow unscoped list does not decide the result (D-1427-CODEX-PLUGIN-SCOPE-1)", SKIP_SH_EARLY, async (t) => {
+    const s = sandbox(t);
+    const log = path.join(s.root, "codex.log");
+    codexSlowList(s, log, "");
+    const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"] });
+    assert.equal(doc.agents[0].status, "PASS", JSON.stringify(doc.agents[0], null, 2));
+    const ran = readFileSync(log, "utf8").split("\n");
+    assert.ok(ran.includes("plugin list --json --marketplace context-mode"), ran.join("\n"));
+    assert.ok(!ran.includes("plugin list --json"), ran.join("\n"));
+  });
+
+  test("[#1427] doctor: a codex plugin list killed at the budget is a FAIL that names the command and the timeout, never the setup-path result (D-1427-CODEX-PLUGIN-SCOPE-1)", SKIP_SH_EARLY, async (t) => {
+    const s = sandbox(t);
+    const log = path.join(s.root, "codex.log");
+    codexSlowList(s, log, "sleep 12;");
+    const toml = put(path.join(s.home, ".codex", "config.toml"), CODEX_V1); // the reporter's HOME holds old setup-path entries
+    const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"] });
+    const a = doc.agents[0];
+    assert.equal(a.status, "FAIL", JSON.stringify(a, null, 2));
+    assert.equal(a.reason, "codex plugin list --json --marketplace context-mode did not answer in 10 s (SIGTERM); run it in a terminal");
+    assert.equal(readFileSync(toml, "utf8"), CODEX_V1, "doctor writes nothing");
   });
 
   // D-NI-CODEX-TRUST-1: after `codex plugin add context-mode@context-mode` Codex 0.156.1 lists the plugin hooks "untrusted"
@@ -1513,6 +1656,72 @@ exit 0`;
     rmSync(path.join(ext, "hooks", "hooks.json"));
     const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["gemini"] });
     const a = doc.agents[0];
+    assert.equal(a.status, "FAIL", JSON.stringify(a, null, 2));
+    const hr = a.checks.find((c) => c.name === "hook-registered");
+    assert.ok(hr && !hr.ok && `${hr.detail}`.includes(path.join("hooks", "hooks.json")), JSON.stringify(a.checks, null, 2));
+  });
+
+  // #1428 (ADR-0023 point 4, ADR-0019 section 3 verify, D-1378-GEMINI-DISK-1, D-1386-OC-LIST-EXIT-1): setup links the
+  // package (`gemini extensions link <pkgDir> --consent`), then `gemini extensions list` gives no list: an auth answer
+  // (402, exit 0) or a host error exit (52: ~/.gemini/settings.json does not parse). Setup said "FAIL list: gemini
+  // extensions list does not list context-mode; hook-registered: ... (rolled back)" and removed a link whose mcp, hook and
+  // hook-runs checks passed. A list with no answer says nothing about our entry: the list check is a WARN that quotes the
+  // host's lines, hook-registered reads the link on disk (.gemini-extension-install.json + <pkgDir>/hooks/hooks.json).
+  // A list that prints other extensions and not ours stays a FAIL with rollback.
+  function geminiLinkFake(s, listCase) {
+    const log = path.join(s.root, "gemini.log");
+    const ext = path.join(s.home, ".gemini", "extensions", "context-mode");
+    mkdirSync(path.join(s.pkgDir, "hooks"), { recursive: true });
+    cpSync(path.join(import.meta.dirname, "..", "hooks", "hooks.json"), path.join(s.pkgDir, "hooks", "hooks.json"));
+    const install = JSON.stringify({ source: s.pkgDir, type: "link" });
+    fakeBin(s.root, "gemini", `echo "$@" >> "${log}"
+case "$1 $2" in
+  "extensions list") ${listCase} ;;
+  "extensions link") mkdir -p "${ext}"; printf '%s' '${install}' > "${ext}/.gemini-extension-install.json" ;;
+  "extensions uninstall") rm -rf "${ext}" ;;
+esac
+exit 0`);
+    return { log, ext };
+  }
+  const GEMINI_SETTINGS_ERR = "Error in /h/.gemini/settings.json: Unexpected token } in JSON at position 12. Please fix the configuration file(s) and try again.";
+  const GEMINI_NO_LIST = [
+    ["auth answer, exit 0", `echo '${GEMINI_402}' >&2`, "402"],
+    ["host error, exit 52", `echo '${GEMINI_SETTINGS_ERR}' >&2; exit 52`, "Please fix the configuration file"],
+  ];
+  for (const [variant, listCase, quote] of GEMINI_NO_LIST) {
+    test(`[#1428] setup: gemini link whose extensions list gives no list (${variant}) keeps the link; list is a WARN with gemini's answer, hook-registered reads the link on disk`, geminiDiskSkip, async (t) => {
+      const s = sandbox(t);
+      const { log, ext } = geminiLinkFake(s, listCase);
+      const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["gemini"], runId: "r" });
+      const a = res.agents[0];
+      assert.equal(a.rolledBack, undefined, JSON.stringify(a, null, 2));
+      assert.equal(a.status, "PASS", JSON.stringify(a, null, 2));
+      assert.equal(res.exitCode, 0);
+      const list = a.checks.find((c) => c.name === "list");
+      assert.ok(list && list.ok && list.warn && `${list.detail}`.includes("gemini extensions list") && `${list.detail}`.includes(quote), JSON.stringify(a.checks, null, 2));
+      for (const n of ["mcp", "hook-registered", "hook-runs"]) assert.ok(a.checks.some((c) => c.name === n && c.ok), `${n}: ${JSON.stringify(a.checks, null, 2)}`);
+      assert.ok(existsSync(path.join(ext, ".gemini-extension-install.json")), "the link setup made stays on disk");
+      assert.ok(!readFileSync(log, "utf8").includes("extensions uninstall"), readFileSync(log, "utf8"));
+    });
+  }
+
+  test("[#1428] setup: gemini link whose extensions list prints other extensions and not context-mode still fails and rolls back", geminiDiskSkip, async (t) => {
+    const s = sandbox(t);
+    const { log } = geminiLinkFake(s, `printf '✓ other-ext (1.0.0)\\n ID: abc\\n Enabled (User): true\\n' >&2`);
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["gemini"], runId: "r" });
+    const a = res.agents[0];
+    assert.equal(a.status, "FAIL", JSON.stringify(a, null, 2));
+    assert.equal(a.rolledBack, true, JSON.stringify(a, null, 2));
+    assert.ok(a.checks.some((c) => c.name === "list" && !c.ok), JSON.stringify(a.checks, null, 2));
+    assert.ok(readFileSync(log, "utf8").includes("extensions uninstall"), readFileSync(log, "utf8"));
+  });
+
+  test("[#1428] setup: gemini link with no list answer and no hook file in the package fails on hook-registered and names the file", geminiDiskSkip, async (t) => {
+    const s = sandbox(t);
+    geminiLinkFake(s, `echo '${GEMINI_402}' >&2`);
+    rmSync(path.join(s.pkgDir, "hooks", "hooks.json"));
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["gemini"], runId: "r" });
+    const a = res.agents[0];
     assert.equal(a.status, "FAIL", JSON.stringify(a, null, 2));
     const hr = a.checks.find((c) => c.name === "hook-registered");
     assert.ok(hr && !hr.ok && `${hr.detail}`.includes(path.join("hooks", "hooks.json")), JSON.stringify(a.checks, null, 2));

@@ -204,6 +204,15 @@ describe("ADR-0007 call shape on every host", () => {
   }
   const requiredOf = (tool) => z.toJSONSchema(tool.schema, { target: "draft-2020-12", io: "input" }).required ?? [];
   const oneLine = (text) => !text.includes("\n") && !text.includes("\n    at ") && !text.includes("ZodError");
+  // D-CALL-SHAPE-1 + #1438: the line ends with "Correct call: <call>"; that call is the description's example or
+  // the caller's own args plus the missing fields, and the tool's own schema accepts it.
+  const showsCorrectCall = (text, tool) => {
+    const at = text.lastIndexOf("Correct call: ");
+    if (at < 0) return false;
+    const call = text.slice(at + "Correct call: ".length);
+    if (!call.startsWith(tool.name + "(") || !call.endsWith(")")) return false;
+    return tool.schema.safeParse(vm.runInNewContext("(" + call.slice(tool.name.length + 1, -1) + ")")).success;
+  };
 
   for (const tool of TOOLS) {
     test(`${tool.name}: description leads with one exact example call that its own schema accepts`, () => {
@@ -255,7 +264,7 @@ describe("ADR-0007 call shape on every host", () => {
       const out = checkCall(tool, input);
       assert.equal(out.ok, false);
       assert.ok(oneLine(out.line), out.line);
-      assert.ok(out.line.includes(exampleOf(tool.description)), out.line);
+      assert.ok(showsCorrectCall(out.line, tool), out.line);
     });
   }
 
@@ -273,7 +282,7 @@ describe("ADR-0007 call shape on every host", () => {
       const pi = await fakePi();
       await assert.rejects(
         () => pi.get(name).execute("c1", input),
-        (err) => oneLine(err.message) && err.message.includes(exampleOf(tool.description)),
+        (err) => oneLine(err.message) && showsCorrectCall(err.message, tool),
       );
     });
 
@@ -283,9 +292,42 @@ describe("ADR-0007 call shape on every host", () => {
       const out = await registered.get(name).execute(input, { sessionID: "oc-1" });
       assert.equal(typeof out, "string");
       assert.ok(oneLine(out), out);
-      assert.ok(out.includes(exampleOf(tool.description)), out);
+      assert.ok(showsCorrectCall(out, tool), out);
     });
   }
+
+  // #1438: Pi 1.7.0 (pi-agent-core agent-loop.js prepareToolCallArguments -> validateToolArguments) checks the
+  // JSON Schema BEFORE execute, so for a missing required field the model got Pi's own refusal, never our line.
+  // Pi runs tool.prepareArguments(args) first, inside the same try; a throw becomes the tool-result text.
+  // This mirrors that order with ajv on the exact `parameters` Pi receives. Reporter's case: {code} only.
+  async function piHostRefusal(piTool, args) {
+    const { default: Ajv2020 } = await import("ajv/dist/2020.js");
+    try {
+      const prepared = typeof piTool.prepareArguments === "function" ? piTool.prepareArguments(args) : args;
+      const check = new Ajv2020({ strict: false, allErrors: true }).compile(piTool.parameters);
+      if (check(prepared)) return "VALID";
+      return `Validation failed for tool "${piTool.name}":\n` + check.errors.map((e) => `  - ${e.instancePath} ${e.message}`).join("\n");
+    } catch (err) {
+      return err.message;
+    }
+  }
+
+  test("#1438 Pi ctx_execute {code} only: the host refusal is our one line with a corrected call that keeps the caller's code", async () => {
+    const pi = await fakePi();
+    const tool = pi.get("ctx_execute");
+    assert.ok(tool.parameters.required.includes("language"), "language stays required (ADR-0021 surface unchanged)");
+    const text = await piHostRefusal(tool, { code: "echo repro-1438" });
+    assert.ok(oneLine(text), text);
+    assert.ok(text.startsWith("ctx_execute: "), text);
+    assert.match(text, /Correct call: ctx_execute\(\{language:"[a-z]+",code:"echo repro-1438"\}\)$/);
+  });
+
+  test("#1438 checkCall ctx_execute {code} only: the corrected call is a copy of the caller's args plus language", () => {
+    const out = checkCall(TOOLS.find((t) => t.name === "ctx_execute"), { code: "echo repro-1438" });
+    assert.equal(out.ok, false);
+    assert.ok(oneLine(out.line), out.line);
+    assert.ok(out.line.includes('Correct call: ctx_execute({language:"shell",code:"echo repro-1438"})'), out.line);
+  });
 
   // #1354, #1353: Pi with a JSON-schema model fills every optional field with its zero value.
   // The inputs are the reporter's payload from #1354 (source:"", offset:0, after:0).
@@ -410,8 +452,8 @@ describe("ADR-0007 call shape on every host", () => {
     "io.modelcontextprotocol/clientInfo": { name: "claude-code", title: "Claude Code", version: "2.1.331" },
     "io.modelcontextprotocol/clientCapabilities": { roots: { listChanged: true }, elicitation: { form: {}, url: {} } },
   };
-  const ccClient = async (t) => {
-    const client = spawnBundle(join(bundleDir, "server.mjs"), { HOME: root, USERPROFILE: root, CLAUDE_PROJECT_DIR: repo, PATH: process.env.PATH ?? "" }, ["--agent", "claude-code"], { cwd: repo });
+  const ccClient = async (t, env = {}) => {
+    const client = spawnBundle(join(bundleDir, "server.mjs"), { HOME: root, USERPROFILE: root, CLAUDE_PROJECT_DIR: repo, PATH: process.env.PATH ?? "", ...env }, ["--agent", "claude-code"], { cwd: repo });
     t.after(() => client.kill());
     await client.request("server/discover", { _meta: CC_ENVELOPE });
     return client;
@@ -483,12 +525,98 @@ describe("ADR-0007 call shape on every host", () => {
     await client.close();
   });
 
+  // #1440 (ADR-0009 §0, ADR-0016 Q23, D-1437-STATS-ROW-1): a Claude Code subagent's own ctx_* call. The server writes the
+  // row; its tools/call _meta carries only "claudecode/toolUseId" (Claude Code 2.1.274, no agent marker). The PostToolUse
+  // hook for that same call carries agent_id + agent_type (2.1.274 hook input) and the same tool_use_id. ctx_stats By
+  // agent shows the subagent type under its host, and each call counts once.
+  test("#1440 claude-code: a subagent's ctx_execute shows as its own row under the host in ctx_stats By agent, each call once", async (t) => {
+    const sid = "sess-cc-e2e-1440";
+    const client = await ccClient(t, { CLAUDE_CODE_SESSION_ID: sid });
+    const ccTool = "mcp__plugin_context-mode_context-mode__ctx_execute";
+    const run = async (toolUseId, agent) => {
+      const args = { language: "javascript", code: "console.log('r1440 ' + 'x'.repeat(200))" };
+      const r = await client.request("tools/call", { name: "ctx_execute", arguments: args, _meta: { ...CC_ENVELOPE, "claudecode/toolUseId": toolUseId } });
+      assert.notEqual(r.isError, true, r.content[0].text);
+      const payload = { session_id: sid, transcript_path: join(root, "t.jsonl"), cwd: repo, permission_mode: "default", hook_event_name: "PostToolUse",
+        ...agent, tool_name: ccTool, tool_input: args, tool_response: r.content, tool_use_id: toolUseId };
+      const hook = spawnSync(process.execPath, [join(bundleDir, "hook.mjs"), "--agent", "claude-code"], {
+        cwd: repo, env: { HOME: root, USERPROFILE: root, CLAUDE_PROJECT_DIR: repo, CLAUDE_CODE_SESSION_ID: sid, PATH: process.env.PATH ?? "" }, encoding: "utf8", input: JSON.stringify(payload),
+      });
+      assert.equal(hook.status, 0, hook.stderr);
+    };
+    await run("toolu_main1440", {});
+    await run("toolu_sub1440", { agent_id: "a1b2c3", agent_type: "general-purpose" });
+    let text = "";
+    for (const end = Date.now() + 5000; ;) {
+      text = (await client.request("tools/call", { name: "ctx_stats", arguments: {}, _meta: CC_ENVELOPE })).content[0].text;
+      if (text.includes("| agent claude-code/general-purpose |") || Date.now() > end) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(text.split("\n").some((l) => l.startsWith("| agent claude-code/general-purpose |")), "no subagent row in the table: " + text);
+    assert.ok(text.slice(text.indexOf("By agent (this project)")).includes("\n    general-purpose "), "report row under the host: " + text);
+    assert.ok(text.includes("This session · 2 calls"), "each call counts once: " + text);
+    await client.close();
+  });
+
   test("#1398 claude-code: a call inside the project completes in one round (no roots round trip)", async (t) => {
     writeFileSync(join(repo, "r1398-in.md"), "# In project\n");
     const client = await ccClient(t);
     const { r, round } = await ccCall(client, "ctx_index", { path: "r1398-in.md" }, [repo]);
     assert.notEqual(r.isError, true, r.content[0].text);
     assert.equal(round, 1, "an in-project call must not ask the host for roots");
+    await client.close();
+  });
+
+  // #1436: Claude Code gives each session a scratchpad folder outside the project and tells the agent to use it for
+  // temp files ("Scratchpad files for current session are allowed for reading/writing", no prompt). Claude Code 2.1.331
+  // builds it as <CLAUDE_CODE_TMPDIR or /tmp>/claude-<uid>/<cwd slug>/<CLAUDE_CODE_SESSION_ID>/scratchpad (mode 0700)
+  // and does not list it in roots/list, so it is a host-granted folder the #1398 roots path never sees. The current
+  // session's scratchpad is inside the boundary by default (one round, no roots round trip); another session's
+  // scratchpad and the rest of the tmp root stay OUTSIDE_ROOT.
+  const ccScratch = (t, sid, file, text) => {
+    const tmpRoot = realpathSync.native(mkdtempSync(join(tmpdir(), "cm-1436-")));
+    t.after(() => rmSync(tmpRoot, { recursive: true, force: true }));
+    const slug = [...repo].map((c) => ("0" <= c && c <= "9") || ("A" <= c && c <= "Z") || ("a" <= c && c <= "z") ? c : "-").join("");
+    const pad = (id) => {
+      const d = join(tmpRoot, `claude-${process.getuid()}`, slug, id, "scratchpad");
+      mkdirSync(d, { recursive: true, mode: 0o700 });
+      writeFileSync(join(d, file), text);
+      return d;
+    };
+    return { tmpRoot, pad: pad(sid), otherPad: pad(sid + "-other"), env: { CLAUDE_CODE_TMPDIR: tmpRoot, CLAUDE_CODE_SESSION_ID: sid } };
+  };
+  const posixOnly = { skip: process.platform === "win32" ? "Claude Code's scratchpad path uses the POSIX uid" : false };
+
+  test("#1436 claude-code: ctx_index indexes a file in the session scratchpad in one round, with no roots round trip", posixOnly, async (t) => {
+    const s = ccScratch(t, "sess-1436-a", "log.md", "# Log\n\nr1436 scratchpad\n");
+    const client = await ccClient(t, s.env);
+    const { r, round } = await ccCall(client, "ctx_index", { path: join(s.pad, "log.md") }, [repo]);
+    assert.notEqual(r.isError, true, r.content[0].text);
+    assert.ok(r.content[0].text.startsWith("Indexed "), r.content[0].text);
+    assert.equal(round, 1, "the session scratchpad must not need a roots round trip");
+    await client.close();
+  });
+
+  test("#1436 claude-code: ctx_execute(file=) reads a file in the session scratchpad", posixOnly, async (t) => {
+    const s = ccScratch(t, "sess-1436-b", "notes.txt", "r1436-marker\n");
+    const client = await ccClient(t, s.env);
+    const code = "console.log(require('fs').readFileSync(process.env.CTX_FILE, 'utf8').trim())";
+    const { r, round } = await ccCall(client, "ctx_execute", { language: "javascript", code, file: join(s.pad, "notes.txt") }, [repo]);
+    assert.notEqual(r.isError, true, r.content[0].text);
+    assert.ok(r.content[0].text.includes("r1436-marker"), r.content[0].text);
+    assert.equal(round, 1, "the session scratchpad must not need a roots round trip");
+    await client.close();
+  });
+
+  test("#1436 claude-code: another session's scratchpad and the rest of the tmp root stay outside", posixOnly, async (t) => {
+    const s = ccScratch(t, "sess-1436-c", "log.md", "# Log\n");
+    writeFileSync(join(s.tmpRoot, "loose.md"), "# loose\n");
+    const client = await ccClient(t, s.env);
+    for (const p of [join(s.otherPad, "log.md"), join(s.tmpRoot, "loose.md")]) {
+      const { r } = await ccCall(client, "ctx_index", { path: p }, [repo]);
+      assert.equal(r.isError, true, p + ": " + r.content[0].text);
+      assert.ok(oneLine(r.content[0].text), r.content[0].text);
+    }
     await client.close();
   });
 

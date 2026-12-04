@@ -49,9 +49,14 @@ export const REPLACE_CHUNK_BYTES = 48; // D-M7-SV-3: was 256; two whole chunks f
 // D-R4-HANDLE-LABEL-1: no label text; the short id is the only name the line carries.
 // D-HL-NAMES-1: the tool name carries the host's toolNamePrefix; the intent is never rewritten.
 // D-HA-GEMINI-HINT-1: `asked` (prompt words the output holds) is a second query; the intent query stays as is.
+// D-1439-ORDERED-HANDLE-1 (#1439, ADR-0027 FR2): the line also names the ordered read (D-1372-ORDERED-READ-1): the same
+// call with queries:[""] gives the output back from byte 0 in order (a responseId at its head, a quote). Only the
+// changed argument is named and "searches the whole output" goes (the call says it), so the line keeps its byte length:
+// the selection and the stub size stay the same, byte for byte.
 export function REPLACE_HANDLE_LINE(intent: string, handle: string, bytes: number, prefix = "", asked = ""): string {
   const queries = asked === "" ? [intent] : [intent, asked];
-  return prefix + "ctx_search({queries:[" + queries.map((q) => JSON.stringify(q)).join(",") + "], source:" + JSON.stringify(handle) + "}) searches the whole output (" + bytes + " B).";
+  const source = JSON.stringify(handle);
+  return prefix + "ctx_search({queries:[" + queries.map((q) => JSON.stringify(q)).join(",") + "], source:" + source + "}) (" + bytes + " B); queries:[\"\"] is in order.";
 }
 // D-CC-POINTER-1 (#1342, ADR-0016 line 16): the handle line of a subagent replace in case B or C. It names no ctx
 // tool (the subagent cannot call one). It states the size and the short id; it names Read with offset and limit
@@ -165,7 +170,7 @@ export const MS_PER_DAY = 86400000; // DEVIATIONS D-M1-3: day-to-ms factor for t
 
 // Store (impl/02 §0; DEVIATIONS D-M1-3: impl/00 names NODE_MIN and INDEX_WRITE_CHUNK cover the rest)
 export const PROJECT_KEY_HEX_LEN = 16; // impl/00 A5: first 16 hex chars of sha256(git common dir realpath)
-export const SCHEMA_VERSION = 7; // ADR-0002 decision 2: PRAGMA user_version; 2 = cost dedup index (D-M5-arch-2); 3 = chunks title + porter (D-SEARCH-3); 4 = trigram table + vocab (D-SEARCH-4); 5 = line_units (r3-ledger); 6 = path labels with forward slashes (D-PATH-LABEL-1); 7 = per-source line unit rowid span (D-1401-UNITS-SPAN-1)
+export const SCHEMA_VERSION = 9; // ADR-0002 decision 2: PRAGMA user_version; 2 = cost dedup index (D-M5-arch-2); 3 = chunks title + porter (D-SEARCH-3); 4 = trigram table + vocab (D-SEARCH-4); 5 = line_units (r3-ledger); 6 = path labels with forward slashes (D-PATH-LABEL-1); 7 = per-source line unit rowid span (D-1401-UNITS-SPAN-1); 8 = events.subagent (D-1437-STATS-ROW-1); 9 = events.call_id (D-1440-CC-SUBAGENT-1)
 export const RETENTION_IDLE_DAYS = 30; // impl/02 A-S1: row-level, age since last access
 export const RETENTION_SIZE_CAP_BYTES = 524288000; // impl/02 A-S2 (Q7b): 500 MB per project
 export const PROJECT_DEAD_IDLE_DAYS = 14; // DECISIONS-r9 V22 (#1024): project-level sweep, dead owner
@@ -464,6 +469,8 @@ export function STATS_SUMMARY(allTimePct: number, sessionPct: number): string {
   return `ctx_stats: ${allTimePct}% kept out all-time, ${sessionPct}% this session.`;
 }
 export const STATS_COLUMNS = Object.freeze(["Scope", "Produced", "Returned", "Saved", "Reduction %"] as const);
+// D-1437-STATS-ROW-1: the subagent type stored when a subagent call names none (ADR-0016: agent_id alone marks it).
+export const SUBAGENT_NO_TYPE = "subagent";
 export const STATS_NO_DATA = "no data — no tool calls recorded yet"; // step 4, PRD §12
 // D-STATS-REPORT-1: the detailed report, in a ```text block above the table. Plain text, at most
 // STATS_WIDTH columns per line, same journal -> same bytes. Positive labels only.
@@ -612,6 +619,7 @@ export function D2_NODE_DETAIL(version: string): string { return `Context Mode n
 export const D2_SQLITE_DETAIL = "node:sqlite failed to load";
 export const D2_SQLITE_FIX = "run ctx_doctor";
 export function D2_BUN_DETAIL(version: string): string { return `running under Bun ${version}`; }
+export function D2_PATH_NODE_DETAIL(version: string, file: string): string { return `ctx_execute and the MCP server run on Node ${version} (${file})`; } // #1448
 export const D3_PARTS = Object.freeze(["MCP entry", "hook entries", "hook timeout"] as const); // D3 names which of the 3 is wrong
 export const D4_REASON_JOIN = "; ";
 export const D5_CODEX_UNTRUSTED_DETAIL = "Codex hooks not trusted"; // DECISIONS-r9 R6, status UNKNOWN
@@ -627,6 +635,18 @@ export const D7_FIX = "restart the agent in the correct directory";
 export function D7_NO_PROJECT_DETAIL(kind: string): string { return `Project source ${kind} is missing`; } // D-1410-DOCTOR-NO-PROJECT-1
 export const DOCTOR_NEEDS_PROJECT_DETAIL = "runs once the project resolves; D7 names the project source"; // D-1410-DOCTOR-NO-PROJECT-1
 export function D8_STALE_SCHEMA_DETAIL(got: number, want: number): string { return `stale schema (v${got}, expected v${want})`; }
+// D-1425-D8-NEWER-1 (#1425): user_version above SCHEMA_VERSION means a newer context-mode wrote the db and this copy is
+// the older one (e.g. an npm global install next to the Codex plugin). The store never downgrades (impl/02 §184), so
+// D8 names this copy; its own update or remove brings both copies to one version. The db stays as it is.
+export interface DbSelf { bundleDir: string; version?: string; sha?: string; }
+const selfLabel = (self: DbSelf): string => `${self.version === undefined ? "" : ` ${self.version}`}${self.sha === undefined ? "" : ` (${self.sha.slice(0, 7)})`}`;
+export function D8_NEWER_SCHEMA_DETAIL(got: number, want: number, self?: DbSelf): string {
+  const copy = self === undefined ? "this copy" : `this copy${selfLabel(self)} at ${self.bundleDir}`;
+  return `context.db is v${got} from a newer context-mode; ${copy} reads v${want}, your data stays as it is`;
+}
+export function D8_NEWER_SCHEMA_FIX(self?: DbSelf): string {
+  return `update or remove the older context-mode${self === undefined ? "" : ` at ${self.bundleDir}`} with its own install command, then restart the agent`;
+}
 export const D8_INTEGRITY_DETAIL = "integrity_check failed";
 export const D8_INTEGRITY_FIX = "doctor will heal context.db on the next run";
 export const D8_HEALED_LOSSLESS_DETAIL = "healed (lossless)";

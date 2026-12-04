@@ -68,7 +68,11 @@ describe("ADR-0020 fire, plugin and extension hosts", { concurrency: CONC }, () 
     const OC2_BIN = OC2_DIR ? join(OC2_DIR, "node_modules", "@opencode", "cli", "bin", "opencode.exe") : undefined;
     let hasOpencode2 = false;
     if (OC2_BIN) { try { execFileSync(OC2_BIN, ["--version"], { stdio: "ignore" }); hasOpencode2 = true; } catch { hasOpencode2 = false; } }
-    const HOST_1 = { bin: "opencode", tool: "bash", args: [] };
+    // D-OC119-START-1: OpenCode 1.19 runs an npm install (Arborist reify) of @opencode-ai/plugin@1.19.5 into the config dir
+    // before init when the config has a plugin entry and the dir has no node_modules, or its package-lock does not list the
+    // dependency. That install took 55-70 s locally and passed the 150 s kill on CI. The seed (package.json, lock and an empty
+    // node_modules) makes the host see the dependency as installed and skip the install; our plugin imports nothing from it.
+    const HOST_1 = { bin: "opencode", tool: "bash", args: [], seed: { "@opencode-ai/plugin": "1.19.5" } };
     const HOST_2 = { bin: OC2_BIN, tool: "shell", args: ["--standalone", "--auto", "--print-logs", "--log-level", "info"] };
 
     /** Runs opencode once; returns the content of the tool message the model got on its second request. */
@@ -108,9 +112,16 @@ describe("ADR-0020 fire, plugin and extension hosts", { concurrency: CONC }, () 
         provider: { fake: { npm: "@ai-sdk/openai-compatible", name: "fake", options: { baseURL: `http://127.0.0.1:${port}/v1`, apiKey: "x" }, models: { "fake-model": { name: "fake-model", tool_call: true, limit: { context: 200000, output: 8000 } } } } },
         model: "fake/fake-model", autoupdate: false, plugin: [pluginEntry],
       }));
+      if (host.seed) {
+        const cfg = join(home, ".config", "opencode");
+        writeFileSync(join(cfg, "package.json"), JSON.stringify({ dependencies: host.seed }));
+        writeFileSync(join(cfg, "package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages: { "": { dependencies: host.seed } } }));
+        mkdirSync(join(cfg, "node_modules"));
+      }
       const env = { ...process.env, PWD: work, HOME: home, XDG_CONFIG_HOME: join(home, ".config"), XDG_DATA_HOME: join(home, ".local", "share"), XDG_CACHE_HOME: join(home, ".cache"), XDG_STATE_HOME: join(home, ".local", "state"), OPENCODE_DISABLE_MODELS_FETCH: "1", OPENCODE_DISABLE_AUTOUPDATE: "1" };
       await new Promise((resolveRun) => {
-        const debug = process.env.CM_OC_DEBUG ? ["--print-logs", "--log-level", "INFO"] : [];
+        // D-OC-HOST-LOG-1: always print host logs to the log file, so a run with 0 model requests shows why.
+        const debug = ["--print-logs", "--log-level", "INFO"];
         const args = ["run", ...(host.args.length ? host.args : debug), "-m", "fake/fake-model", "show the log"];
         const c = spawn(host.bin, args, { cwd: work, env, stdio: ["ignore", openSync(logFile, "w"), openSync(logFile, "a")] });
         const t = setTimeout(() => c.kill("SIGKILL"), 150000);
@@ -118,6 +129,8 @@ describe("ADR-0020 fire, plugin and extension hosts", { concurrency: CONC }, () 
       });
       srv.close();
       const log = existsSync(logFile) ? readFileSync(logFile, "utf8") : "";
+      // D-OC-HOST-LOG-1: when the model got no tool message, the host log is the only witness (it is deleted with the temp dir).
+      if (bodies.length < 2) process.stderr.write("opencode fire: " + host.bin + " made " + bodies.length + " model request(s); host log tail:\n" + log.slice(-3000) + "\n");
       rmSync(d, { recursive: true, force: true });
       // opencode also sends side requests (title); the one that carries the tool result is the one to read
       const tools = bodies.flatMap((b) => JSON.parse(b).messages.filter((m) => m.role === "tool"));

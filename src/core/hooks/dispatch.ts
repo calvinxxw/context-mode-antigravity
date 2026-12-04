@@ -12,7 +12,7 @@ import {
   PENDING_COMPACT_META_PREFIX, POLICY_UNREADABLE_LINE, RECALL_KEY, RECALL_MAX_ROWS, RECALL_SEEN_META_PREFIX, RECALL_UNIT_CANDIDATES, RECALL_UNITS_SEEN_META_PREFIX, RESUME_HINT, RESUME_HINT_KEY, RUN_WRAPPER_FILE,
   RUN_WRAPPER_AGENT, RUN_WRAPPER_NODE, PERSISTED_FILE_LINE, SEARCH_TWIN_LINE, SEARCH_WRAPPER_FILE, SUBAGENT_HANDLE_LINE, ECHO_MAX_BYTES, SHELL_TOOL, SOURCE_LABEL_MAX_CHARS, SUBAGENT_SOURCE_PREFIX, SYNC_INDEX_MAX_BYTES, TOOL_PREFIX_SLOT,
   USER_DENY_REASON_PREFIX,
-  SUBAGENT_RUN_DENY, WORKSPACE_FOLDER_FLAG, PROJECTS_DIR_NAME, CLAUDE_TOOL_RESULTS_DIR_NAME, PERSISTED_OUTPUT_MAX_BYTES,
+  SUBAGENT_NO_TYPE, SUBAGENT_RUN_DENY, WORKSPACE_FOLDER_FLAG, PROJECTS_DIR_NAME, CLAUDE_TOOL_RESULTS_DIR_NAME, PERSISTED_OUTPUT_MAX_BYTES,
 } from "../contracts/constants.ts";
 import type {
   AdapterRow, CanonicalHookEvent, Chunk, Decision, DbHandle, EventKind, HookOutput, ProjectContext, ToolCall, ToolResultInfo,
@@ -85,7 +85,9 @@ export async function handleHook(agent: AgentId, raw: unknown, env: NodeJS.Proce
     report(stage, err, line);
     return failureOutput(agent, raw, err, "", env);
   };
-  if (nodeTooOld(process.version)) {
+  // D-1448-BUN-NODE-1 (#1448): under Bun, process.version is Bun's node-compat string, not a Node. The in-process host
+  // runs on Bun itself, so the Node floor applies to the PATH node (doctor D2), never to this string.
+  if (process.versions.bun === undefined && nodeTooOld(process.version)) {
     // D-1370-OLDNODE-ALLOW-1 (#1370): the MCP server runs on this same node and is degraded (PRD §13: ctx_doctor only), so a
     // redirect to ctx_execute would block the host. Allow, and keep the stderr and log lines (D5). An in-process host
     // (Pi, OMP, OpenCode) registers its ctx_* tools itself, so its redirect target exists and the D-HNE-GUARD-1 deny stays.
@@ -489,7 +491,15 @@ function editPathsOf(input: Record<string, unknown>): string[] {
 
 async function postToolUse(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectContext, env: NodeJS.ProcessEnv, settle: Settle): Promise<Decision> {
   const tool = ev.tool;
-  if (tool === undefined || tool.canonicalName.startsWith(OWN_TOOL_PREFIX)) return ALLOW; // step 1 (ADR-0009 §0)
+  if (tool === undefined) return ALLOW;
+  if (tool.canonicalName.startsWith(OWN_TOOL_PREFIX)) { // step 1 (ADR-0009 §0): the server wrote this call's row
+    // D-1440-CC-SUBAGENT-1 (#1440): the server sees no subagent marker; this hook does. It names the subagent on the
+    // server's row by call id (same detached write and spool as a journal row); it writes no row of its own.
+    if (isSubagentCall(ev) && tool.callId !== undefined) {
+      writeDetached(project, { t: "sub", callId: tool.callId, agent: ev.agent, subagent: ev.agentType || SUBAGENT_NO_TYPE }, "journal");
+    }
+    return ALLOW;
+  }
   const result = ev.result ?? { isError: false, bytes: 0 };
   const whole = wholeOutput(result, ev.sessionId, env);
   const text = whole.text;
@@ -499,40 +509,52 @@ async function postToolUse(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
   // D-STATS-RET-1: the row is written once, after the decision, so returned_bytes is what the model got:
   // the replace text when the hook replaced the output, result.bytes when it allowed it whole. Same detached write.
   // D-STATS-RET-3: and after the encode stage, so a failed encode (the host gets the whole output) is not a saving.
-  const journal = (returned: number): void => {
-    if (kind === null) return;
-    if (kind === "edit" && tool.input.dryRun === true) return;
-    if (kind === "edit") {
+  // D-1437-STATS-ROW-1: a clean call with no journal kind of its own (A25) that the hook replaced gets one "index" row,
+  // so ctx_stats counts what it kept out (PRD §12). Its body stays "": the source row already holds the whole text.
+  // A subagent call names its type in `subagent` (NULL = main session); `agent` stays the host id.
+  const journal = (returned: number, replaced: boolean): void => {
+    const k = kind ?? (replaced ? "index" : null);
+    if (k === null) return;
+    const subagent = isSubagentCall(ev) ? (ev.agentType || SUBAGENT_NO_TYPE) : null;
+    if (k === "edit" && tool.input.dryRun === true) return;
+    if (k === "edit") {
       const paths = editPathsOf(tool.input);
       if (paths.length > 1) {
         for (let i = 0; i < paths.length; i++) {
           appendDetached(project, ev.sessionId, {
-            session_id: ev.sessionId, worktree: project.worktree, agent: ev.agent, kind, tool: tool.canonicalName, key: null,
+            session_id: ev.sessionId, worktree: project.worktree, agent: ev.agent, kind: k, tool: tool.canonicalName, key: null,
             path: paths[i], ok: result.isError ? 0 : 1, exit_code: exitCodeOf(text),
             bytes: i === 0 ? result.bytes : 0, body: i === 0 ? text : "", turn: ev.turn ?? 0,
             sandbox_bytes: i === 0 ? result.bytes : 0, returned_bytes: i === 0 ? returned : 0,
+            subagent,
           });
         }
         return;
       }
     }
-    const key = kind === "cmd" ? canonicalKey(tool.canonicalName, str(tool.input.command))
-      : kind === "toolerr" ? tool.canonicalName + ":" + stableJson(tool.input) : null; // step 3
+    const path = pathOf(tool.input);
+    const key = k === "cmd" ? canonicalKey(tool.canonicalName, str(tool.input.command))
+      : k === "toolerr" ? tool.canonicalName + ":" + stableJson(tool.input)
+      : k === "index" ? path ?? tool.canonicalName : null; // step 3
     appendDetached(project, ev.sessionId, { // step 4; body is the whole text (D-M3-H2-6)
-      session_id: ev.sessionId, worktree: project.worktree, agent: ev.agent, kind, tool: tool.canonicalName, key,
-      path: pathOf(tool.input), ok: result.isError ? 0 : 1, exit_code: exitCodeOf(text), bytes: result.bytes,
-      body: text, turn: ev.turn ?? 0, sandbox_bytes: result.bytes, returned_bytes: returned,
+      session_id: ev.sessionId, worktree: project.worktree, agent: ev.agent, kind: k, tool: tool.canonicalName, key,
+      path, ok: result.isError ? 0 : 1, exit_code: exitCodeOf(text), bytes: result.bytes,
+      body: k === "index" ? "" : text, turn: ev.turn ?? 0, sandbox_bytes: result.bytes, returned_bytes: returned,
+      subagent,
     });
   };
   let decision: Decision;
   try {
     decision = await postReplace(ev, row, project, env, tool, result, text, whole.file);
   } catch (err) {
-    journal(result.bytes); // the call still gets its row; the caller turns the throw into the failure output
+    journal(result.bytes, false); // the call still gets its row; the caller turns the throw into the failure output
     throw err;
   }
   const decided = decision;
-  settle.run = (encoded) => journal(encoded && decided.kind === "replace" ? Buffer.byteLength(decided.output) : result.bytes);
+  settle.run = (encoded) => {
+    const replaced = encoded && decided.kind === "replace";
+    journal(replaced ? Buffer.byteLength(decided.output) : result.bytes, replaced);
+  };
   return decision;
 }
 
@@ -547,12 +569,13 @@ async function postReplace(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
   tool: ToolCall, result: ToolResultInfo, text: string, persistedFile?: string): Promise<Decision> {
   // step 5: replace, DECISIONS-r9 F1 split. Subagent case B/C (ADR-0016), and the main agent on a row
   // with a replace channel ("run, then replace", D-M7-RR-1, DECISIONS-r10 (1)).
-  if (boundedRead(tool)) { // D-R41-READ-OFFSET-1 (#1314): the user asked for these lines
-    await rangedAfterBet(ev, row, project, tool); // D-0027-LOSTBET-1 case b
+  // D-R41-READ-OFFSET-1 (#1314) and D-1392-OMP-RANGE-1 (#1392): the user asked for these lines.
+  if (boundedRead(tool) || ompRangedRead(ev, tool)) {
+    await rangedAfterBet(ev, row, project, tool); // D-0027-LOSTBET-1 case b, D-1446-OMP-LOSTBET-1
     return ALLOW;
   }
   if (result.bytes <= REPLACE_TRIGGER_BYTES) return ALLOW; // D-M7-SV-1
-  if (ompRangedRead(ev, tool)) return ALLOW; // D-1392-OMP-RANGE-1 (#1392): the same window, written in the path
+  if (ompSpillRead(ev, tool)) return ALLOW; // D-1444-OMP-SPILL-1 (#1444): omp's own spill file, which omp told the model to read
   if (ownRead(ev, tool, env)) return ALLOW; // D-R48-OWN-FILE-1 (#1326): a skill or rule file reaches the model whole
   if (SKILL_LOAD_TOOLS.includes(tool.canonicalName)) return ALLOW; // D-1404-SKILL-LOAD-1 (#1404): a loaded skill joins the prompt whole
   if (result.keep === true) return ALLOW; // D-M2-MCP-1: an MCP result with a non-text block stays as the host made it
@@ -582,7 +605,10 @@ async function postReplace(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
   }
   // D-M7-RR-3: no description -> the command text, file path, pattern or URL, never an empty query.
   // D-CC-POINTER-2 (#1358): an MCP input has none of them, so the tool name is the last field.
-  const intent = [tool.input.description, tool.input.command, tool.input.file_path, tool.input.pattern, tool.input.url, tool.name]
+  // D-1445-READ-QUERY-1 (#1445): a Pi, OMP or OpenCode read names its file under READ_PATH_KEYS (path, filePath),
+  // and OMP gives its intent in `i`: both come before the tool name, so the query is the file, not "read".
+  const intent = [tool.input.description, tool.input.command, tool.input.file_path, tool.input.pattern, tool.input.url,
+    ...READ_PATH_KEYS.map((k) => tool.input[k]), tool.input.i, tool.name]
     .map(str).find((v) => v.trim() !== "") ?? tool.canonicalName;
   // One chunk pass for both forms (D-M7-FT-2): the stored chunks and the selected chunks are the same
   // array, so the in-memory selection equals selectChunks over the stored source without reading it back.
@@ -646,7 +672,10 @@ type Caller = { ctx: boolean; shell: boolean; read: boolean };
 function betKey(ev: CanonicalHookEvent, tool: ToolCall): string {
   if (RANGE_READ_TOOLS.includes(tool.canonicalName)) {
     const p = READ_PATH_KEYS.map((k) => tool.input[k]).find((v): v is string => typeof v === "string" && v !== "");
-    return p === undefined ? "" : tool.canonicalName + ":" + resolve(ev.cwd, p);
+    if (p === undefined) return "";
+    // D-1446-OMP-LOSTBET-1 (#1446): an omp ranged path keys on its file part, so it shares the full read's key.
+    const file = ompRangedRead(ev, tool) ? rangedPathFile(p) ?? p : p;
+    return tool.canonicalName + ":" + resolve(ev.cwd, file);
   }
   return betKeyOfLabel(mainLabel(tool, ev)) ?? "";
 }
@@ -686,6 +715,15 @@ export function boundedRead(tool: ToolCall): boolean {
 // suffix is a range is a bounded window (D-R41-READ-OFFSET-1). A suffix with no range (none, :raw, :img, a drive
 // letter, a colon inside a folder name) is a full read and stays replaced. A file whose literal name holds the suffix
 // is read whole by OMP (path-utils.ts splitPathAndSelPreferringLiteral), so it stays replaced too.
+/** D-1444-OMP-SPILL-1 (#1444): an omp read of its own `local://` spill; omp pages it at 300 lines itself. */
+function ompSpillRead(ev: CanonicalHookEvent, tool: ToolCall): boolean {
+  if (ev.agent !== "omp" || !RANGE_READ_TOOLS.includes(tool.canonicalName)) return false;
+  const p = READ_PATH_KEYS.map((k) => tool.input[k]).find((v): v is string => typeof v === "string" && v !== "");
+  return p !== undefined && p.startsWith(OMP_SPILL_PREFIX);
+}
+
+const OMP_SPILL_PREFIX = "local://";
+
 function ompRangedRead(ev: CanonicalHookEvent, tool: ToolCall): boolean {
   if (ev.agent !== "omp" || !RANGE_READ_TOOLS.includes(tool.canonicalName)) return false;
   const p = READ_PATH_KEYS.map((k) => tool.input[k]).find((v): v is string => typeof v === "string" && v !== "");
@@ -700,16 +738,21 @@ function ompRangedRead(ev: CanonicalHookEvent, tool: ToolCall): boolean {
 // D-1392-OMP-RANGE-1: plain string parse from the last colon, no regex. `<file>:<range>`, `<file>:<range>:raw` or
 // `<file>:raw:<range>`. The file part is never empty and never one drive letter (`D:50` is a Windows path).
 export function rangedPathSuffix(path: string): boolean {
+  return rangedPathFile(path) !== null;
+}
+
+// D-1446-OMP-LOSTBET-1: the file part of a ranged OMP path (the same parse), or null when the path holds no range.
+export function rangedPathFile(path: string): string | null {
   let cut = path.lastIndexOf(":");
   let sel = path.slice(cut + 1);
   if (sel.toLowerCase() === "raw") {
     cut = path.lastIndexOf(":", cut - 1);
     sel = path.slice(cut + 1, path.length - 4);
   }
-  if (cut <= 0 || !rangeList(sel)) return false;
+  if (cut <= 0 || !rangeList(sel)) return null;
   let file = path.slice(0, cut);
   if (file.toLowerCase().endsWith(":raw")) file = file.slice(0, -4);
-  return file.length > 1 || !asciiLetter(file);
+  return file.length > 1 || !asciiLetter(file) ? file : null;
 }
 
 function rangeList(sel: string): boolean {

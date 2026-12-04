@@ -1019,8 +1019,10 @@ describe("ADR-0008 decide rule table and golden rows", () => {
     for (const language of ["shell", "bash", "sh", "zsh", "dash", "ksh", "fish", "/bin/bash", "BASH", "bash.exe"]) {
       assert.deepEqual(decide(ev("ctx_execute", { language, code: "rm -rf ./dummy" }), CC, rules), { kind: "deny", reason: USER_DENY_REASON_PREFIX + "Bash(rm -rf:*)" }, language);
     }
+    // D-1433-DENY-CODE-1: other languages get the rules on the whole code text, no shell parse; a cmd:* rule
+    // anchors at the code start, so a shell word inside a string stays allowed.
     for (const language of ["python", "javascript", "typescript", "powershell", "bashful"]) {
-      assert.equal(decide(ev("ctx_execute", { language, code: "rm -rf ./dummy" }), CC, rules).kind, "allow", language);
+      assert.equal(decide(ev("ctx_execute", { language, code: "print('rm -rf ./dummy')" }), CC, rules).kind, "allow", language);
     }
   });
 
@@ -1521,6 +1523,20 @@ describe("ADR-0001 PreToolUse routing (ported from v1)", () => {
     assert.equal(bash("git status", rules).kind, "allow");
     assert.equal(decide(ev("ctx_execute", { language: "shell", code: "sudo ls" }), CODEX, rules).kind, "deny");
     assert.equal(decide(ev("ctx_execute", { language: "python", code: "print('sudo')" }), CODEX, rules).kind, "allow");
+  });
+
+  // #1433, ADR-0008 Q5 + impl/08 6.1 step 3: user deny checks the ctx_execute code for every language, not shell only.
+  test("#1433: a Bash deny rule also matches ctx_execute code in python and javascript (reporter's rules)", () => {
+    const rules = ["Bash(*secrets.env*)", "Read(**/secrets.env)"];
+    const want = { kind: "deny", reason: USER_DENY_REASON_PREFIX + "Bash(*secrets.env*)" };
+    for (const [language, code] of [
+      ["python", "print(open('/home/u/project/secrets.env').read())"],
+      ["python", "import os; os.system('cat /home/u/project/secrets.env')"],
+      ["javascript", "console.log(require('fs').readFileSync('/home/u/project/secrets.env','utf8'))"],
+    ]) {
+      assert.deepEqual(decide(ev("ctx_execute", { language, code }), CC, rules), want, language + ": " + code);
+    }
+    assert.equal(decide(ev("ctx_execute", { language: "python", code: "print(open('README.md').read())" }), CC, rules).kind, "allow");
   });
 
   test("integration Security: ctx_execute file under a Read deny rule (.env) is denied, a safe path is not", () => {

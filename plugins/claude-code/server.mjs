@@ -7,7 +7,7 @@ var __export = (target, all) => {
 
 // src/entries/server.ts
 import { randomUUID } from "node:crypto";
-import { existsSync as existsSync24, realpathSync as realpathSync12, rmSync as rmSync9 } from "node:fs";
+import { existsSync as existsSync24, lstatSync as lstatSync2, readdirSync as readdirSync11, realpathSync as realpathSync12, rmSync as rmSync9 } from "node:fs";
 import { dirname as dirname14, join as join26 } from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
 
@@ -28261,7 +28261,7 @@ var TOOLS_TTL_MS = 36e5;
 var IN_PROCESS_TIMEOUT_MS = 0;
 var MS_PER_DAY = 864e5;
 var PROJECT_KEY_HEX_LEN = 16;
-var SCHEMA_VERSION = 7;
+var SCHEMA_VERSION = 9;
 var RETENTION_IDLE_DAYS = 30;
 var RETENTION_SIZE_CAP_BYTES = 524288e3;
 var PROJECT_DEAD_IDLE_DAYS = 14;
@@ -28476,7 +28476,7 @@ function PURGE_SUMMARY(rows, scope) {
 var DECISION_SOURCE = "decision";
 var DECISION_USER_LABEL = "decision (user)";
 var RELEASE_REPO_URL = "https://github.com/mksglu/context-mode.git";
-var BUNDLE_SHA = true ? "1b35f94992a8e3f1ccd770a9fdb822b72971c958" : void 0;
+var BUNDLE_SHA = true ? "940f79be80166cd063cf6d3bfbe8611333f429c4" : void 0;
 var DOCTOR_CHECK_ORDER = Object.freeze(["D1", "D2", "D3", "D4", "D5", "D5b", "D6", "D7", "D8", "D9", "D10", "D11"]);
 var DOCTOR_LABEL = Object.freeze({
   D1: "version",
@@ -28571,6 +28571,9 @@ var D2_SQLITE_FIX = "run ctx_doctor";
 function D2_BUN_DETAIL(version4) {
   return `running under Bun ${version4}`;
 }
+function D2_PATH_NODE_DETAIL(version4, file2) {
+  return `ctx_execute and the MCP server run on Node ${version4} (${file2})`;
+}
 var D3_PARTS = Object.freeze(["MCP entry", "hook entries", "hook timeout"]);
 var D4_REASON_JOIN = "; ";
 var D5_CODEX_UNTRUSTED_DETAIL = "Codex hooks not trusted";
@@ -28593,6 +28596,14 @@ function D7_NO_PROJECT_DETAIL(kind) {
 var DOCTOR_NEEDS_PROJECT_DETAIL = "runs once the project resolves; D7 names the project source";
 function D8_STALE_SCHEMA_DETAIL(got, want) {
   return `stale schema (v${got}, expected v${want})`;
+}
+var selfLabel = (self) => `${self.version === void 0 ? "" : ` ${self.version}`}${self.sha === void 0 ? "" : ` (${self.sha.slice(0, 7)})`}`;
+function D8_NEWER_SCHEMA_DETAIL(got, want, self) {
+  const copy = self === void 0 ? "this copy" : `this copy${selfLabel(self)} at ${self.bundleDir}`;
+  return `context.db is v${got} from a newer context-mode; ${copy} reads v${want}, your data stays as it is`;
+}
+function D8_NEWER_SCHEMA_FIX(self) {
+  return `update or remove the older context-mode${self === void 0 ? "" : ` at ${self.bundleDir}`} with its own install command, then restart the agent`;
 }
 var D8_INTEGRITY_DETAIL = "integrity_check failed";
 var D8_INTEGRITY_FIX = "doctor will heal context.db on the next run";
@@ -29334,6 +29345,13 @@ UPDATE sources SET unit_lo = g.lo, unit_hi = g.hi
   FROM (SELECT source_id, MIN(rowid) AS lo, MAX(rowid) AS hi FROM line_units GROUP BY source_id) AS g
   WHERE g.source_id = sources.id;
 `;
+var DDL_V8 = `
+ALTER TABLE events ADD COLUMN subagent TEXT;
+`;
+var DDL_V9 = `
+ALTER TABLE events ADD COLUMN call_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_events_call_id ON events(call_id) WHERE call_id IS NOT NULL;
+`;
 var MIGRATIONS = [
   { version: 1, sql: DDL },
   { version: 2, sql: DDL_V2 },
@@ -29341,7 +29359,9 @@ var MIGRATIONS = [
   { version: 4, sql: DDL_V4 },
   { version: 5, sql: DDL_V5 },
   { version: 6, sql: DDL_V6 },
-  { version: 7, sql: DDL_V7 }
+  { version: 7, sql: DDL_V7 },
+  { version: 8, sql: DDL_V8 },
+  { version: 9, sql: DDL_V9 }
 ];
 function applyMigrations(db, fromVersion) {
   if (fromVersion === SCHEMA_VERSION2) return;
@@ -29536,7 +29556,7 @@ function metaSet(db, key, v) {
 }
 
 // src/core/journal/append.ts
-var COLUMNS = "events(session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+var COLUMNS = "events(session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at, subagent, call_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 var INSERT_SQL = "INSERT INTO " + COLUMNS;
 var INSERT_COST_SQL = "INSERT OR IGNORE INTO " + COLUMNS;
 var COST_SEQ_SQL = "SELECT seq FROM events WHERE kind = 'cost' AND session_id = ? AND turn = ?";
@@ -29560,7 +29580,9 @@ function appendEvent(db, row5, at) {
       row5.sandbox_bytes,
       row5.returned_bytes,
       now,
-      now
+      now,
+      row5.subagent ?? null,
+      row5.call_id ?? null
     );
     if (res.changes === 1) return Number(res.lastInsertRowid);
     const kept = h.raw.prepare(COST_SEQ_SQL).get(row5.session_id, row5.turn);
@@ -29611,7 +29633,9 @@ function ownCallRow(project, ctx, name, reply4) {
     body: reply4.text,
     turn: ctx.turn,
     sandbox_bytes: reply4.sandboxBytes,
-    returned_bytes: Buffer.byteLength(reply4.text, "utf8")
+    returned_bytes: Buffer.byteLength(reply4.text, "utf8"),
+    call_id: ctx.callId ?? null
+    // D-1440-CC-SUBAGENT-1
   };
 }
 
@@ -50184,6 +50208,14 @@ async function checkVersion(i) {
   }
   return unknown4("D1", head + D1_LATEST_UNKNOWN + ", " + npm.cause + D1_CAUSE_JOIN + cause, git2 === null ? D1_NPM_CHECK_FIX : D1_GIT_CHECK_FIX);
 }
+async function pathNodeVersion(o) {
+  if (o === void 0) return void 0;
+  const file2 = findRuntime("javascript", o.env);
+  if (file2 === null) return void 0;
+  const r = await runProcess([file2, "--version"], o);
+  const version4 = r.stdout.toString("utf8").trim();
+  return r.exitCode === 0 && version4.startsWith(NODE_VERSION_PREFIX) ? { version: version4, file: file2 } : void 0;
+}
 function numbers(v) {
   const bare2 = v.startsWith(NODE_VERSION_PREFIX) ? v.slice(NODE_VERSION_PREFIX.length) : v;
   return bare2.split(NODE_VERSION_SEP).map(Number);
@@ -50206,9 +50238,11 @@ async function sqliteLoads() {
   }
 }
 async function checkNode(i) {
-  const bun = i.bunVersion === void 0 ? [] : [D2_BUN_DETAIL(i.bunVersion)];
+  const node3 = i.bunVersion === void 0 ? void 0 : await pathNodeVersion(i.pathNode);
+  const version4 = node3?.version ?? i.nodeVersion;
+  const bun = [...node3 === void 0 ? [] : [D2_PATH_NODE_DETAIL(node3.version, node3.file)], ...i.bunVersion === void 0 ? [] : [D2_BUN_DETAIL(i.bunVersion)]];
   const withBun = (detail) => [detail, ...bun].join(D4_REASON_JOIN);
-  if (belowMin(i.nodeVersion)) return fail("D2", withBun(D2_NODE_DETAIL(i.nodeVersion)), D2_NODE_FIX);
+  if (belowMin(version4)) return fail("D2", withBun(D2_NODE_DETAIL(version4)), D2_NODE_FIX);
   if (!await sqliteLoads()) return fail("D2", withBun(D2_SQLITE_DETAIL), D2_SQLITE_FIX);
   return pass("D2", bun.length === 0 ? DOCTOR_PASS_DETAIL : bun.join(D4_REASON_JOIN));
 }
@@ -50860,7 +50894,7 @@ function orphanFiles(dbPath) {
   }
   return files.length > 0 && !existsSync13(dbPath) ? files : [];
 }
-async function checkDb(project) {
+async function checkDb(project, self) {
   const clean = { schemaStale: false, integrityFailed: false, orphan: [] };
   const orphan = orphanFiles(project.dbPath);
   if (orphan.length > 0) return { row: fail3(D8_ORPHAN_DETAIL(orphan), D8_ORPHAN_FIX), schemaStale: false, integrityFailed: false, orphan };
@@ -50880,6 +50914,7 @@ async function checkDb(project) {
     const schemaStale = got !== null && got !== SCHEMA_VERSION;
     const integrityFailed = failsOnCorrupt(() => !integrityOk(db));
     if (integrityFailed) return { row: fail3(D8_INTEGRITY_DETAIL, D8_INTEGRITY_FIX), schemaStale, integrityFailed, orphan: [] };
+    if (schemaStale && got !== null && got > SCHEMA_VERSION) return { row: fail3(D8_NEWER_SCHEMA_DETAIL(got, SCHEMA_VERSION, self), D8_NEWER_SCHEMA_FIX(self)), schemaStale, integrityFailed, orphan: [] };
     if (schemaStale && got !== null) return { row: fail3(D8_STALE_SCHEMA_DETAIL(got, SCHEMA_VERSION), DOCTOR_FIX_UPGRADE), schemaStale, integrityFailed, orphan: [] };
     return { row: pass3("D8", DOCTOR_PASS_DETAIL), ...clean };
   } catch (err) {
@@ -53929,7 +53964,7 @@ async function runDoctorChecks(ctx, adapter, host0) {
   let orphan = [];
   const checks = {
     D1: () => checkVersion({ bundleSha: BUNDLE_SHA, version: bundleVersion(host.bundleDir), registryUrl: D1_REGISTRY_URL, timeoutMs: DOCTOR_GIT_TIMEOUT_MS, env: buildChildEnv(env), cwd: project.worktree, signal: ctx.signal, updateCommand: d1UpdateCommand(adapter.id, env, other) }),
-    D2: () => checkNode({ nodeVersion: process.version, bunVersion: process.versions.bun }),
+    D2: () => checkNode({ nodeVersion: process.version, bunVersion: process.versions.bun, pathNode: { cwd: process.cwd(), env: buildChildEnv(env), signal: ctx.signal, timeoutMs: DOCTOR_GIT_TIMEOUT_MS } }),
     D3: () => other !== void 0 ? unsupportedRow("D3", other) : checkHostConfig(adapter, env, project.worktree),
     // D-UNSUPPORTED-HOSTS-1
     D4: () => checkV1Leftovers(adapter.id, requireHomeDir(env), { project: project.worktree, piAgentDir: piAgentDirOf(env, requireHomeDir(env)), claudeDir: claudeDirOf(env, requireHomeDir(env)), codexDir: codexDirOf(env, requireHomeDir(env)), geminiDir: geminiDirOf(env, requireHomeDir(env)), copilotDir: copilotDirOf(env, requireHomeDir(env)), kiroDir: kiroDirOf(env, requireHomeDir(env)), opencodeDir: opencodeDirOf(env, requireHomeDir(env)) }),
@@ -53938,7 +53973,7 @@ async function runDoctorChecks(ctx, adapter, host0) {
     D6: () => checkMcp(ctx, adapter),
     D7: () => checkProject({ project, adapter, piCwd: host.piCwd }),
     D8: async () => {
-      const r = await checkDb(project);
+      const r = await checkDb(project, { bundleDir: host.bundleDir, version: bundleVersion(host.bundleDir), sha: BUNDLE_SHA });
       integrityFailed = r.integrityFailed;
       orphan = r.orphan;
       return r.row;
@@ -53969,7 +54004,7 @@ async function noProjectRows(ctx, adapter, host, missing2) {
   const wait = (id) => () => needsProjectRow(id);
   const checks = {
     D1: () => checkVersion({ bundleSha: BUNDLE_SHA, version: bundleVersion(host.bundleDir), registryUrl: D1_REGISTRY_URL, timeoutMs: DOCTOR_GIT_TIMEOUT_MS, env: buildChildEnv(env), cwd: process.cwd(), signal: ctx.signal, updateCommand: d1UpdateCommand(adapter.id, env, other) }),
-    D2: () => checkNode({ nodeVersion: process.version, bunVersion: process.versions.bun }),
+    D2: () => checkNode({ nodeVersion: process.version, bunVersion: process.versions.bun, pathNode: { cwd: process.cwd(), env: buildChildEnv(env), signal: ctx.signal, timeoutMs: DOCTOR_GIT_TIMEOUT_MS } }),
     D3: other !== void 0 ? () => unsupportedRow("D3", other) : wait("D3"),
     D4: () => checkV1Leftovers(adapter.id, requireHomeDir(env), { piAgentDir: piAgentDirOf(env, requireHomeDir(env)), claudeDir: claudeDirOf(env, requireHomeDir(env)), codexDir: codexDirOf(env, requireHomeDir(env)), geminiDir: geminiDirOf(env, requireHomeDir(env)), copilotDir: copilotDirOf(env, requireHomeDir(env)), kiroDir: kiroDirOf(env, requireHomeDir(env)), opencodeDir: opencodeDirOf(env, requireHomeDir(env)) }),
     D5: other !== void 0 ? () => unsupportedRow("D5", other) : wait("D5"),
@@ -58580,7 +58615,8 @@ function pathItems(input, project, hostRoots) {
       read: () => readUtf8(f.absPath)
     }));
   }
-  return [{ sourceKind: "path", label: pathLabel(base === "" ? input.path : base), kind: kindOfPath(abs), read: () => readUtf8(abs) }];
+  const file2 = pathLabel(base === "" ? input.path : base);
+  return [{ sourceKind: "path", label: input.source ?? file2, kind: kindOfPath(abs), read: () => readUtf8(abs), ...input.source === void 0 ? {} : { file: file2 } }];
 }
 async function itemsOf(input, ctx) {
   if (input.content !== void 0) {
@@ -58591,7 +58627,7 @@ async function itemsOf(input, ctx) {
   }
   if (input.path !== void 0) {
     const items = pathItems({ ...input, path: input.path }, ctx.project, ctx.hostRoots);
-    return { items, from: items.length === 1 ? items[0].label : pathLabel(input.path) };
+    return { items, from: items.length === 1 ? items[0].label : pathLabel(input.path), ...items[0]?.file === void 0 ? {} : { file: items[0].file } };
   }
   const res = await safeFetch(input.url ?? "", AbortSignal.any([ctx.signal, AbortSignal.timeout(EXEC_TIMEOUT_MS)]));
   const text = res.body.toString("utf8");
@@ -58648,13 +58684,13 @@ async function handler4(input, ctx) {
       closeDb(db);
     }
     const head = "Indexed " + sources + " source(s), " + chunks + " chunk(s) from ";
-    const first = sources === 1 && lastId > 0 ? head + sourceHandle(lastId) + ". " + indexedLabelLine(from, lastId) : head + shownLabel(from, null) + ".";
+    const first = sources === 1 && lastId > 0 ? head + sourceHandle(lastId) + ". " + indexedLabelLine(from, lastId) + (got.file === void 0 ? "" : " (file: " + got.file + ")") : head + shownLabel(from, null) + ".";
     const line = [first, ...notes].join("\n");
     return {
       text: capBytes(line, OUTPUT_CAP).text,
       isError: false,
       sandboxBytes: bytes5,
-      journal: { kind: "index", key: from, path: from, exit_code: null }
+      journal: { kind: "index", key: from, path: got.file ?? from, exit_code: null }
     };
   } catch (err) {
     if (err instanceof CtxError) return { text: err.toLine(), isError: true, sandboxBytes: 0, ...err.code === "OUTSIDE_ROOT" ? { outsideRoot: true } : {} };
@@ -59049,7 +59085,7 @@ var ctxStatsSchema = external_exports.object({}, {
   error: (issue4) => issue4.code === "unrecognized_keys" ? STATS_UNKNOWN_FIELD_LINE : void 0
 }).strict();
 var CALLS = "tool IS NOT NULL AND kind <> 'cost' AND tool <> 'ctx_stats'";
-var GROUPS = `SELECT session_id, agent, COUNT(*) AS calls, COALESCE(SUM(sandbox_bytes), 0) AS produced, COALESCE(SUM(returned_bytes), 0) AS returned FROM events WHERE ${CALLS} GROUP BY session_id, agent ORDER BY agent, session_id`;
+var GROUPS = `SELECT session_id, agent, subagent, COUNT(*) AS calls, COALESCE(SUM(sandbox_bytes), 0) AS produced, COALESCE(SUM(returned_bytes), 0) AS returned FROM events WHERE ${CALLS} GROUP BY session_id, agent, subagent ORDER BY agent, session_id, subagent`;
 var TOOLS = `SELECT tool, COUNT(*) AS calls, COALESCE(SUM(sandbox_bytes), 0) AS produced, COALESCE(SUM(returned_bytes), 0) AS returned FROM events WHERE ${CALLS} GROUP BY tool`;
 var KINDS = "SELECT kind, COALESCE(SUM(session_id = ?), 0) AS s, COUNT(*) AS p FROM events WHERE kind <> 'cost' AND (tool IS NULL OR tool <> 'ctx_stats') GROUP BY kind";
 var META = `SELECT COUNT(DISTINCT session_id) AS sessions, COUNT(DISTINCT agent) AS agents, COUNT(DISTINCT created_at / ${MS_PER_DAY}) AS days FROM events WHERE ${CALLS}`;
@@ -59099,7 +59135,12 @@ function totals(r) {
   return { calls: Number(r.calls), produced, returned, saved: Math.max(0, produced - returned) };
 }
 function readFacts(raw, sessionId) {
-  const groups = raw.prepare(GROUPS).all().map((r) => ({ session: String(r.session_id), agent: String(r.agent), ...totals(r) }));
+  const groups = raw.prepare(GROUPS).all().map((r) => ({
+    session: String(r.session_id),
+    agent: String(r.agent),
+    subagent: r.subagent === null ? null : String(r.subagent),
+    ...totals(r)
+  }));
   const tools = raw.prepare(TOOLS).all().map((r) => ({ name: String(r.tool), ...totals(r) }));
   const kinds = /* @__PURE__ */ new Map();
   for (const r of raw.prepare(KINDS).all(sessionId)) kinds.set(String(r.kind), { session: Number(r.s), project: Number(r.p) });
@@ -59125,6 +59166,11 @@ function readFacts(raw, sessionId) {
     redirected: Number(runs.n),
     week: readWeek(raw, last2)
   };
+}
+function subagentsOf(groups, agent) {
+  const subs = /* @__PURE__ */ new Map();
+  for (const g of groups) if (g.agent === agent && g.subagent !== null) subs.set(g.subagent, [...subs.get(g.subagent) ?? [], g]);
+  return [...subs].map(([name, gs]) => ({ name, ...sum(gs) })).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 }
 function sum(groups) {
   return groups.reduce((t, g) => ({
@@ -59328,7 +59374,10 @@ function report(f, sessionId, agent) {
   const agents = /* @__PURE__ */ new Map();
   for (const g of f.groups) agents.set(g.agent, sum([agents.get(g.agent) ?? EMPTY4, g]));
   if (!agents.has(agent)) agents.set(agent, EMPTY4);
-  lines.push("By agent (this project)", ...table2("Agent", [...agents].map(([name, t]) => ({ name, ...t })).sort(bySaved)), "");
+  const hostRows = [...agents].map(([name, t]) => ({ name, ...t })).sort(bySaved);
+  const [agentHead, ...agentLines] = table2("Agent", hostRows);
+  const subLines = hostRows.map((h) => table2("", subagentsOf(f.groups, h.name).map((s) => ({ ...s, name: "  " + s.name }))).slice(1));
+  lines.push("By agent (this project)", agentHead, ...agentLines.flatMap((l, i) => [l, ...subLines[i]]), "");
   const maxKind = Math.max(0, ...[...f.kinds.values()].map((k) => k.project));
   lines.push("Kept in the session journal", "  " + "Journal".padEnd(LABEL_W) + right("Session", STATS_KIND_W) + right("Project", STATS_KIND_W));
   for (const [kind, name] of STATS_KIND_LABELS) {
@@ -59372,7 +59421,11 @@ async function handler7(_input, ctx) {
     tableRow("session", session),
     tableRow("project", project),
     tableRow("all-time", allTime),
-    ...agentIds.map((a) => tableRow("agent " + a, sum(groups.filter((g) => g.agent === a))))
+    ...agentIds.flatMap((a) => [
+      tableRow("agent " + a, sum(groups.filter((g) => g.agent === a))),
+      ...subagentsOf(groups, a).map((s) => tableRow("agent " + a + "/" + s.name, s))
+      // D-1437-STATS-ROW-1
+    ])
   ].join("\n");
   const summary = STATS_SUMMARY(reductionPct(allTime), reductionPct(session));
   const text = summary + "\n\n```text\n" + report(facts, ctx.sessionId, ctx.project.agent) + "\n```\n\n" + mdTable;
@@ -59842,20 +59895,73 @@ function callExample(tool) {
   const b = tool.description.indexOf("`", a + 1);
   return a < 0 || b < 0 ? tool.name + "({})" : tool.description.slice(a + 1, b);
 }
-function invalidCallLine(tool, issues) {
+var EXAMPLE_ARGS = /* @__PURE__ */ new Map();
+function exampleArgs(tool) {
+  const cached4 = EXAMPLE_ARGS.get(tool.name);
+  if (cached4 !== void 0) return cached4;
+  const call = callExample(tool);
+  const src = call.slice(tool.name.length + 1, -1);
+  let json2 = "";
+  let inString = false;
+  let keyStart = -1;
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (inString) {
+      json2 += c;
+      if (c === "\\") json2 += src[++i] ?? "";
+      else if (c === '"') inString = false;
+    } else if (keyStart >= 0) {
+      if (c === ":") {
+        json2 += '"' + src.slice(keyStart, i) + '":';
+        keyStart = -1;
+      }
+    } else {
+      json2 += c;
+      if (c === '"') inString = true;
+      else if ((c === "{" || c === ",") && src[i + 1] !== void 0 && src[i + 1] !== '"' && src[i + 1] !== "}" && src[i + 1] !== "{" && src[i + 1] !== "[") keyStart = i + 1;
+    }
+  }
+  let args = {};
+  try {
+    const v = JSON.parse(json2 === "" ? "{}" : json2);
+    if (v !== null && typeof v === "object" && !Array.isArray(v)) args = v;
+  } catch {
+  }
+  EXAMPLE_ARGS.set(tool.name, args);
+  return args;
+}
+var CORRECTED_CALL_CAP = 300;
+function correctedCall(tool, input) {
+  const example = callExample(tool);
+  if (input === null || typeof input !== "object" || Array.isArray(input)) return example;
+  let args = { ...exampleArgs(tool) };
+  if (!tool.schema.safeParse(args).success) return example;
+  for (const [key, value] of Object.entries(input)) {
+    const next = { ...args, [key]: value };
+    if (tool.schema.safeParse(next).success) args = next;
+  }
+  const call = tool.name + "({" + Object.entries(args).map(([k, v]) => k + ":" + JSON.stringify(v)).join(",") + "})";
+  return call.length <= CORRECTED_CALL_CAP ? call : example;
+}
+function invalidCallLine(tool, issues, input) {
+  const given = input !== null && typeof input === "object" && !Array.isArray(input) ? input : void 0;
   const parts = [];
+  let onlyMissing = given !== void 0 && issues.length > 0;
+  for (const issue4 of issues) {
+    if (issue4.path.length !== 1 || issue4.path[0] in (given ?? {})) onlyMissing = false;
+  }
   for (const issue4 of issues.slice(0, 3)) {
     const where = issue4.path.length === 0 ? "" : issue4.path.map(String).join(".") + ": ";
-    let one = (where + issue4.message).split("\n").join(" ").trim();
+    let one = (where + (onlyMissing ? "missing" : issue4.message)).split("\n").join(" ").trim();
     while (one.endsWith(".")) one = one.slice(0, -1);
     parts.push(one);
   }
   const detail = parts.length === 0 ? "Invalid arguments" : parts.join("; ");
-  return tool.name + ": " + detail + ". Correct call: " + callExample(tool);
+  return tool.name + ": " + detail + ". Correct call: " + (onlyMissing ? correctedCall(tool, given) : callExample(tool));
 }
 function checkCall(tool, input) {
   const parsed = tool.schema.safeParse(input);
-  return parsed.success ? { ok: true, data: parsed.data } : { ok: false, line: invalidCallLine(tool, parsed.error.issues) };
+  return parsed.success ? { ok: true, data: parsed.data } : { ok: false, line: invalidCallLine(tool, parsed.error.issues, input) };
 }
 
 // src/entries/is-entry.ts
@@ -59969,6 +60075,41 @@ function grantedFromInput(responses) {
   }
   return out;
 }
+var CC_AGENT = "claude-code";
+var CC_SESSION_META = "claudecode/sessionId";
+var CC_CALL_META = "claudecode/toolUseId";
+var CC_TMP_ENV = "CLAUDE_CODE_TMPDIR";
+var CC_TMP_DEFAULT = "/tmp";
+var CC_USER_DIR_PREFIX = "claude-";
+var CC_SCRATCHPAD_DIR = "scratchpad";
+var scratchpads = /* @__PURE__ */ new Map();
+function scratchpadOf(meta3, env) {
+  const uid = process.getuid?.();
+  const envKey = HOST_SESSION_ENV[CC_AGENT];
+  const sid = metaString(meta3, CC_SESSION_META) ?? (envKey === void 0 ? void 0 : env[envKey]);
+  if (uid === void 0 || sid === void 0 || sid === "" || sid === "." || sid === ".." || sid.includes("/")) return void 0;
+  const userDir = join26(env[CC_TMP_ENV] || CC_TMP_DEFAULT, CC_USER_DIR_PREFIX + uid);
+  const key = userDir + "\0" + sid;
+  const hit = scratchpads.get(key);
+  if (hit !== void 0) return hit;
+  if (!ownDir(userDir, uid)) return void 0;
+  for (const slug of readdirSync11(userDir)) {
+    const sessionDir = join26(userDir, slug, sid);
+    const dir = join26(sessionDir, CC_SCRATCHPAD_DIR);
+    if (!ownDir(dir, uid) || !ownDir(sessionDir, uid) || !ownDir(join26(userDir, slug), uid)) continue;
+    scratchpads.set(key, dir);
+    return dir;
+  }
+  return void 0;
+}
+function ownDir(p, uid) {
+  try {
+    const st = lstatSync2(p);
+    return st.isDirectory() && st.uid === uid;
+  } catch {
+    return false;
+  }
+}
 function listsRoots(envelope) {
   const caps = envelope?.[CLIENT_CAPABILITIES_META_KEY];
   return typeof caps === "object" && caps !== null && caps.roots !== void 0;
@@ -60071,7 +60212,15 @@ async function startServer(argv, env) {
       ) : null;
       const callCwd = baseCwd !== "" ? baseCwd : agyContext?.cwd ?? "";
       const fromInput = grantedFromInput(req.mcpReq.inputResponses);
-      const hostRoots = [...grantedFromMeta(meta3), ...fromInput ?? []];
+      const granted = [...grantedFromMeta(meta3), ...fromInput ?? []];
+      let hostRoots;
+      const hostRootsOf = () => {
+        if (hostRoots === void 0) {
+          const scratchpad = agent === CC_AGENT ? scratchpadOf(meta3, env) : void 0;
+          hostRoots = scratchpad === void 0 ? granted : [...granted, scratchpad];
+        }
+        return hostRoots.length === 0 ? void 0 : hostRoots;
+      };
       let project;
       const projectOf = () => {
         if (agent === void 0) throw new CtxError("NO_PROJECT", { kind: "--agent" });
@@ -60086,10 +60235,12 @@ async function startServer(argv, env) {
         },
         ...agent === void 0 ? {} : { agent },
         // D-1410-DOCTOR-NO-PROJECT-1
-        ...hostRoots.length === 0 ? {} : { hostRoots },
-        // D-1398-HOST-ROOTS-1
+        get hostRoots() {
+          return hostRootsOf();
+        },
         sessionId,
         turn: metaNumber(meta3, "turn") ?? 0,
+        ...agent === CC_AGENT && metaString(meta3, CC_CALL_META) !== void 0 ? { callId: metaString(meta3, CC_CALL_META) } : {},
         signal: req.mcpReq.signal,
         clientInfo: server.server.getClientVersion(),
         protocolVersion: server.server.getNegotiatedProtocolVersion() ?? ""

@@ -21,6 +21,7 @@ import { nodeTooOld } from "../core/hooks/fallback.ts";
 import { ADAPTERS, getAdapter } from "../adapters/table.ts";
 import type { AgentId, HostConfigFormat, V1Finding } from "../core/contracts/types.ts";
 import { detectV1 } from "../core/ops/detect-v1.ts";
+import { channelOf, compareVersions } from "../core/ops/doctor-env.ts";
 import { isNativeOpencodeEntry, OPENCODE_PACKAGE_DIR_HINT, opencodeDirPlugin, opencodeDirPlugins, opencodePluginDirs, opencodeProjectDir } from "../core/ops/doctor-config.ts";
 import { atomicWriteFile, renameWithRetry, unlinkWithRetry } from "../core/ops/atomic-file.ts";
 import { editHostConfigText, hostConfigValueAt, parseHostConfig } from "../core/ops/host-config.ts";
@@ -423,7 +424,8 @@ function planRow(row: CheckRow, listed: boolean, stale: boolean, env: SetupConte
 // ---------- verify ----------
 
 function listCheck(row: CheckRow, env: SetupContext["env"]): Check | undefined {
-  return listState(row, env).check;
+  const ls = listState(row, env);
+  return ls.noList ? undefined : ls.check;
 }
 
 const STATUS_KEY = "Status:";
@@ -522,7 +524,32 @@ function codexGetCheck(what: string, r: ReturnType<typeof spawnSync>): Check {
   return { name: "list", ok: false, detail: `${what} does not find ${SERVER_KEY}: ${host}` };
 }
 
-type ListState = { check?: Check; status: PluginStatus; broken?: string };
+/** noList: #1428 D-1428-GEMINI-LINK-LIST-1, the host list command gave no extension list (an error answer or exit). */
+type ListState = { check?: Check; status: PluginStatus; broken?: string; noList?: true };
+
+/** gemini-cli `extensions list`: "No extensions installed." or a block per extension whose header starts in column 0 as
+ *  "<mark> <name> (<version>)". Any other answer (a 402 auth JSON with exit 0, a settings error) is no list. */
+const GEMINI_NO_EXTENSIONS = "No extensions installed.";
+function extensionListAnswered(out: string): boolean {
+  return out.split("\n").some((raw) => {
+    const l = raw.trimEnd();
+    return l === GEMINI_NO_EXTENSIONS || (l.length > 0 && !l.startsWith(" ") && l.includes(" (") && l.endsWith(")"));
+  });
+}
+
+const GEMINI_INSTALL_META = ".gemini-extension-install.json";
+/** #1428 D-1428-GEMINI-LINK-LIST-1: `gemini extensions link <pkgDir>` writes <gemini dir>/extensions/<name>/
+ *  .gemini-extension-install.json { source: <pkgDir>, type: "link" }. With no list answer, that file and the package hook
+ *  file show what gemini loads. */
+function linkedExtension(row: CheckRow, ctx: SetupContext): Check {
+  const file = path.join(geminiDirOf(ctx.env, ctx.home), "extensions", SERVER_KEY, GEMINI_INSTALL_META);
+  let doc: unknown;
+  try { doc = JSON.parse(readOr(file) ?? ""); } catch { doc = undefined; }
+  const linked = isObj(doc) && doc.type === "link" && typeof doc.source === "string" && path.resolve(doc.source) === path.resolve(ctx.pkgDir);
+  if (!linked) return { name: "hook-registered", ok: false, detail: `${file} does not link ${ctx.pkgDir}; run: ${NATIVE_INSTALL.gemini[0]}` };
+  const n = row.nativePlugin;
+  return n ? diskHookCheck(row, n, ctx.pkgDir) : { name: "hook-registered", ok: true };
+}
 /** One run of the host list command (claude plugin list takes ~1.8 s): the list check and the plugin status share it. */
 function listState(row: CheckRow, env: SetupContext["env"]): ListState {
   const l = row.listCommand;
@@ -540,6 +567,13 @@ function listState(row: CheckRow, env: SetupContext["env"]): ListState {
   if (l.reader === "codex-mcp-get") return { check: codexGetCheck(what, r), status: undefined };
   // Gemini 0.65.0 writes the list to stderr (D-INST-2), so both streams count.
   const out = `${r.stdout}${r.stderr}`;
+  // #1428 D-1428-GEMINI-LINK-LIST-1 (as D-1386-OC-LIST-EXIT-1): no list says nothing about our entry. The list check is a
+  // WARN that quotes gemini's own lines; hook-registered reads the link on disk. A list without our entry stays red.
+  // An exit-0 answer that names context-mode stays a list hit, as before #1428.
+  if (row.id === "gemini" && (r.status !== 0 || (!extensionListAnswered(out) && !out.includes(SERVER_KEY)))) {
+    const host = `${r.stderr}${r.stdout}`.split("\n").map((l) => l.trim()).filter(Boolean).slice(0, 3).join(" ").slice(0, 300);
+    return { check: { name: "list", ok: true, warn: true, detail: `${what} gave no extension list (exit ${r.status}): ${host || "no output"}; context-mode checked the linked extension on disk` }, status: undefined, noList: true };
+  }
   const ok = r.status === 0 && out.includes("context-mode");
   const check: Check = { name: "list", ok, detail: ok ? undefined : `${what} does not list context-mode` };
   return { check, status: r.status === 0 ? statusOf(row, `${r.stdout}`) : undefined, broken: r.status === 0 ? undefined : hostBroken(l.bin, out) };
@@ -589,8 +623,9 @@ function copyFix(c: NonNullable<CheckRow["copy"]>): string {
   return `${c.profile}${c.bin} ${c.marketplace.join(" ")} && ${c.profile}${c.bin} ${c.refresh.join(" ")}`;
 }
 
-/** The recorded copy version that differs from the package, when there is one. */
-function staleCopy(row: CheckRow, pkgDir: string): { old: string; pkg: string } | undefined | Check {
+/** The recorded copy version that differs from the package, when there is one. #1434: `ahead` when every differing
+ *  copy is newer than the package (compareVersions): then the package is the old side and npm's own update fixes it. */
+function staleCopy(row: CheckRow, pkgDir: string): { old: string; pkg: string; ahead: boolean } | undefined | Check {
   const c = row.copy;
   const pkg = packageVersion(pkgDir);
   const text = c ? readOr(c.file) : undefined;
@@ -603,8 +638,15 @@ function staleCopy(row: CheckRow, pkgDir: string): { old: string; pkg: string } 
   if (!Array.isArray(entries)) return undefined;
   const versions = entries.filter(isObj).map((e) => e.version).filter((v): v is string => typeof v === "string");
   if (!versions.length) return undefined;
-  const old = versions.find((v) => v !== pkg);
-  return old === undefined ? { name: "copy", ok: true } : { old, pkg };
+  const differ = versions.filter((v) => v !== pkg);
+  if (!differ.length) return { name: "copy", ok: true };
+  const behind = differ.find((v) => compareVersions(v, pkg) !== 1);
+  return behind === undefined ? { old: differ[0], pkg, ahead: true } : { old: behind, pkg, ahead: false };
+}
+
+/** #1434: the host runs a newer copy than the installed package. The plugin works; npm's update brings the package level. */
+function aheadWarn(c: NonNullable<CheckRow["copy"]>, r: { old: string; pkg: string }): Check {
+  return { name: "copy", ok: true, warn: true, detail: `${c.host} runs context-mode ${r.old}, the installed package is ${r.pkg}; update the package: npm install -g context-mode@${channelOf(r.old)}` };
 }
 
 /** D-US-1: a host that runs a copy of the package must run the installed version. No record, no check: list covers it. */
@@ -612,6 +654,7 @@ function copyCheck(row: CheckRow, pkgDir: string): Check | undefined {
   const r = staleCopy(row, pkgDir);
   if (r === undefined || "name" in r) return r;
   const c = row.copy as NonNullable<CheckRow["copy"]>;
+  if (r.ahead) return aheadWarn(c, r);
   return { name: "copy", ok: false, detail: `${c.host} runs context-mode ${r.old}, the installed package is ${r.pkg}; run ${copyFix(c)}` };
 }
 
@@ -620,6 +663,7 @@ function copyWarn(row: CheckRow, pkgDir: string, refreshNotes: string[]): Check 
   const r = staleCopy(row, pkgDir);
   if (r === undefined || "name" in r) return undefined;
   const c = row.copy as NonNullable<CheckRow["copy"]>;
+  if (r.ahead) return aheadWarn(c, r);
   const why = refreshNotes.length ? ` (${refreshNotes.join("; ")})` : "";
   return { name: "copy", ok: true, warn: true, detail: `${c.host} still runs context-mode ${r.old}, the installed package is ${r.pkg}${why}; run ${copyFix(c)}` };
 }
@@ -984,6 +1028,10 @@ function nativeState(row: CheckRow, env: SetupContext["env"], home: string): Nat
     const cmd = [n.bin, ...n.args].join(" ");
     return { ...none, stopped: `${cmd} stopped before it finished (${why}); it names ${n.plugin}, run ${cmd} in a terminal` };
   }
+  // D-1427-CODEX-PLUGIN-SCOPE-1: a list killed at the budget said nothing; the setup-path fallback would hide the timeout.
+  if ((r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") {
+    return { ...none, stopped: `${[n.bin, ...n.args].join(" ")} did not answer in ${VERIFY_TIMEOUT_MS / 1000} s (${r.signal ?? "timeout"}); run it in a terminal` };
+  }
   if (n.format === "extension") {
     // Gemini 0.65.0 writes the extension list to stderr (D-INST-2).
     const out = `${r.stdout}${r.stderr}`;
@@ -1204,6 +1252,7 @@ async function enableCopilotHooks(row: CheckRow, ctx: SetupContext, run: Run): P
   try { edit = editHostConfigText(row.id, settings, text ?? "", "jsonc", [[["disabledHooks"], next]]); }
   catch (e) { if (e instanceof CtxError) throw new Error(parseFail(row, settings)); throw e; }
   assertWritable(row, settings);
+  makeCopilotDirs([settings], ctx);
   const raw = readRaw(settings);
   run.record({ agent: row.id, file: settings, existed: raw !== undefined }, raw);
   atomicWrite(settings, raw === undefined ? edit.text : withLayout(edit.text, hostLayout(raw)));
@@ -1227,7 +1276,7 @@ async function verifyRow(row: CheckRow, ctx: SetupContext, list: () => ListState
   if (cp) checks.push(cp);
   checks.push(await mcpCheck(row.serverCommand, env));
   if (row.hookCommand) checks.push(hookCheck(row, env));
-  checks.push(hookRegisteredCheck(row, env, l));
+  checks.push(ls.noList ? linkedExtension(row, ctx) : hookRegisteredCheck(row, env, l));
   const en = hookEnabledCheck(row, ls.status);
   if (en) checks.push(en);
   if (row.copilotSettings) checks.push(await copilotEnabledCheck(row, ctx));
@@ -1276,17 +1325,54 @@ function undo(dir: string, entries: Entry[], env: SetupContext["env"]): void {
   }
 }
 
-function takeLock(root: string, runId: string): string | undefined {
+/** D-COPILOT-PRIVATE-DIR-1 (#1432): Copilot CLI makes its storage dir (COPILOT_HOME, else ~/.copilot) with mode 700 and refuses
+ *  one that group or others can write. The VS Code hook file sits under ~/.copilot too (ADR-0020), so setup makes a missing
+ *  storage dir the same private way, under any umask. */
+function copilotDirs(ctx: SetupContext): string[] {
+  const own = copilotDirOf(ctx.env, ctx.home);
+  const home = path.join(ctx.home, ".copilot");
+  return own === home ? [own] : [own, home];
+}
+function makeCopilotDirs(files: string[], ctx: SetupContext): void {
+  for (const dir of copilotDirs(ctx)) {
+    if (!existsSync(dir) && files.some((f) => f.startsWith(dir + path.sep))) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+}
+/** The Copilot CLI storage dir when group or others can write it (mode bits; POSIX only), else undefined. */
+function openCopilotDir(row: CheckRow, ctx: SetupContext): string | undefined {
+  if (row.id !== "copilot-cli" || process.platform === "win32") return undefined;
+  const dir = copilotDirOf(ctx.env, ctx.home);
+  let mode: number;
+  try { mode = statSync(dir).mode; } catch { return undefined; }
+  return (mode & 0o022) !== 0 ? dir : undefined;
+}
+
+/** #1429 D-1429-LOCK-1: a setup run ends well before this (every agent at INSTALL_TIMEOUT_MS plus its verify). A lock
+ *  older than it is left over (pid reused after kill -9 or a closed terminal, pid 1), so the next run takes it over,
+ *  as ADR-0019 says: "the next run sees the lock, finishes or rolls back". */
+const LOCK_STALE_MS = 45 * 60_000; // 11 agents x (120 s install + 10 s verify rounds) stays under it
+
+/** The lock is held: the error names the holder (pid, runId, age) and the step that fixes it. */
+export const LOCK_HELD = "setup lock held";
+
+function takeLock(root: string, runId: string, again: string): string | undefined {
   const file = path.join(root, LOCK_FILE);
   mkdirSync(root, { recursive: true });
   for (let attempt = 0; attempt < 2; attempt++) {
-    try { writeFileSync(file, JSON.stringify({ pid: process.pid, runId }), { flag: "wx" }); return undefined; }
+    try { writeFileSync(file, JSON.stringify({ pid: process.pid, runId, startedAt: Date.now() }), { flag: "wx" }); return undefined; }
     catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-      let pid = 0;
-      try { pid = Number(JSON.parse(readFileSync(file, "utf8")).pid); } catch { /* unreadable lock = stale */ }
-      if (pid && pidAlive(pid)) return `setup lock ${file} is held by pid ${pid}; wait for that run or remove the lock`;
-      rmSync(file, { force: true }); // stale lock from a dead run
+      let pid = 0; let holder = "?"; let startedAt = 0;
+      try {
+        const l = JSON.parse(readFileSync(file, "utf8")) as { pid?: unknown; runId?: unknown; startedAt?: unknown };
+        pid = Number(l.pid); holder = String(l.runId ?? "?");
+        startedAt = typeof l.startedAt === "number" ? l.startedAt : statSync(file).mtimeMs; // a 2.2.4 lock has no startedAt
+      } catch { /* unreadable lock = stale */ }
+      const age = Date.now() - startedAt;
+      if (pid && age < LOCK_STALE_MS && pidAlive(pid)) {
+        return `${LOCK_HELD}: ${file} belongs to pid ${pid} (run ${holder}, started ${Math.max(0, Math.round(age / 1000))} s ago). Fix: wait for that run to end, then run ${again}`;
+      }
+      rmSync(file, { force: true }); // stale lock: a dead run, or older than any setup run
     }
   }
   return `setup lock ${file} could not be taken`;
@@ -1325,7 +1411,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
   const ids = opts.agents ?? detectAgents(reg, ctx);
   const root = dataRootOf(ctx.env, ctx.home); // #1318 D-DATA-DIR-ENV-1
   if (!opts.dryRun) {
-    const held = takeLock(root, runId);
+    const held = takeLock(root, runId, "context-mode setup again");
     if (held) return { exitCode: 1, agents: [], error: held };
   }
   const run = new Run(root, runId);
@@ -1364,11 +1450,13 @@ async function setupRow(row: CheckRow, ctx: SetupContext, run: Run, dryRun: bool
     res.bin = hb.file;
   }
   if (!row.config && !row.cli) return { ...res, status: "SKIPPED", reason: `${row.id}: no setup path in the registry` };
+  const open = openCopilotDir(row, ctx); // D-COPILOT-PRIVATE-DIR-1: the host refuses this dir, so its mode is the one fix
+  if (open) return { ...res, status: "FAIL", reason: `${open} is writable by group or others; Copilot CLI keeps its storage dir private`, fix: `chmod go-w ${open}` };
   let plan: Plan;
   try {
     const ls = needsBin ? list() : { status: undefined, check: undefined, broken: undefined };
     if (ls.broken) return { ...res, status: "SKIPPED", reason: ls.broken };
-    const listed = ls.check?.ok === true;
+    const listed = ls.check?.ok === true && (!ls.noList || linkedExtension(row, ctx).ok);
     plan = planRow(row, listed, copyCheck(row, ctx.pkgDir)?.ok === false, ctx.env, listed && ls.status === "disabled");
     if (row.id === "omp") planOmpImport(row, plan.edits, ctx);
   } catch (e) { return { ...res, status: "FAIL", reason: (e as Error).message }; }
@@ -1378,6 +1466,7 @@ async function setupRow(row: CheckRow, ctx: SetupContext, run: Run, dryRun: bool
   res.changes = [...plan.edits.flatMap((e) => e.changes), ...[...plan.cli, ...plan.refresh].map((args) => ({ command: [row.cli!.bin, ...args] }))];
   if (dryRun) return res;
   try {
+    makeCopilotDirs(plan.edits.map((e) => e.file), ctx);
     for (const e of plan.edits) {
       assertWritable(row, e.file);
       const raw = readRaw(e.file); // the backup holds the bytes as they were, BOM and CRLF included
@@ -1549,7 +1638,7 @@ export function runRemove(opts: { home: string; env?: SetupContext["env"] }): { 
   const root = dataRootOf(env, opts.home); // #1318 D-DATA-DIR-ENV-1
   const base = path.join(root, BACKUP_DIR);
   if (!existsSync(base)) return { exitCode: 0, restored: 0 };
-  const held = takeLock(root, "remove");
+  const held = takeLock(root, "remove", "context-mode setup --remove --yes again");
   if (held) return { exitCode: 1, restored: 0, error: held };
   let restored = 0;
   try {

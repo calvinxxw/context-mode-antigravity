@@ -196,6 +196,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           UPSTREAM_SHA: ${{ steps.check.outputs.upstream_sha }}
           UPSTREAM_SHORT: ${{ steps.check.outputs.upstream_short }}
           UPSTREAM_VERSION: ${{ steps.check.outputs.upstream_version }}
@@ -203,7 +204,6 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          gh label create sync-upstream --force --color "D93F0B" --description "Upstream sync status and conflicts" >/dev/null 2>&1 || true
 
           BODY=$(cat <<EOF
           Automatic upstream sync encountered source merge conflicts and left \`main\` unchanged.
@@ -249,6 +249,9 @@ jobs:
               gh issue create \
                 --title "[sync-upstream] Merge conflict syncing upstream v${UPSTREAM_VERSION} (${UPSTREAM_SHORT})" \
                 --label sync-upstream \
+                --body "$BODY" \
+              || gh issue create \
+                --title "[sync-upstream] Merge conflict syncing upstream v${UPSTREAM_VERSION} (${UPSTREAM_SHORT})" \
                 --body "$BODY" || true
             fi
           else
@@ -294,6 +297,7 @@ jobs:
             console.log("repo-github-files: ok");
           '
           node --test \
+            tests/antigravity-agy-fast-compat.test.mjs \
             tests/0007-identity.test.mjs \
             tests/0010-doctor-upgrade.test.mjs \
             tests/0018-build.test.mjs \
@@ -308,6 +312,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.SYNC_PAT || github.token }}
+          GH_REPO: ${{ github.repository }}
           MODE: ${{ inputs.mode || 'direct' }}
           MERGE_STATUS: ${{ steps.merge.outputs.status }}
           BEHIND: ${{ steps.check.outputs.behind }}
@@ -385,6 +390,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           UPSTREAM_SHORT: ${{ steps.check.outputs.upstream_short }}
           UPSTREAM_VERSION: ${{ steps.check.outputs.upstream_version }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
