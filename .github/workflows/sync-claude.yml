@@ -1,0 +1,139 @@
+# Keeps the `claude` branch (Claude Code × agy-fast adaptation) equal to `main` plus its own patches.
+# main itself follows mksglu/context-mode through sync-upstream.yml; this job merges main into claude after every
+# change to main, resolves conflicts on generated bundles by taking main's copy, rebuilds every bundle from the merged
+# sources, runs the checks, and pushes claude. A conflict in hand-written files fails the job for a human to resolve.
+# Scheduled and workflow_run triggers only fire from the default branch, so this file lives on main.
+name: Sync Claude Branch
+on:
+  push:
+    branches: [main]
+  workflow_run:
+    workflows: ["Sync Upstream"]
+    types: [completed]
+  schedule:
+    # Daily at 03:00 UTC, an hour after sync-upstream (catches a main push made with the built-in token).
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: sync-claude
+  cancel-in-progress: false
+env:
+  NODE_VERSION: "24.15.0"
+  CLAUDE_BRANCH: claude
+jobs:
+  sync:
+    name: Merge main into claude & rebuild bundles
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout claude branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CLAUDE_BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_PAT || github.token }}
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Merge main
+        id: merge
+        shell: bash
+        env:
+          HAS_SYNC_PAT: ${{ secrets.SYNC_PAT != '' && 'true' || '' }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config commit.gpgsign false
+          git fetch --no-tags origin main
+          BEHIND=$(git rev-list --count HEAD..origin/main)
+          echo "behind=$BEHIND" >> "$GITHUB_OUTPUT"
+          if [ "$BEHIND" -eq 0 ]; then
+            echo "claude already contains main"
+            exit 0
+          fi
+
+          is_generated_path() {
+            case "$1" in
+              plugins/*|\
+              .claude-plugin/marketplace.json|\
+              .claude-plugin/plugin.json|\
+              .codex-plugin/plugin.json|\
+              .agents/plugins/marketplace.json|\
+              .antigravity-plugin/plugin.json|\
+              gemini-extension.json|\
+              qwen-extension.json|\
+              hooks/hooks.json|\
+              hooks/qwen.json|\
+              hooks.json|\
+              mcp_config.json)
+                return 0 ;;
+              *)
+                return 1 ;;
+            esac
+          }
+
+          set +e
+          git merge --no-commit --no-ff origin/main
+          MERGE_EXIT=$?
+          set -e
+          if [ "$MERGE_EXIT" -ne 0 ]; then
+            while IFS= read -r f; do
+              [ -z "$f" ] && continue
+              if is_generated_path "$f"; then
+                echo "Generated file conflict (rebuilt below): $f"
+                if git cat-file -e "origin/main:$f" 2>/dev/null; then
+                  git checkout --theirs -- "$f"
+                  git add -- "$f"
+                else
+                  git rm -f --ignore-unmatch -- "$f"
+                fi
+              fi
+            done <<< "$(git diff --name-only --diff-filter=U)"
+          fi
+          LEFT=$(git diff --name-only --diff-filter=U)
+          if [ -n "$LEFT" ]; then
+            echo "::error::claude patches conflict with main in hand-written files:"
+            echo "$LEFT"
+            exit 1
+          fi
+
+          # The built-in token cannot push workflow changes: keep claude's copies unless a PAT is set.
+          if [ -z "$HAS_SYNC_PAT" ]; then
+            for wf in $(git diff --cached --name-only -- .github/workflows/); do
+              if git cat-file -e "HEAD:$wf" 2>/dev/null; then git checkout HEAD -- "$wf"; else git rm -f --ignore-unmatch -- "$wf"; fi
+            done
+          fi
+
+      - name: Rebuild bundles and verify
+        if: steps.merge.outputs.behind != '0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/ci-install.mjs --no-package-lock
+          # x.y.z-claude.N: Claude Code caches plugins by version, so a claude build never reuses upstream's x.y.z.
+          VERSION=$(node scripts/release/claude-version.mjs)
+          SHA=$(git rev-parse origin/main)
+          rm -rf release-out
+          node build/build.mjs --out release-out --version "$VERSION" --sha "$SHA"
+          node build/main-tree.mjs --pkg release-out --repo . --version "$VERSION"
+          node build/prompt-lint.mjs --out release-out
+          node build/build.mjs --generated-only
+          npm run typecheck
+          node build/check-removed.mjs
+          node build/check-secrets.mjs
+          node --test tests/claude-branch.test.mjs tests/claude-agy-fast-compat.test.mjs tests/antigravity-agy-fast-compat.test.mjs
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Commit and push claude
+        if: steps.merge.outputs.behind != '0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf release-out
+          git add -A
+          git commit -m "chore(claude-sync): merge main ($(git rev-parse --short origin/main)) and rebuild bundles v${VERSION}"
+          git push origin "HEAD:refs/heads/${CLAUDE_BRANCH}"
