@@ -112,7 +112,21 @@ function canonicalName(name: string, args: Record<string, unknown>, event: Event
   return "mcp:" + rest.slice(0, sep) + ":" + rest.slice(sep + MCP_SEP.length);
 }
 
-/** Extract command summary from agy-fast run_checks `{ commands: [{ name?, command }] }` (supports JSON string commands). */
+/** Parse a value that may already be a record or a stringified JSON object (agy-fast v0.3.5 #124 recovery). */
+function parseRecordItem(item: unknown): Record<string, unknown> | null {
+  if (isRecord(item)) return item;
+  if (typeof item === "string") {
+    try {
+      const parsed = JSON.parse(item);
+      return isRecord(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/** Extract command summary from agy-fast run_checks `{ commands: [{ name?, command }] }` (supports JSON string array or items). */
 function extractRunChecksCommand(args: Record<string, unknown>): string | undefined {
   let cmdsRaw = own(args, "commands");
   if (typeof cmdsRaw === "string") {
@@ -121,14 +135,15 @@ function extractRunChecksCommand(args: Record<string, unknown>): string | undefi
   if (!Array.isArray(cmdsRaw)) return undefined;
   const parts: string[] = [];
   for (const item of cmdsRaw) {
-    if (!isRecord(item)) continue;
-    const cmd = str(own(item, "command")) ?? str(own(item, "name"));
+    const rec = parseRecordItem(item);
+    if (rec === null) continue;
+    const cmd = str(own(rec, "command")) ?? str(own(rec, "name"));
     if (cmd !== undefined) parts.push(cmd);
   }
   return parts.length > 0 ? parts.join(" && ") : undefined;
 }
 
-/** Extract file paths from agy-fast apply_edits `{ cwd?, edits: [{ path }] }` (supports JSON string edits). */
+/** Extract file paths from agy-fast apply_edits `{ cwd?, edits: [{ path }] }` (supports JSON string array or items). */
 function extractBatchEditPaths(args: Record<string, unknown>): string[] {
   let editsRaw = own(args, "edits");
   if (typeof editsRaw === "string") {
@@ -138,8 +153,9 @@ function extractBatchEditPaths(args: Record<string, unknown>): string[] {
   const baseCwd = str(own(args, "cwd"));
   const paths: string[] = [];
   for (const item of editsRaw) {
-    if (!isRecord(item)) continue;
-    const rawPath = str(own(item, "path"));
+    const rec = parseRecordItem(item);
+    if (rec === null) continue;
+    const rawPath = str(own(rec, "path"));
     if (rawPath === undefined) continue;
     const resolved = baseCwd !== undefined && !isAbsolute(rawPath) ? resolve(baseCwd, rawPath) : rawPath;
     if (!paths.includes(resolved)) paths.push(resolved);

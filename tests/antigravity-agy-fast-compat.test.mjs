@@ -342,6 +342,39 @@ describe("Antigravity × agy-fast compatibility patches", () => {
     assert.equal(postEagerCheck.tool?.canonicalName, "Bash");
     assert.equal(postEagerCheck.tool?.input.command, "npm run typecheck && npm test");
 
+    // agy-fast v0.3.5 (#124): stringified JSON elements inside commands/edits arrays are also extracted
+    const postStringifiedItems = decode({
+      hookEventName: "PostToolUse",
+      conversationId: sessionId,
+      cwd: work,
+      toolCall: {
+        name: "mcp_agy-fast_fast_run_checks",
+        args: {
+          commands: [
+            JSON.stringify({ name: "tc", command: "npm run typecheck" }),
+            JSON.stringify({ name: "lint", command: "npm run lint" }),
+          ],
+        },
+      },
+    });
+    assert.equal(postStringifiedItems.tool?.canonicalName, "Bash");
+    assert.equal(postStringifiedItems.tool?.input.command, "npm run typecheck && npm run lint");
+
+    const postStringifiedEdits = decode({
+      hookEventName: "PostToolUse",
+      conversationId: sessionId,
+      cwd: work,
+      toolCall: {
+        name: "mcp_agy-fast_fast_apply_edits",
+        args: {
+          cwd: work,
+          edits: [JSON.stringify({ path: "src/str.ts", hunks: [] })],
+        },
+      },
+    });
+    assert.equal(postStringifiedEdits.tool?.canonicalName, "Edit");
+    assert.deepEqual(postStringifiedEdits.tool?.input.file_paths, [path.resolve(work, "src/str.ts")]);
+
     // 1. Eager run_checks success -> kind "cmd"
     await handleHook("antigravity", {
       hookEventName: "PostToolUse",

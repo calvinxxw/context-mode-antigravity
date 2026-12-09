@@ -1625,6 +1625,18 @@ function canonicalName6(name, args, event) {
   if (sep3 <= 0 || sep3 === rest.length - 1) return name;
   return "mcp:" + rest.slice(0, sep3) + ":" + rest.slice(sep3 + MCP_SEP4.length);
 }
+function parseRecordItem(item) {
+  if (isRecord3(item)) return item;
+  if (typeof item === "string") {
+    try {
+      const parsed = JSON.parse(item);
+      return isRecord3(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
 function extractRunChecksCommand(args) {
   let cmdsRaw = own2(args, "commands");
   if (typeof cmdsRaw === "string") {
@@ -1637,8 +1649,9 @@ function extractRunChecksCommand(args) {
   if (!Array.isArray(cmdsRaw)) return void 0;
   const parts = [];
   for (const item of cmdsRaw) {
-    if (!isRecord3(item)) continue;
-    const cmd = str(own2(item, "command")) ?? str(own2(item, "name"));
+    const rec = parseRecordItem(item);
+    if (rec === null) continue;
+    const cmd = str(own2(rec, "command")) ?? str(own2(rec, "name"));
     if (cmd !== void 0) parts.push(cmd);
   }
   return parts.length > 0 ? parts.join(" && ") : void 0;
@@ -1656,8 +1669,9 @@ function extractBatchEditPaths(args) {
   const baseCwd = str(own2(args, "cwd"));
   const paths = [];
   for (const item of editsRaw) {
-    if (!isRecord3(item)) continue;
-    const rawPath = str(own2(item, "path"));
+    const rec = parseRecordItem(item);
+    if (rec === null) continue;
+    const rawPath = str(own2(rec, "path"));
     if (rawPath === void 0) continue;
     const resolved = baseCwd !== void 0 && !isAbsolute(rawPath) ? resolve(baseCwd, rawPath) : rawPath;
     if (!paths.includes(resolved)) paths.push(resolved);
