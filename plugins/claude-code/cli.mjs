@@ -2523,7 +2523,9 @@ var ANSI_CSI = "[";
 var ANSI_OSC = "]";
 var ANSI_SGR_TERMINATOR = "m";
 var ANSI_ESCAPE_LINK = `${ANSI_OSC}8;;`;
-var GROUP_REGEX = new RegExp(`(?:\\${ANSI_CSI}(?<code>\\d+)m|\\${ANSI_ESCAPE_LINK}(?<uri>.*)${ANSI_ESCAPE_BELL})`, "y");
+var GROUP_REGEX = new RegExp(`(?:\\${ANSI_CSI}(?<code>\\d+)m|\\${ANSI_ESCAPE_LINK}(?<uri>[^${ANSI_ESCAPE_BELL}]*)${ANSI_ESCAPE_BELL})`, "y");
+var ESC_REGEX = new RegExp(`[${ESC}${CSI}
+]`, "g");
 var getClosingCode = (openingCode) => {
   if (openingCode >= 30 && openingCode <= 37)
     return 39;
@@ -2551,8 +2553,11 @@ var getClosingCode = (openingCode) => {
 };
 var wrapAnsiCode = (code) => `${ESC}${ANSI_CSI}${code}${ANSI_SGR_TERMINATOR}`;
 var wrapAnsiHyperlink = (url) => `${ESC}${ANSI_ESCAPE_LINK}${url}${ANSI_ESCAPE_BELL}`;
+var hasSegmenter = typeof Intl !== "undefined" && typeof Intl.Segmenter === "function";
+var segmenter = hasSegmenter ? new Intl.Segmenter() : void 0;
+var NON_ASCII_REGEX = new RegExp("\\P{ASCII}", "u");
 var wrapWord = (rows, word, columns) => {
-  const characters = word[Symbol.iterator]();
+  const characters = (segmenter && NON_ASCII_REGEX.test(word) ? Array.from(segmenter.segment(word), (segment) => segment.segment) : word)[Symbol.iterator]();
   let isInsideEscape = false;
   let isInsideLinkEscape = false;
   let lastRow = rows.at(-1);
@@ -2579,7 +2584,7 @@ var wrapWord = (rows, word, columns) => {
           isInsideEscape = false;
           isInsideLinkEscape = false;
         }
-      } else if (character === ANSI_SGR_TERMINATOR) {
+      } else if (character[0] === ANSI_SGR_TERMINATOR) {
         isInsideEscape = false;
       }
     } else {
@@ -2598,7 +2603,15 @@ var wrapWord = (rows, word, columns) => {
     rows[rows.length - 2] += rows.pop();
   }
 };
+var NON_PRINTABLE_ASCII_REGEX = /[^\x20-\x7E]/;
 var stringVisibleTrimSpacesRight = (string) => {
+  if (!NON_PRINTABLE_ASCII_REGEX.test(string)) {
+    let end = string.length;
+    while (end && string.charCodeAt(end - 1) === 32) {
+      end--;
+    }
+    return end === string.length ? string : string.slice(0, end);
+  }
   const words2 = string.split(" ");
   let last2 = words2.length;
   while (last2) {
@@ -2675,45 +2688,68 @@ var exec = (string, columns, options = {}) => {
     rows = rows.map((row) => stringVisibleTrimSpacesRight(row));
   }
   const preString = rows.join("\n");
-  let inSurrogate = false;
-  for (let i2 = 0; i2 < preString.length; i2++) {
-    const character = preString[i2];
-    returnValue += character;
-    if (!inSurrogate) {
-      inSurrogate = character >= "\uD800" && character <= "\uDBFF";
-      if (inSurrogate) {
-        continue;
-      }
-    } else {
-      inSurrogate = false;
+  const length = preString.length;
+  const close = () => {
+    if (escapeUrl) {
+      returnValue += wrapAnsiHyperlink("");
     }
-    if (character === ESC || character === CSI) {
-      GROUP_REGEX.lastIndex = i2 + 1;
-      const groupsResult = GROUP_REGEX.exec(preString);
-      const groups = groupsResult?.groups;
+    const closingCode = escapeCode ? getClosingCode(escapeCode) : void 0;
+    if (escapeCode && closingCode) {
+      returnValue += wrapAnsiCode(closingCode);
+    }
+  };
+  const reopen = () => {
+    if (escapeCode && getClosingCode(escapeCode)) {
+      returnValue += wrapAnsiCode(escapeCode);
+    }
+    if (escapeUrl) {
+      returnValue += wrapAnsiHyperlink(escapeUrl);
+    }
+  };
+  let i2 = 0;
+  while (i2 < length) {
+    ESC_REGEX.lastIndex = i2;
+    const special = ESC_REGEX.exec(preString);
+    if (special === null) {
+      returnValue += preString.slice(i2);
+      break;
+    }
+    const index = special.index;
+    if (index > i2) {
+      returnValue += preString.slice(i2, index);
+      if (preString[index] === "\n") {
+        close();
+      }
+    }
+    const character = preString[index];
+    returnValue += character;
+    if (character === "\n") {
+      if (preString[index + 1] === "\n") {
+        close();
+      } else {
+        reopen();
+      }
+      i2 = index + 1;
+      continue;
+    }
+    let end = index;
+    GROUP_REGEX.lastIndex = index + 1;
+    const groupsResult = GROUP_REGEX.exec(preString);
+    if (groupsResult) {
+      const groups = groupsResult.groups;
       if (groups?.code !== void 0) {
         const code = Number.parseFloat(groups.code);
         escapeCode = code === END_CODE ? void 0 : code;
       } else if (groups?.uri !== void 0) {
         escapeUrl = groups.uri.length === 0 ? void 0 : groups.uri;
       }
+      returnValue += groupsResult[0];
+      end += groupsResult[0].length;
     }
-    if (preString[i2 + 1] === "\n") {
-      if (escapeUrl) {
-        returnValue += wrapAnsiHyperlink("");
-      }
-      const closingCode = escapeCode ? getClosingCode(escapeCode) : void 0;
-      if (escapeCode && closingCode) {
-        returnValue += wrapAnsiCode(closingCode);
-      }
-    } else if (character === "\n") {
-      if (escapeCode && getClosingCode(escapeCode)) {
-        returnValue += wrapAnsiCode(escapeCode);
-      }
-      if (escapeUrl) {
-        returnValue += wrapAnsiHyperlink(escapeUrl);
-      }
+    if (preString[end + 1] === "\n") {
+      close();
     }
+    i2 = end + 1;
   }
   return returnValue;
 };
@@ -2727,7 +2763,7 @@ var ESC2 = "\x1B";
 var CSI2 = `${ESC2}[`;
 var cursor = {
   to(x2, y) {
-    if (!y)
+    if (y === void 0)
       return `${CSI2}${x2 + 1}G`;
     return `${CSI2}${y + 1};${x2 + 1}H`;
   },
@@ -2743,10 +2779,10 @@ var cursor = {
       ret += `${CSI2}${y}B`;
     return ret;
   },
-  up: (count = 1) => `${CSI2}${count}A`,
-  down: (count = 1) => `${CSI2}${count}B`,
-  forward: (count = 1) => `${CSI2}${count}C`,
-  backward: (count = 1) => `${CSI2}${count}D`,
+  up: (count = 1) => count === 0 ? "" : `${CSI2}${count}A`,
+  down: (count = 1) => count === 0 ? "" : `${CSI2}${count}B`,
+  forward: (count = 1) => count === 0 ? "" : `${CSI2}${count}C`,
+  backward: (count = 1) => count === 0 ? "" : `${CSI2}${count}D`,
   nextLine: (count = 1) => `${CSI2}E`.repeat(count),
   prevLine: (count = 1) => `${CSI2}F`.repeat(count),
   left: `${CSI2}G`,
