@@ -204,6 +204,7 @@ var REQUIRE_SECURITY_ENV = "CONTEXT_MODE_REQUIRE_SECURITY";
 var AGENT_FILE_EXT = ".md";
 var PROJECT_PLUGIN_SCOPES = Object.freeze(["local", "project"]);
 var PLUGIN_SCOPE_RANK = Object.freeze({ local: 0, project: 1, user: 2, managed: 2 });
+var SCRIPT_CALL_ID_PREFIXES = Object.freeze(["repl_", "toolu_cc_"]);
 var MCP_HINT_EVERY_DEFAULT = 10;
 function readHintEvery(raw) {
   if (raw === void 0 || raw.trim() === "") return MCP_HINT_EVERY_DEFAULT;
@@ -227,6 +228,7 @@ var DENY_INTENT_DEFAULT = "state what you need";
 var DENY_EXEC_TOOL = "ctx_execute";
 var DENY_WEBFETCH_TOOLS = Object.freeze(["ctx_index", "ctx_search"]);
 var USER_DENY_REASON_PREFIX = "Blocked by security policy: matches deny pattern ";
+var USER_ASK_REASON_PREFIX = "context-mode: this call matches your ask rule ";
 var POLICY_UNREADABLE_LINE = "context-mode: your deny rules could not be read. Fix: run ctx_doctor.";
 var PARSE_ERROR_DENY_LINE = "context-mode: could not parse this command; it may be blocked by your own rules. Run it through ctx_execute instead.";
 var HOOK_FAIL_TOOL_KEYS = Object.freeze(["tool_name", "toolName", "tool"]);
@@ -707,8 +709,15 @@ function outputOf(resp) {
   if (typeof resp === "object" && resp !== null && !Array.isArray(resp)) {
     const slot = textSlot(resp);
     if (slot !== null) return slot.text;
+    const { originalFile, ...seen } = resp;
+    if (typeof originalFile === "string") return JSON.stringify(seen);
   }
   return JSON.stringify(resp);
+}
+function editConfirmation(r) {
+  if (typeof r.filePath !== "string" || !("originalFile" in r) || !("structuredPatch" in r)) return null;
+  if (r.type === "create") return "File created successfully at: " + r.filePath;
+  return "The file " + r.filePath + " has been updated successfully.";
 }
 function textSlot(r) {
   const file = r.file;
@@ -766,6 +775,10 @@ function readResult(resp) {
   const text = outputOf(resp);
   const isError = typeof resp === "object" && resp !== null && resp.is_error === true;
   const info = { isError, bytes: Buffer.byteLength(text), text };
+  if (typeof resp === "object" && resp !== null && !Array.isArray(resp)) {
+    const confirm = editConfirmation(resp);
+    if (confirm !== null) info.bytes = Buffer.byteLength(confirm);
+  }
   if (typeof resp === "object" && resp !== null && !Array.isArray(resp) && isShellShape(resp)) info.shape = resp;
   if (typeof resp === "object" && resp !== null && !Array.isArray(resp) && !isShellShape(resp)) {
     if (textSlot(resp) !== null) info.shape = resp;
@@ -828,6 +841,8 @@ function encodeClaudeShape(ev, d, hasReplace2) {
       return out({ additionalContext: d.text });
     case "deny":
       return out({ permissionDecision: "deny", permissionDecisionReason: d.rewritten === void 0 ? d.reason : d.rewritten + "\n" + d.reason });
+    case "ask":
+      return out({ permissionDecision: "ask", permissionDecisionReason: d.reason });
     case "replace":
       return hasReplace2 && ev.event === "PostToolUse" ? out({ updatedToolOutput: replaceShape(ev, d.output) }) : { stdout: "", exitCode: 0 };
   }
@@ -1016,6 +1031,8 @@ function decode3(raw) {
 }
 function encode3(ev, d, _extra) {
   switch (d.kind) {
+    case "ask":
+    // D-1465-CC-ASK-1: ask rules come from Claude Code settings only; this host runs the call
     case "allow":
       return EMPTY2;
     case "hint":
@@ -1148,6 +1165,8 @@ function decode5(raw) {
 var EMPTY3 = { stdout: "", exitCode: 0 };
 function encode5(ev, d, _extra) {
   switch (d.kind) {
+    case "ask":
+    // D-1465-CC-ASK-1: ask rules come from Claude Code settings only; this host runs the call
     case "allow":
       return EMPTY3;
     case "hint":
@@ -1346,6 +1365,8 @@ function decode7(raw) {
 function encode7(ev, d, _extra) {
   if (ev.event === "UserPromptSubmit") return { stdout: d.kind === "hint" ? d.text : "", exitCode: 0 };
   switch (d.kind) {
+    case "ask":
+    // D-1465-CC-ASK-1: ask rules come from Claude Code settings only; this host runs the call
     case "allow":
       return { stdout: "", exitCode: 0 };
     case "hint":
@@ -1391,7 +1412,7 @@ var PI_EVENTS = {
   tool_call: { event: "PreToolUse" },
   tool_result: { event: "PostToolUse" }
 };
-var NATIVE_TO_CANONICAL6 = { bash: "Bash", read: "Read", edit: "Edit", write: "Write" };
+var NATIVE_TO_CANONICAL6 = { bash: "Bash", read: "Read", edit: "Edit", write: "Write", skill: "Skill" };
 function record(v) {
   return typeof v === "object" && v !== null && !Array.isArray(v) ? v : {};
 }
@@ -1437,7 +1458,7 @@ function stdoutFor(ev, d) {
 }
 function encode9(ev, d, _extra) {
   const out = stdoutFor(ev, d);
-  if (d?.kind === "allow") return out;
+  if (d?.kind === "allow" || d?.kind === "ask") return out;
   return { stdout: out.stdout, exitCode: out.exitCode, role: PI_ROLE, content: out.stdout, timestamp: Date.now() };
 }
 function checkPermission(out) {
@@ -1497,6 +1518,8 @@ function decode10(raw) {
 }
 function encode10(ev, d, _extra) {
   switch (d.kind) {
+    case "ask":
+    // D-1465-CC-ASK-1: ask rules come from Claude Code settings only; this host runs the call
     case "allow":
       return { stdout: "", exitCode: 0 };
     case "hint":
@@ -5567,6 +5590,10 @@ var CLAUDE_CODE_BUILT_INS = Object.freeze({
 function isSubagentCall(ev) {
   return ev.agentId !== void 0 && ev.agentId !== "";
 }
+function isScriptCall(ev) {
+  const id = ev.tool?.callId;
+  return id !== void 0 && SCRIPT_CALL_ID_PREFIXES.some((p) => id.startsWith(p));
+}
 
 // src/core/policy/unwrap.ts
 var NONE = "";
@@ -5814,6 +5841,38 @@ function denyPatternFromAny(text, patterns, from) {
   }
   return null;
 }
+var CODE_WORD_PUNCT = "_-.$";
+var ASCII_LAST = "\x7F";
+var SPACE_OR_TAB = " 	";
+function isCodeWord(ch) {
+  return ch >= "a" && ch <= "z" || ch >= "A" && ch <= "Z" || ch >= "0" && ch <= "9" || ch > ASCII_LAST || CODE_WORD_PUNCT.includes(ch);
+}
+function codeEnds(text, prefix) {
+  const n = text.length;
+  const ends = new Uint8Array(n + 1);
+  ends[n] = 1;
+  for (let k = 0; k < n; k++) {
+    const ch = text[k];
+    if (!isCodeWord(ch) && (prefix || !SPACE_OR_TAB.includes(ch))) ends[k] = 1;
+  }
+  return ends;
+}
+function codeTextHit(text, patterns) {
+  let prefixEnds = null;
+  let exactEnds = null;
+  for (const pattern of patterns) {
+    const p = parsePattern(pattern);
+    if (p === null || p.tool !== BASH_TOOL || !literalsPresent(p.glob, text)) continue;
+    const prefix = p.glob.endsWith(PREFIX_RULE);
+    const ends = prefix ? prefixEnds ??= codeEnds(text, true) : exactEnds ??= codeEnds(text, false);
+    const body = prefix ? p.glob.slice(0, p.glob.length - PREFIX_RULE.length) : p.glob;
+    const starts = matchStarts(tokenize(body, false), text, false, ends);
+    for (let j = 0; j <= text.length; j++) {
+      if (starts[j] === 1 && (j === 0 || !isCodeWord(text[j - 1]))) return pattern;
+    }
+  }
+  return null;
+}
 var DRIVE_PREFIX = /^[A-Za-z]:(?=\/)/;
 function toSlash(p) {
   return sep === "/" ? p : p.split(sep).join("/");
@@ -6015,12 +6074,26 @@ var SED_PRINT = "p";
 var SED_SCRIPT_FLAGS = ["-e", "--expression"];
 var EXE_SUFFIX = ".exe";
 var COMMAND_STARTS = ";&|(`\n\r";
+var PYTHON = "python";
+var NODE_EVAL = ["-e", "--eval", "-p", "--print"];
+var PS_COMMAND = ["-c", "-C", "-command", "-Command"];
+var INLINE_CODE_FLAGS = /* @__PURE__ */ new Map([
+  [PYTHON, ["-c"]],
+  ["py", ["-c"]],
+  ["node", NODE_EVAL],
+  ["bun", NODE_EVAL],
+  ["ruby", ["-e"]],
+  ["perl", ["-e", "-E"]],
+  ["php", ["-r"]],
+  ["pwsh", PS_COMMAND],
+  ["powershell", PS_COMMAND]
+]);
 var ALLOW = Object.freeze({ kind: "allow" });
 var deny = (reason) => ({ kind: "deny", reason });
 var str2 = (v) => typeof v === "string" ? v : void 0;
 var present = (v) => v !== void 0 && v !== null;
 var has = (list2, v) => list2.includes(v);
-function decide(ev, row, userDeny, root = ev.cwd) {
+function decide(ev, row, userDeny, root = ev.cwd, userAsk = []) {
   const tool = ev.tool;
   if (tool === void 0) return ALLOW;
   const canonical = tool.canonicalName;
@@ -6033,6 +6106,10 @@ function decide(ev, row, userDeny, root = ev.cwd) {
   } else rules = userDeny;
   const hit = userDenyHit(canonical, input, ev.cwd, rules);
   if (hit !== null) return deny(USER_DENY_REASON_PREFIX + hit);
+  if (canonical === CTX_EXECUTE || canonical === CTX_BATCH) {
+    const askHit = userDenyHit(canonical, input, ev.cwd, userAsk);
+    if (askHit !== null) return { kind: "ask", reason: USER_ASK_REASON_PREFIX + askHit };
+  }
   if (canonical === WEBFETCH) return webFetch(input, row);
   if (canonical === BASH) return bash(ev, row, input, rules, root);
   if (canonical === READ) return read(ev, row, input, root);
@@ -6076,7 +6153,7 @@ function userDenyHit(canonical, input, cwd, rules) {
     if (byFile !== null) return byFile;
     const code = str2(input.code);
     if (code === void 0) return null;
-    return isShellLanguage(input.language) ? shellHit(code, rules) : matchesAnyDenyPattern(code, rules);
+    return isShellLanguage(input.language) ? shellHit(code, rules) : codeTextHit(code, rules);
   }
   if (canonical === CTX_BATCH && Array.isArray(input.commands)) {
     for (const c of input.commands) {
@@ -6100,7 +6177,20 @@ function shellHit(cmd, rules) {
   const parsed = parseShell(cmd);
   if (!parsed.ok) return couldMatchRule(cmd, rules);
   for (const c of unwrap(parsed.commands)) {
-    const h = segmentHit(c, rules);
+    const h = segmentHit(c, rules) ?? inlineCodeHit(c, rules);
+    if (h !== null) return h;
+  }
+  return null;
+}
+function inlineCodeHit(c, rules) {
+  if (rules.length === 0) return null;
+  let name = c.argv0.toLowerCase();
+  if (name.endsWith(EXE_SUFFIX)) name = name.slice(0, name.length - EXE_SUFFIX.length);
+  const flags = INLINE_CODE_FLAGS.get(name.startsWith(PYTHON) ? PYTHON : name);
+  if (flags === void 0) return null;
+  for (let i = 0; i + 1 < c.args.length; i++) {
+    if (!flags.includes(c.args[i])) continue;
+    const h = codeTextHit(c.args[i + 1], rules);
     if (h !== null) return h;
   }
   return null;
@@ -6242,7 +6332,7 @@ function executeCanOpen(root, abs) {
   }
 }
 function read(ev, row, input, root) {
-  if (!present(input.offset) && !present(input.limit)) {
+  if (!present(input.offset) && !present(input.limit) && !isScriptCall(ev)) {
     const cap = readCapFor(ev.agent);
     for (const p of readPaths(input)) {
       const abs = resolve6(ev.cwd, p);
@@ -6560,7 +6650,9 @@ function containmentRootOf(dir, commonDir) {
   return commonRoot([dirname3(repoDir), ...worktrees]);
 }
 function resolveProject(agent, src) {
-  const source = sourceOf(agent);
+  return resolveProjectFrom(sourceOf(agent), agent, src);
+}
+function resolveProjectFrom(source, agent, src) {
   const dir = dirOf(source, src);
   if (dir === void 0) throw new CtxError("NO_PROJECT", { kind: source });
   const repo = gitDirs(dir);
@@ -6780,8 +6872,11 @@ function findGitBash(env) {
   }
   return null;
 }
+var SUPPORTED_LANGUAGES = EXEC_LANGUAGES;
 function noRuntimeError(lang) {
-  return isWin() && WIN_SHELL_LANGS.includes(lang) ? new CtxError("NO_GIT_BASH") : new CtxError("NO_RUNTIME", { lang });
+  if (isWin() && WIN_SHELL_LANGS.includes(lang)) return new CtxError("NO_GIT_BASH");
+  if (SUPPORTED_LANGUAGES.includes(lang)) return new CtxError("NO_RUNTIME", { lang });
+  return new CtxError("INVALID_ARGS", { field: "language " + JSON.stringify(lang), action: "pass " + EXEC_LANGUAGES.join(", ") + ", or the name of a program on PATH" });
 }
 
 // src/core/sandbox/spawn.ts

@@ -4,7 +4,7 @@
 
 [![npm downloads](https://img.shields.io/npm/dt/context-mode?label=npm%20downloads)](https://www.npmjs.com/package/context-mode) [![GitHub stars](https://img.shields.io/github/stars/mksglu/context-mode?style=flat&color=yellow)](https://github.com/mksglu/context-mode) [![Discord](https://img.shields.io/discord/1478479412700909750?label=Discord&logo=discord&color=5865f2)](https://discord.gg/DCN9jUgN5v) [![License: ELv2](https://img.shields.io/badge/License-ELv2-blue.svg)](LICENSE)
 
-**35K GitHub stars · 1M npm downloads** (read 2026-12-07, [stats.json](stats.json)) · on the Hacker News front page and GitHub Trending: [charts and sources](#adoption-stars-and-npm-downloads)
+**35K GitHub stars · 1.1M npm downloads** (read 2026-12-08, [stats.json](stats.json)) · on the Hacker News front page and GitHub Trending: [charts and sources](#adoption-stars-and-npm-downloads)
 
 > The Context Mode plugin is free and local, with its source open on GitHub. **Context Mode Gateway** is a separate hosted service with its own account and subscription. It takes the same idea from tool output to the whole conversation: Gateway Recall keeps long sessions searchable, and Gateway Memory shares what your agents learn across sessions and tools. [See how the Gateway works](https://contextmode.ai/docs/how-saving-works?utm_source=github&utm_medium=readme&utm_content=quote)
 
@@ -627,7 +627,8 @@ Commands in the agent: `/ctx-stats` shows the `ctx_stats` result, `/ctx-doctor` 
 - Doctor and the debug report remove secrets by their structure before they print.
 
 Code from `ctx_execute` runs on your host as your user, with your files, your network and your environment except the preload variables, so keep your agent's own permission prompts on. Here "sandbox" means the output stays in the sandbox and out of the context.
-Your agent's Bash deny rules also apply to `ctx_execute` code in every language. They match the code text your agent sends, and your operating system decides which files that code can open.
+Your agent's Bash deny and ask rules also apply to `ctx_execute` and `ctx_batch`: to each shell command, and to a command written anywhere in code of another language or in inline interpreter code such as python -c, for example os.system('git push'). They match the code text your agent sends. A command the code builds while it runs, by joining or decoding strings, stays outside that text, and your operating system decides which files the code can open.
+When one Claude Code settings file fails to parse, the rules of the other files still apply, and `ctx_doctor` names that file.
 What the plugin stores, where, and how to delete it: [Privacy](https://contextmode.ai/docs/engine/privacy?utm_source=github&utm_medium=readme&utm_content=privacy).
 
 ## Context Mode Gateway

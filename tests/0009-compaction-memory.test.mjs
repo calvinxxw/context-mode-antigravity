@@ -1155,6 +1155,71 @@ describe("ADR-0009 section 7: memory recall", { concurrency: CONC }, () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  // #1455 (@Lcstyle): a long session on a large store (700k-940k units of one session) waited 4-15 s per prompt for the
+  // UserPromptSubmit recall. queryUnits tested session_id (an UNINDEXED column) and the compaction boundary (the sources
+  // row) in the WHERE clause, so SQLite read the content row of every match before it ranked: the cost grew with the
+  // number of matches, not with the limit. The recall ranks from the FTS index first and reads content only for the rows
+  // it keeps. Seam: the content rows of this session's low-ranked matches are gone, so any read of them fails; the
+  // recall must still give the same top rows as the old query.
+  test("#1455 recall/rank-before-read: recall reads the content row only of the top rows and keeps the same top rows", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-units-rank-"));
+    const key = "r".repeat(16);
+    const project = { projectKey: key, projectDir: join(root, "projects", key), dbPath: join(root, "projects", key, "context.db"), worktree: root, agent: "claude-code" };
+    const db = await openDb(project);
+    try {
+      const PLANTED = "walrusbeam deploy rolled back after 41 health check failures on canary-3";
+      // Real build log lines of many lengths, so the matches get many different bm25 scores.
+      const line = (k, i) => "step " + i + " of the release pipeline on runner " + (i % 5) + " trace" + " ffff".repeat((k * 37 + i * 11) % 97);
+      const store = (sid, label, k, n, planted) => {
+        const units = Array.from({ length: n }, (_, i) => ({ ord: i, body: planted !== undefined && i === 7 ? planted : line(k, i) }));
+        const { sourceId } = indexText(db, project, sid, label, units.map((u) => u.body).join("\n"), "text");
+        insertUnits(db, sourceId, sid, units);
+        return sourceId;
+      };
+      // 20 outputs of 300 units in one session (every unit matches the prompt), with another session's outputs stored
+      // between them, so this session's rowid span encloses units it must not return.
+      const mine = new Set();
+      for (let k = 0; k < 20; k++) {
+        mine.add(store("long", "Bash:cat build" + k + ".log#toolu_" + k, k, 300, k === 11 ? PLANTED : undefined));
+        if (k % 4 === 0) store("other", "Bash:cat other" + k + ".log#toolu_o" + k, k, 100, PLANTED);
+      }
+      const boundary = Math.max(...mine);
+      store("long", "Bash:cat live.log#toolu_live", 99, 300, PLANTED); // stored after the compaction: still in live context
+      const ASK = "why did the walrusbeam deploy roll back on the release pipeline runner";
+      const match = ASK.split(" ").filter((w) => !["did", "the", "on"].includes(w)).map((w) => '"' + w + '"*').join(" OR ");
+      // The 2.2.7 query (read every match, filter, then rank): the top rows recall must keep.
+      const oldSql = "SELECT u.source_id AS sourceId, u.ord AS ord, u.body AS body, -bm25(line_units) AS score, s.label AS label FROM line_units u JOIN sources s ON s.id = u.source_id " +
+        "WHERE line_units MATCH ? AND u.session_id = ? AND s.id <= ? ORDER BY bm25(line_units) LIMIT 64";
+      const old = db.raw.prepare(oldSql).all(match, "long", boundary);
+      assert.equal(old.length, 64);
+      // Remove the content rows of this session's matches that score below its 200th best match: no top-64 recall
+      // needs them, so a recall that reads only the rows it keeps never touches them.
+      const ranked = db.raw.prepare("SELECT rowid AS id, -bm25(line_units) AS score FROM line_units WHERE line_units MATCH ? AND session_id = 'long' AND source_id <= ? ORDER BY bm25(line_units)").all(match, boundary);
+      const floor = ranked[199].score;
+      const gone = ranked.filter((r) => r.score < floor).map((r) => r.id);
+      assert.ok(gone.length > 5000, "low-ranked matches: " + gone.length);
+      const w = new DatabaseSync(project.dbPath, { defensive: false });
+      try {
+        const del = w.prepare("DELETE FROM line_units_content WHERE id = ?");
+        w.exec("BEGIN");
+        for (const id of gone) del.run(id);
+        w.exec("COMMIT");
+      } finally { w.close(); }
+      let got = [];
+      assert.doesNotThrow(() => { got = queryUnits(db, "long", ASK, 64, boundary); }, "recall read the content row of a match outside its top rows");
+      assert.equal(got.length, 64);
+      assert.equal(got[0].body, PLANTED);
+      assert.ok(got.every((u) => mine.has(u.sourceId)), "only this session's units up to the boundary");
+      assert.deepEqual(got.map((u) => u.score), old.map((r) => r.score));
+      const last = old[old.length - 1].score;
+      const row = (u) => [u.sourceId, u.ord, u.label, u.body].join("\u0000");
+      assert.deepEqual(got.filter((u) => u.score > last).map(row).sort(), old.filter((r) => r.score > last).map((r) => row({ ...r, sourceId: Number(r.sourceId), ord: Number(r.ord) })).sort());
+    } finally {
+      closeDb(db);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("ADR-0009 section 8: decision tag, timeline and cross-session ranking in ctx_search", { concurrency: CONC }, () => {
@@ -1448,4 +1513,129 @@ describe("ADR-0009 section 8: decision tag, timeline and cross-session ranking i
     const out = await ctxSearch.handler({ queries: ["fuse"], scope: "project" }, mine);
     assert.deepEqual(labelsOf(out.text), ["a", "c", "b"]);
   }));
+});
+
+describe("ADR-0009 section 1: edit row from a Claude Code Edit/Write PostToolUse (#1456)", () => {
+  // ADR-0009 §1 kind table: an `edit` row holds the Write/Edit file path and ok/fail. Claude Code's Edit and Write
+  // tool_response also carries originalFile, the whole pre-edit file, which the model never sees
+  // (contentNotInModelContext: true). The row body kept it: one full copy of the file per edit, 57% of a 2.2 GB DB.
+  // Spawns the real hook entry with the Claude Code payload shape; one temp HOME per test.
+  const ENTRY = join(import.meta.dirname, "..", "src", "entries", "hook.ts");
+  const ORIGINAL = "x".repeat(200_000) + "\n";
+  let root;
+  before(() => { root = realpathSync(mkdtempSync(join(tmpdir(), "cm-1456-"))); });
+  after(() => rmSync(root, { recursive: true, force: true }));
+
+  function run(name, toolName, toolInput, toolResponse) {
+    const home = join(root, name);
+    const proj = join(home, "proj");
+    mkdirSync(proj, { recursive: true });
+    const payload = { session_id: "s1456-" + name, transcript_path: join(home, "t.jsonl"), cwd: proj, permission_mode: "default",
+      hook_event_name: "PostToolUse", tool_name: toolName, tool_input: toolInput(proj), tool_response: toolResponse(proj), tool_use_id: "tu-" + name };
+    const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, CLAUDE_PROJECT_DIR: proj };
+    execFileSync(process.execPath, [ENTRY, "--agent", "claude-code"], { input: JSON.stringify(payload), cwd: proj, env, encoding: "utf8" });
+    const base = join(home, ".context-mode", "projects");
+    const out = [];
+    for (const d of readdirSync(base)) {
+      const db = new DatabaseSync(join(base, d, "context.db"), { readOnly: true });
+      try { out.push(...db.prepare("SELECT tool, path, ok, body FROM events WHERE kind = 'edit'").all()); } finally { db.close(); }
+    }
+    return { proj, rows: out };
+  }
+
+  test("#1456: an Edit row keeps path, ok and the edit fields, and stores no originalFile", () => {
+    const patch = [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ["-x", "+y"] }];
+    const { proj, rows } = run("edit", "Edit",
+      (d) => ({ file_path: join(d, "big.txt"), old_string: "x", new_string: "y" }),
+      (d) => ({ filePath: join(d, "big.txt"), oldString: "x", newString: "y", originalFile: ORIGINAL, structuredPatch: patch,
+        userModified: false, replaceAll: false, contentNotInModelContext: true }));
+    assert.equal(rows.length, 1, "one edit row per call");
+    const r = rows[0];
+    assert.equal(r.path, join(proj, "big.txt"));
+    assert.equal(r.ok, 1);
+    const body = JSON.parse(r.body);
+    assert.equal("originalFile" in body, false, `originalFile is in the stored body (${Buffer.byteLength(r.body)} B)`);
+    assert.equal(body.filePath, join(proj, "big.txt"));
+    assert.equal(body.oldString, "x");
+    assert.equal(body.newString, "y");
+    assert.deepEqual(body.structuredPatch, patch);
+    assert.equal(body.replaceAll, false);
+    assert.ok(Buffer.byteLength(r.body) < 1000, `body is ${Buffer.byteLength(r.body)} B`);
+  });
+
+  test("#1456: a Write row keeps path, ok and the new content, and stores no originalFile", () => {
+    const patch = [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ["-" + "x".repeat(10), "+new"] }];
+    const { proj, rows } = run("write", "Write",
+      (d) => ({ file_path: join(d, "big.txt"), content: "new\n" }),
+      (d) => ({ type: "update", filePath: join(d, "big.txt"), content: "new\n", structuredPatch: patch, originalFile: ORIGINAL }));
+    assert.equal(rows.length, 1, "one edit row per call");
+    const r = rows[0];
+    assert.equal(r.path, join(proj, "big.txt"));
+    assert.equal(r.ok, 1);
+    const body = JSON.parse(r.body);
+    assert.equal("originalFile" in body, false, `originalFile is in the stored body (${Buffer.byteLength(r.body)} B)`);
+    assert.equal(body.type, "update");
+    assert.equal(body.filePath, join(proj, "big.txt"));
+    assert.equal(body.content, "new\n");
+    assert.deepEqual(body.structuredPatch, patch);
+    assert.ok(Buffer.byteLength(r.body) < 1000, `body is ${Buffer.byteLength(r.body)} B`);
+  });
+});
+
+describe("ADR-0009 section 6: the state block read is sized by the block, not by the session's bodies", { concurrency: CONC }, () => {
+  // #1457: SessionStart(compact) and ctx_resume render a block of at most STATE_BUDGET bytes. The block reads prompt and
+  // decision bodies only; cmd/toolerr/edit/index lines come from key, path and seq. A session with large cmd bodies
+  // (captured tool output) must render the same bytes at a cost well under a read of every body in the session.
+  test("#1457 ctx_resume state block: same bytes, cost well under the whole-session body read", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-1457-"));
+    const key = "r".repeat(16);
+    const project = {
+      projectKey: key, projectDir: join(root, "projects", key), dbPath: join(root, "projects", key, "context.db"),
+      worktree: root, containmentRoot: root, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR",
+    };
+    const sid = "s-1457";
+    const db = await openDb(project);
+    const BIG = "x".repeat(48 * 1024); // one captured tool output
+    const row = (o) => ({ session_id: sid, worktree: root, agent: "claude-code", tool: null, key: null, path: null, ok: 1,
+      exit_code: 0, bytes: 0, body: "", turn: 1, sandbox_bytes: 0, returned_bytes: 0, ...o });
+    let expected;
+    try {
+      for (let i = 0; i < 1200; i++) {
+        const turn = 1 + Math.floor(i / 40);
+        if (i % 40 === 0) appendEvent(db, row({ kind: "prompt", body: "fix step " + i + " of the billing export\nmore detail", turn }));
+        if (i % 97 === 0) appendEvent(db, row({ kind: "decision", key: "q" + (i % 3), body: "Q: which db? → A: sqlite " + i, turn }));
+        if (i % 50 === 0) appendEvent(db, row({ kind: "edit", tool: "Edit", path: "src/f" + (i % 7) + ".ts", turn }));
+        if (i % 300 === 0) appendEvent(db, row({ kind: "index", tool: "ctx_index", key: "doc-" + i, turn }));
+        const fail = i % 61 === 0;
+        appendEvent(db, row({ kind: "cmd", tool: "Bash", key: canonicalKey("Bash", "npm test -- " + (i % 9)), ok: fail ? 0 : 1,
+          exit_code: fail ? 1 : 0, body: BIG, turn }));
+      }
+      const rows = readSessionEvents(db, sid);
+      expected = renderState(rows, rows.at(-1).turn, { sources: [], units: [] });
+    } finally {
+      closeDb(db);
+    }
+    const ctx = { project, sessionId: sid, turn: 0, signal: new AbortController().signal, protocolVersion: "2025-06-18" };
+    const median = async (f) => {
+      const t = [];
+      for (let i = 0; i < 9; i++) { const a = performance.now(); await f(); t.push(performance.now() - a); }
+      return t.sort((a, b) => a - b)[4];
+    };
+    const reply = await ctxResume.handler({}, ctx);
+    assert.equal(reply.isError, false);
+    assert.ok(reply.text.startsWith("<context_mode_state "), reply.text);
+    assert.ok(Buffer.byteLength(reply.text, "utf8") <= STATE_BUDGET);
+    assert.equal(reply.text, expected, "the block bytes stay the same");
+    const resume = await median(() => ctxResume.handler({}, ctx));
+    const ro = await openDb(project, { readOnly: true });
+    let fullRead;
+    try {
+      fullRead = await median(() => ro.raw.prepare("SELECT * FROM events WHERE session_id = ? ORDER BY seq ASC").all(sid));
+    } finally {
+      closeDb(ro);
+    }
+    // A read of every body is the cost before #1457 (resume >= fullRead). The bound 0.5 leaves room for runner load.
+    assert.ok(resume < 0.5 * fullRead, "ctx_resume " + resume.toFixed(1) + " ms vs whole-session body read " + fullRead.toFixed(1) + " ms");
+    rmSync(root, { recursive: true, force: true });
+  });
 });

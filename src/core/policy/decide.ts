@@ -12,15 +12,15 @@ import {
   HTTP_SCHEME, INLINE_HTTP_CALLS, JQ_COMMAND, JQ_WHITELIST, LOOPBACK_HOSTS, NEVER_DENY_HOSTS,
   OUTPUT_CAP, PARSE_ERROR_DENY_LINE, prefixToolNames, POLICY_UNREADABLE_LINE, POLICY_UNREADABLE_WARNING,
   READ_PATH_KEYS, READ_PATH_LIST_KEY, REQUIRE_SECURITY_ENV, SED_COMMAND, SED_QUIET_FLAGS, SHELL_DUMP_COMMANDS, SHELL_FAMILY,
-  USER_DENY_REASON_PREFIX,
+  USER_ASK_REASON_PREFIX, USER_DENY_REASON_PREFIX,
 } from "../contracts/constants.ts";
 import type { AdapterRow, CanonicalHookEvent, Decision, DenyKind, SimpleCommand, ProjectContext } from "../contracts/types.ts";
 import { dumpRunsThenReplaces, hasReplace } from "../../adapters/table.ts";
 import { parseShell } from "./parse.ts";
 import { psDumpFiles } from "./powershell.ts";
-import { isSubagentCall } from "./subagent.ts";
+import { isScriptCall, isSubagentCall } from "./subagent.ts";
 import { unwrap } from "./unwrap.ts";
-import { denyPatternFromAny, matchesAnyDenyPattern } from "./user-deny.ts";
+import { codeTextHit, denyPatternFromAny, matchesAnyDenyPattern } from "./user-deny.ts";
 import { ANTIGRAVITY_READ_DENY_MESSAGE, READ_DENY_MESSAGE, READ_DENY_RANGE_MESSAGE } from "./read-deny.ts";
 import { isOwnFile } from "./own-file.ts";
 import { isInsideAny } from "../project/contain.ts";
@@ -43,6 +43,15 @@ const SED_PRINT = "p";
 const SED_SCRIPT_FLAGS: readonly string[] = ["-e", "--expression"];
 const EXE_SUFFIX = ".exe";
 const COMMAND_STARTS = ";&|(`\n\r"; // a command can start after these (parse-error "could match", D-M3-E4-8)
+// D-1470-CODE-TEXT-1: interpreters whose flag takes inline code as the next word (`python3 -c CODE`, `node -e CODE`).
+// Names, not tunable values. A name that starts with "python" (python3.12) uses the python flags.
+const PYTHON = "python";
+const NODE_EVAL: readonly string[] = ["-e", "--eval", "-p", "--print"];
+const PS_COMMAND: readonly string[] = ["-c", "-C", "-command", "-Command"];
+const INLINE_CODE_FLAGS: ReadonlyMap<string, readonly string[]> = new Map([
+  [PYTHON, ["-c"]], ["py", ["-c"]], ["node", NODE_EVAL], ["bun", NODE_EVAL],
+  ["ruby", ["-e"]], ["perl", ["-e", "-E"]], ["php", ["-r"]], ["pwsh", PS_COMMAND], ["powershell", PS_COMMAND],
+]);
 
 const ALLOW: Decision = Object.freeze({ kind: "allow" }) as Decision;
 const deny = (reason: string): Decision => ({ kind: "deny", reason });
@@ -56,7 +65,7 @@ const has = (list: readonly string[], v: string): boolean => list.includes(v);
 export type DenyRoot = string | Pick<ProjectContext, "worktree" | "containmentRoot">;
 
 /** `root`: the project of this call (D-R48-DENY-ROUTE-1); defaults to ev.cwd. */
-export function decide(ev: CanonicalHookEvent, row: AdapterRow, userDeny: string[] | null, root: DenyRoot = ev.cwd): Decision {
+export function decide(ev: CanonicalHookEvent, row: AdapterRow, userDeny: string[] | null, root: DenyRoot = ev.cwd, userAsk: string[] = []): Decision {
   const tool = ev.tool;
   if (tool === undefined) return ALLOW; // a PreToolUse with no tool is a dispatch bug (§6.1 input)
   const canonical = tool.canonicalName;
@@ -71,6 +80,11 @@ export function decide(ev: CanonicalHookEvent, row: AdapterRow, userDeny: string
   } else rules = userDeny;
   const hit = userDenyHit(canonical, input, ev.cwd, rules);
   if (hit !== null) return deny(USER_DENY_REASON_PREFIX + hit);
+  // D-1465-CC-ASK-1: ask rules after deny, same matcher; ctx_execute and ctx_batch only (the host asks for its own tools).
+  if (canonical === CTX_EXECUTE || canonical === CTX_BATCH) {
+    const askHit = userDenyHit(canonical, input, ev.cwd, userAsk);
+    if (askHit !== null) return { kind: "ask", reason: USER_ASK_REASON_PREFIX + askHit };
+  }
 
   if (canonical === WEBFETCH) return webFetch(input, row); // step 4
   if (canonical === BASH) return bash(ev, row, input, rules, root); // steps 5, 6a
@@ -131,8 +145,9 @@ function userDenyHit(canonical: string, input: Record<string, unknown>, cwd: str
     if (byFile !== null) return byFile;
     const code = str(input.code);
     if (code === undefined) return null;
-    // D-1433-DENY-CODE-1: a non-shell language gets the Bash rules on its whole code text (the call text, not an OS sandbox).
-    return isShellLanguage(input.language) ? shellHit(code, rules) : matchesAnyDenyPattern(code, rules);
+    // D-1433-DENY-CODE-1, D-1470-CODE-TEXT-1: a non-shell language gets the Bash rules on its code text, a command at
+    // any word start (the call text, not an OS sandbox).
+    return isShellLanguage(input.language) ? shellHit(code, rules) : codeTextHit(code, rules);
   }
   if (canonical === CTX_BATCH && Array.isArray(input.commands)) {
     for (const c of input.commands) {
@@ -163,7 +178,22 @@ function shellHit(cmd: string, rules: string[]): string | null {
   const parsed = parseShell(cmd);
   if (!parsed.ok) return couldMatchRule(cmd, rules);
   for (const c of unwrap(parsed.commands)) {
-    const h = segmentHit(c, rules);
+    const h = segmentHit(c, rules) ?? inlineCodeHit(c, rules);
+    if (h !== null) return h;
+  }
+  return null;
+}
+
+/** D-1470-CODE-TEXT-1: inline interpreter code in a ctx_execute shell or ctx_batch command gets the code-text match. */
+function inlineCodeHit(c: SimpleCommand, rules: string[]): string | null {
+  if (rules.length === 0) return null;
+  let name = c.argv0.toLowerCase();
+  if (name.endsWith(EXE_SUFFIX)) name = name.slice(0, name.length - EXE_SUFFIX.length);
+  const flags = INLINE_CODE_FLAGS.get(name.startsWith(PYTHON) ? PYTHON : name);
+  if (flags === undefined) return null;
+  for (let i = 0; i + 1 < c.args.length; i++) {
+    if (!flags.includes(c.args[i])) continue;
+    const h = codeTextHit(c.args[i + 1], rules);
     if (h !== null) return h;
   }
   return null;
@@ -346,7 +376,8 @@ function executeCanOpen(root: DenyRoot, abs: string): boolean {
 }
 
 function read(ev: CanonicalHookEvent, row: AdapterRow, input: Record<string, unknown>, root: DenyRoot): Decision {
-  if (!present(input.offset) && !present(input.limit)) {
+  // D-1471-SCRIPT-CALL-2 (#1418, #1471): a Code Mode script's Read returns to the script, so its size costs no model context.
+  if (!present(input.offset) && !present(input.limit) && !isScriptCall(ev)) {
     const cap = readCapFor(ev.agent);
     for (const p of readPaths(input)) {
       const abs = resolve(ev.cwd, p);

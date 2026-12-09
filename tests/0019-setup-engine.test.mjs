@@ -344,6 +344,20 @@ rl.on("line", (l) => {
     assert.equal(readFileSync(kiro, "utf8"), "{ not json");
   });
 
+  // #1468: a config.toml that does not parse names the line and the parser's reason, so the user can find the bad line.
+  test("[#1468] setup: a codex config.toml that does not parse names the line and the reason, and is left as is", async (t) => {
+    const s = sandbox(t);
+    const bad = `model = "o3"\n\n[mcp_servers.other]\nargs = ["a" "b"]\ncommand = "x"\n`;
+    const toml = put(path.join(s.home, ".codex", "config.toml"), bad);
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"], runId: "r" });
+    const a = res.agents[0];
+    assert.equal(a.status, "FAIL", JSON.stringify(a, null, 2));
+    assert.ok(a.reason.includes(toml) && a.reason.includes("does not parse"), a.reason);
+    assert.ok(a.reason.includes("line 4"), `names the bad line: ${a.reason}`);
+    assert.ok(a.reason.includes("Expected comma"), `names the reason: ${a.reason}`);
+    assert.equal(readFileSync(toml, "utf8"), bad);
+  });
+
   test("setup: a held lock stops the run before any write", async (t) => {
     const s = sandbox(t);
     put(path.join(s.home, ".context-mode", LOCK_FILE), JSON.stringify({ pid: process.pid, runId: "other" }));
@@ -1041,6 +1055,85 @@ exit 127`);
     });
   }
 
+  // #1467: "qwen extensions link <pkg> exited 1: " with no text after it. The install reason read stderr only, so a host
+  // that exits 1 with its text on stdout, or with no text, gave a reason with no cause. The reason carries the host's own
+  // stdout line (or says it printed nothing) and names the host binary and its version, as codexGetCheck does.
+  test("[#1467] setup: a qwen link that exits 1 with an empty stderr names the host's own line, its binary and its version", { skip: process.platform === "win32" && "fake agent binaries are sh scripts" }, async (t) => {
+    for (const [say, want] of [[`echo 'Extension "context-mode" is installed.'`, 'Extension "context-mode" is installed.'], [":", "no output"]]) {
+      const s = sandbox(t);
+      const dir = fakeBin(s.root, "qwen", `if [ "$1" = "--version" ]; then echo "0.29.6"; exit 0; fi
+case "$1 $2" in
+  "extensions list") echo "No extensions installed." ;;
+  "extensions link") read a; ${say}; exit 1 ;;
+esac
+exit 0`);
+      const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["qwen"], runId: "r" });
+      const a = res.agents[0];
+      assert.equal(a.status, "FAIL", JSON.stringify(a, null, 2));
+      assert.ok(a.reason.includes(want), a.reason);
+      assert.ok(a.reason.includes("0.29.6"), `the qwen version: ${a.reason}`);
+      assert.ok(a.reason.includes(path.join(dir, "qwen")), `the qwen binary: ${a.reason}`);
+      assert.equal(a.reason.trimEnd().endsWith(":"), false, a.reason);
+    }
+  });
+
+  // #1467: Qwen Code 0.21.15..0.29.6 keep a link whose source dir is gone (an npm global dir of an old Node version):
+  // <HOME>/.qwen/extensions/context-mode/.qwen-extension-install.json { source: <gone>, type: "link" }. Then `extensions
+  // list` says "No extensions installed.", `extensions link` exits 1 with 'Extension "context-mode" is installed.' and
+  // `extensions uninstall context-mode` exits 1 with "Extension not found.". Setup and doctor name the missing source and
+  // give the steps that clear it with qwen's own commands (a qwen-extension.json back at the source, then uninstall).
+  test("[#1467] setup and doctor: a qwen link to a source dir that is gone names that dir and the qwen steps that clear it", { skip: process.platform === "win32" && "fake agent binaries are sh scripts" }, async (t) => {
+    const s = sandbox(t);
+    const gone = path.join(s.root, "node-22", "lib", "node_modules", "context-mode");
+    put(path.join(s.home, ".qwen", "extensions", "context-mode", ".qwen-extension-install.json"), JSON.stringify({ source: gone, type: "link" }, null, 2));
+    fakeBin(s.root, "qwen", `if [ "$1" = "--version" ]; then echo "0.29.6"; exit 0; fi
+case "$1 $2" in
+  "extensions list") echo "No extensions installed." ;;
+  "extensions link") read a; echo 'Extension "context-mode" is installed.' >&2; exit 1 ;;
+  "extensions uninstall") echo "Extension not found." >&2; exit 1 ;;
+esac
+exit 0`);
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["qwen"], runId: "r" });
+    const a = res.agents[0];
+    assert.equal(a.status, "FAIL", JSON.stringify(a, null, 2));
+    assert.ok(a.reason.includes(gone), `the missing link source: ${a.reason}`);
+    assert.ok(a.fix?.includes("qwen extensions uninstall context-mode"), `qwen's own uninstall step: ${a.fix}`);
+    assert.ok(a.fix?.includes(path.join(gone, "qwen-extension.json")), `the manifest qwen needs back at the source: ${a.fix}`);
+    const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["qwen"] });
+    assert.ok(doc.agents[0].reason?.includes(gone), `doctor names the missing link source: ${JSON.stringify(doc.agents[0], null, 2)}`);
+  });
+
+  // #1467: OMP checks its own Bun runtime first: "error: Bun runtime must be >= 1.4.4 (found v1.3.12). Please upgrade:
+  // bun upgrade" on stderr, exit 1. That is a host requirement with the host's own fix, so setup and doctor report
+  // SKIPPED with "run bun upgrade" first (D-SETUP-HOST-BROKEN-1), write nothing, and the run does not fail on it. Both
+  // shapes for setup: every omp command stops on the check (OMP 19.4.9 on Bun 1.3.12: plugin list, --version and plugin
+  // install all do), or only the install step does. Doctor runs no install, so it reads the host's line from the list.
+  test("[#1467] setup and doctor: OMP on an old Bun is SKIPPED with run bun upgrade and the host's line, nothing written (D-SETUP-HOST-BROKEN-1)", { skip: process.platform === "win32" && "fake agent binaries are sh scripts" }, async (t) => {
+    const BUN = "error: Bun runtime must be >= 1.4.4 (found v1.3.12). Please upgrade: bun upgrade";
+    for (const list of [`echo "${BUN}" >&2; exit 1`, ":"]) {
+      const s = sandbox(t);
+      const log = path.join(s.root, "omp.log");
+      fakeBin(s.root, "omp", `echo "$@" >> "${log}"
+case "$1 $2" in
+  "plugin list") ${list} ;;
+  *) echo "${BUN}" >&2; exit 1 ;;
+esac
+exit 0`);
+      const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["omp"], runId: "r" });
+      const a = res.agents[0];
+      assert.equal(a.status, "SKIPPED", JSON.stringify(a, null, 2));
+      assert.equal(a.rolledBack, undefined);
+      assert.ok(a.reason.includes("run bun upgrade"), a.reason);
+      assert.ok(a.reason.includes("Bun runtime must be >= 1.4.4 (found v1.3.12)"), a.reason);
+      assert.equal(res.exitCode, 0);
+      assert.equal(existsSync(path.join(s.home, ".omp")), false, "nothing written for a host that cannot start");
+      if (list === ":") continue;
+      const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["omp"] });
+      assert.equal(doc.agents[0].status, "SKIPPED", JSON.stringify(doc.agents[0], null, 2));
+      assert.ok(doc.agents[0].reason.includes("run bun upgrade"), doc.agents[0].reason);
+    }
+  });
+
   // D-COPILOT-PRIVATE-DIR-1 (#1432): Copilot CLI refuses a storage dir that group or others can write ("The storage
   // directory is writable by group or other users ..."), and makes ~/.copilot itself with mode 700. The VS Code hook file
   // and the shared skills dir live under ~/.copilot (ADR-0020), so setup makes that dir the same private way, under any
@@ -1725,6 +1818,27 @@ exit 0`);
     assert.equal(a.status, "FAIL", JSON.stringify(a, null, 2));
     const hr = a.checks.find((c) => c.name === "hook-registered");
     assert.ok(hr && !hr.ok && `${hr.detail}`.includes(path.join("hooks", "hooks.json")), JSON.stringify(a.checks, null, 2));
+  });
+
+  // #1468: the npm package's hooks/hooks.json (build/manifests.ts, D-FU-RM-GEMINI-1) names the hook as
+  // `node "${extensionPath}${/}hook.mjs" --agent gemini`; the git tree's copy adds plugins/claude-code/. Setup links the
+  // npm package, gemini's list prints nothing (exit 0), and hook-registered reads the linked package's own hooks.json.
+  test("[#1468] setup: gemini link to the npm package, whose hooks.json names ${extensionPath}${/}hook.mjs, passes hook-registered and keeps the link", geminiDiskSkip, async (t) => {
+    const s = sandbox(t);
+    const { log, ext } = geminiLinkFake(s, "true");
+    const gen = path.join(s.root, "gen");
+    generateManifests(gen);
+    const npmHooks = readFileSync(path.join(gen, "hooks", "hooks.json"), "utf8");
+    assert.ok(npmHooks.includes('node \\"${extensionPath}${/}hook.mjs\\" --agent gemini'), npmHooks);
+    writeFileSync(path.join(s.pkgDir, "hooks", "hooks.json"), npmHooks);
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["gemini"], runId: "r" });
+    const a = res.agents[0];
+    const hr = a.checks.find((c) => c.name === "hook-registered");
+    assert.ok(hr && hr.ok, JSON.stringify(a.checks, null, 2));
+    assert.equal(a.status, "PASS", JSON.stringify(a, null, 2));
+    assert.equal(a.rolledBack, undefined, JSON.stringify(a, null, 2));
+    assert.ok(existsSync(path.join(ext, ".gemini-extension-install.json")), "the link setup made stays on disk");
+    assert.ok(!readFileSync(log, "utf8").includes("extensions uninstall"), readFileSync(log, "utf8"));
   });
 
   // D-R44-ZCODE-NATIVE-1 (host audit zcode-1/2): `zcode plugins install` lists as JSON; setup writes nothing, doctor passes.

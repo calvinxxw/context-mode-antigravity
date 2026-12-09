@@ -51,8 +51,20 @@ function outputOf(resp: unknown): string {
   if (typeof resp === "object" && resp !== null && !Array.isArray(resp)) {
     const slot = textSlot(resp as Record<string, unknown>);
     if (slot !== null) return slot.text;
+    // D-1456-CC-EDIT-1 (#1456): Edit and Write carry originalFile, the whole pre-edit file, which the model never sees.
+    // The output the model sees is every other field; ADR-0009 §1 keeps the path and ok/fail of the edit row.
+    const { originalFile, ...seen } = resp as Record<string, unknown>;
+    if (typeof originalFile === "string") return JSON.stringify(seen);
   }
   return JSON.stringify(resp);
+}
+
+// D-1453-CC-EDIT-BYTES-1: Claude Code 2.1.274 Edit output {filePath, oldString, newString, originalFile, structuredPatch, ...}
+// and Write output {type: "create"|"update", filePath, content, structuredPatch, originalFile}. null for any other shape.
+function editConfirmation(r: Record<string, unknown>): string | null {
+  if (typeof r.filePath !== "string" || !("originalFile" in r) || !("structuredPatch" in r)) return null;
+  if (r.type === "create") return "File created successfully at: " + r.filePath;
+  return "The file " + r.filePath + " has been updated successfully.";
 }
 
 // D-CC-SHAPE-1 (#1304): Claude Code checks updatedToolOutput against the tool's own output schema and keeps the
@@ -133,6 +145,12 @@ function readResult(resp: unknown): ToolResultInfo {
   const text = outputOf(resp);
   const isError = typeof resp === "object" && resp !== null && (resp as { is_error?: unknown }).is_error === true;
   const info: ToolResultInfo = { isError, bytes: Buffer.byteLength(text), text };
+  // D-1453-CC-EDIT-BYTES-1 (#1453): the model gets only the Edit/Write confirmation line (Claude Code 2.1.274 binary),
+  // so that line is what the row counts as sent; the row body stays the D-1456-CC-EDIT-1 fields.
+  if (typeof resp === "object" && resp !== null && !Array.isArray(resp)) {
+    const confirm = editConfirmation(resp as Record<string, unknown>);
+    if (confirm !== null) info.bytes = Buffer.byteLength(confirm);
+  }
   // D-CC-SHAPE-1: an object the replace can rebuild keeps its shape; any other non-Bash object stays as the host made it.
   if (typeof resp === "object" && resp !== null && !Array.isArray(resp) && isShellShape(resp)) info.shape = resp as Record<string, unknown>; // D-R33-CC-SHELL-1
   if (typeof resp === "object" && resp !== null && !Array.isArray(resp) && !isShellShape(resp)) {
@@ -209,6 +227,8 @@ export function encodeClaudeShape(ev: CanonicalHookEvent, d: Decision, hasReplac
       return out({ additionalContext: d.text });
     case "deny":
       return out({ permissionDecision: "deny", permissionDecisionReason: d.rewritten === undefined ? d.reason : d.rewritten + "\n" + d.reason });
+    case "ask": // D-1465-CC-ASK-1: Claude Code shows its own ask prompt
+      return out({ permissionDecision: "ask", permissionDecisionReason: d.reason });
     case "replace":
       return hasReplace && ev.event === "PostToolUse" ? out({ updatedToolOutput: replaceShape(ev, d.output) }) : { stdout: "", exitCode: 0 };
   }

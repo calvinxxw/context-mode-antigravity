@@ -322,6 +322,27 @@ describe("ADR-0007 call shape on every host", () => {
     assert.match(text, /Correct call: ctx_execute\(\{language:"[a-z]+",code:"echo repro-1438"\}\)$/);
   });
 
+  // #1472 (Pi on win32, Bun host): the language schema is anyOf[enum, string] (A9), so Pi's own check passes any
+  // string and the value reaches execute. An unknown value that is no program on PATH gets one line that names it
+  // and the five supported ids, never the NO_RUNTIME text of a missing supported runtime.
+  for (const language of ["hook*error*", "D:\nodejs\node.exe"]) {
+    test(`#1472 Pi ctx_execute language ${JSON.stringify(language)}: Pi passes it and the thrown line names the value and the supported ids`, async () => {
+      const pi = await fakePi();
+      const tool = pi.get("ctx_execute");
+      assert.equal(await piHostRefusal(tool, { language, code: "echo 1" }), "VALID", "A9: the schema takes any string");
+      await assert.rejects(
+        () => tool.execute("c1", { language, code: "echo 1" }),
+        (err) => {
+          assert.ok(oneLine(err.message), JSON.stringify(err.message));
+          assert.ok(err.message.includes(JSON.stringify(language)), err.message);
+          for (const id of ["shell", "powershell", "javascript", "typescript", "python"]) assert.ok(err.message.includes(id), id + ": " + err.message);
+          assert.ok(!err.message.includes("runtime on PATH. Fix: install it"), err.message);
+          return true;
+        },
+      );
+    });
+  }
+
   test("#1438 checkCall ctx_execute {code} only: the corrected call is a copy of the caller's args plus language", () => {
     const out = checkCall(TOOLS.find((t) => t.name === "ctx_execute"), { code: "echo repro-1438" });
     assert.equal(out.ok, false);
@@ -672,6 +693,34 @@ describe("ADR-0007 call shape on every host", () => {
     await hello(client);
     const r = await client.request("tools/call", { name: "ctx_index", arguments: { path: "application.log" } });
     assert.notEqual(r.isError, true, r.content[0].text);
+    await client.close();
+  });
+
+  // #1458 (Zed, macOS, 2.2.7): Zed is in UNSUPPORTED_HOSTS (no hooks), and D-UNSUPPORTED-HOSTS-1 tells it "The MCP server
+  // runs here". Zed's context_servers entry from v1 (#869) is `{ "command": "context-mode", "args": [] }`: the bare bin,
+  // stdin a pipe, no --agent. v1.0.169 started the MCP server there; the project is the folder Zed spawns the server in.
+  const zedHello = (client) => client.request("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "Zed", version: "0.214.7" } });
+  const zedRun = async (client) => {
+    await zedHello(client);
+    client.notify("notifications/initialized");
+    return client.request("tools/call", { name: "ctx_execute", arguments: { language: "javascript", code: "console.log('zed-1458-ok')" } });
+  };
+
+  test("#1458 zed: bare `context-mode` (args []) with a piped stdin answers initialize and runs ctx_execute", { timeout: 30000 }, async (t) => {
+    const client = spawnBundle(join(bundleDir, "cli.mjs"), { HOME: root, USERPROFILE: root, PATH: process.env.PATH ?? "" }, [], { cwd: repo });
+    t.after(() => client.kill());
+    const r = await Promise.race([zedRun(client), new Promise((_, rej) => setTimeout(() => rej(new Error("no JSON-RPC answer: bare context-mode printed help")), 10000))]);
+    assert.notEqual(r.isError, true, r.content[0].text);
+    assert.ok(r.content[0].text.includes("zed-1458-ok"), r.content[0].text);
+    await client.close();
+  });
+
+  test("#1458 zed: `context-mode server` with no --agent uses the spawn folder as the project, so ctx_execute answers", { timeout: 30000 }, async (t) => {
+    const client = spawnBundle(join(bundleDir, "server.mjs"), { HOME: root, USERPROFILE: root, PATH: process.env.PATH ?? "" }, [], { cwd: repo });
+    t.after(() => client.kill());
+    const r = await zedRun(client);
+    assert.notEqual(r.isError, true, r.content[0].text);
+    assert.ok(r.content[0].text.includes("zed-1458-ok"), r.content[0].text);
     await client.close();
   });
 
