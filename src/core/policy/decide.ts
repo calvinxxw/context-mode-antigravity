@@ -21,7 +21,7 @@ import { psDumpFiles } from "./powershell.ts";
 import { isScriptCall, isSubagentCall } from "./subagent.ts";
 import { unwrap } from "./unwrap.ts";
 import { codeTextHit, denyPatternFromAny, matchesAnyDenyPattern } from "./user-deny.ts";
-import { ANTIGRAVITY_READ_DENY_MESSAGE, READ_DENY_MESSAGE, READ_DENY_RANGE_MESSAGE } from "./read-deny.ts";
+import { ANTIGRAVITY_READ_DENY_MESSAGE, ANTIGRAVITY_READ_DENY_RANGE_MESSAGE, READ_DENY_MESSAGE, READ_DENY_RANGE_MESSAGE } from "./read-deny.ts";
 import { isOwnFile } from "./own-file.ts";
 import { isInsideAny } from "../project/contain.ts";
 import { isMediaRead } from "./read-media.ts";
@@ -356,7 +356,12 @@ function readCapFor(agent: CanonicalHookEvent["agent"]): number {
 function bigDeny(ev: CanonicalHookEvent, row: AdapterRow, cwd: string, p: string, size: number, root: DenyRoot, cap = OUTPUT_CAP): Decision | null {
   const abs = resolve(cwd, p);
   if (size <= cap || isOwnFile(ev.agent, cwd, p)) return null;
-  if (!executeCanOpen(root, abs)) return deny(READ_DENY_RANGE_MESSAGE(abs, size));
+  if (!executeCanOpen(root, abs)) {
+    const rangeMsg = ev.agent === "antigravity"
+      ? ANTIGRAVITY_READ_DENY_RANGE_MESSAGE(abs, size)
+      : READ_DENY_RANGE_MESSAGE(abs, size);
+    return deny(rangeMsg);
+  }
   const msg = ev.agent === "antigravity" && cap === ANTIGRAVITY_READ_CAP
     ? ANTIGRAVITY_READ_DENY_MESSAGE(abs, size, row.toolNamePrefix)
     : READ_DENY_MESSAGE(abs, size, row.toolNamePrefix);

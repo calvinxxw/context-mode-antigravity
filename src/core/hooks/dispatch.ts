@@ -202,6 +202,10 @@ async function sessionStart(ev: CanonicalHookEvent, row: AdapterRow, project: Pr
   if (row.compactDelivery === "opencode-cache" && metaTake(db, PENDING_COMPACT_META_PREFIX + ev.sessionId) !== null) {
     return { kind: "hint", text: compactText(db, ev, row), onceKey: PENDING_COMPACT_KEY };
   }
+  // Antigravity fires SessionStart on every new session and every subagent (each gets a fresh conversationId).
+  // Suppress the resume hint until this session has journaled rows, avoiding startup noise and preserving the
+  // one-shot hint for genuine session resumes.
+  if (ev.agent === "antigravity" && (ev.sessionId === "" || !hasSessionRows(db, ev.sessionId))) return ALLOW;
   if (!shouldHint(db, ev.sessionId, RESUME_HINT_KEY)) return ALLOW;
   return { kind: "hint", text: withPrefix(RESUME_HINT, row), onceKey: RESUME_HINT_KEY }; // D-M3-H2-2
 }

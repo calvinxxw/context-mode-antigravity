@@ -11644,7 +11644,7 @@ var DECISION_ANSWERS_KEY = "answers";
 var DECISION_OPTION_KEY = "option";
 var DECISION_LABEL_JOIN = " | ";
 var RELEASE_REPO_URL = "https://github.com/mksglu/context-mode.git";
-var BUNDLE_SHA = true ? "e59f2f8a3fb055c737930f71fb663dd5b737bfb8" : void 0;
+var BUNDLE_SHA = typeof __CTX_BUNDLE_SHA__ === "string" ? __CTX_BUNDLE_SHA__ : void 0;
 var DOCTOR_CHECK_ORDER = Object.freeze(["D1", "D2", "D3", "D4", "D5", "D5b", "D6", "D7", "D8", "D9", "D10", "D11"]);
 var DOCTOR_LABEL = Object.freeze({
   D1: "version",
@@ -15887,6 +15887,9 @@ function READ_DENY_RANGE_MESSAGE(path8, size) {
 function ANTIGRAVITY_READ_DENY_MESSAGE(path8, size, prefix = "") {
   return READ_DENY_MESSAGE(path8, size, prefix) + " Or read in ranges with StartLine/EndLine (use quick_outline first for code).";
 }
+function ANTIGRAVITY_READ_DENY_RANGE_MESSAGE(path8, size) {
+  return `context-mode: ${size}-byte file, over the one-read limit. Read "${path8}" in ranges with StartLine/EndLine (use quick_outline with cwd set to its directory first for code).`;
+}
 
 // src/core/policy/own-file.ts
 import { extname, join as join5, resolve as resolve5 } from "node:path";
@@ -16304,7 +16307,10 @@ function readCapFor(agent) {
 function bigDeny(ev, row5, cwd, p, size, root, cap = OUTPUT_CAP) {
   const abs = resolve6(cwd, p);
   if (size <= cap || isOwnFile(ev.agent, cwd, p)) return null;
-  if (!executeCanOpen(root, abs)) return deny(READ_DENY_RANGE_MESSAGE(abs, size));
+  if (!executeCanOpen(root, abs)) {
+    const rangeMsg = ev.agent === "antigravity" ? ANTIGRAVITY_READ_DENY_RANGE_MESSAGE(abs, size) : READ_DENY_RANGE_MESSAGE(abs, size);
+    return deny(rangeMsg);
+  }
   const msg = ev.agent === "antigravity" && cap === ANTIGRAVITY_READ_CAP ? ANTIGRAVITY_READ_DENY_MESSAGE(abs, size, row5.toolNamePrefix) : READ_DENY_MESSAGE(abs, size, row5.toolNamePrefix);
   return deny(msg);
 }
@@ -21347,18 +21353,19 @@ function isPreTool(row5, event) {
   const e = event.toLowerCase();
   return HOOK_FAIL_PRE_EVENTS.includes(e) || (row5.eventMap.PreToolUse ?? "").toLowerCase() === e;
 }
-function bigFile(abs) {
+function bigFile(abs, cap = OUTPUT_CAP) {
   try {
     const st = fs2.statSync(abs);
-    return st.isFile() && st.size > OUTPUT_CAP;
+    return st.isFile() && st.size > cap;
   } catch {
     return false;
   }
 }
 function bigRead(agent, input, cwd) {
   if ((input.offset ?? null) !== null || (input.limit ?? null) !== null || (input.StartLine ?? null) !== null || (input.EndLine ?? null) !== null) return false;
+  const cap = agent === "antigravity" ? ANTIGRAVITY_READ_CAP : OUTPUT_CAP;
   const many = Array.isArray(input[READ_PATH_LIST_KEY]) ? input[READ_PATH_LIST_KEY].filter((x) => typeof x === "string") : [];
-  return [firstString(input, READ_PATH_KEYS), ...many].some((p) => p !== "" && bigFile(resolve8(cwd, p)) && !isMediaRead(agent, resolve8(cwd, p)) && !isOwnFile(agent, cwd, p));
+  return [firstString(input, READ_PATH_KEYS), ...many].some((p) => p !== "" && bigFile(resolve8(cwd, p), cap) && !isMediaRead(agent, resolve8(cwd, p)) && !isOwnFile(agent, cwd, p));
 }
 function allowOutput(agent) {
   try {
@@ -21504,6 +21511,7 @@ async function sessionStart(ev, row5, project) {
   if (row5.compactDelivery === "opencode-cache" && metaTake(db, PENDING_COMPACT_META_PREFIX + ev.sessionId) !== null) {
     return { kind: "hint", text: compactText(db, ev, row5), onceKey: PENDING_COMPACT_KEY };
   }
+  if (ev.agent === "antigravity" && (ev.sessionId === "" || !hasSessionRows(db, ev.sessionId))) return ALLOW2;
   if (!shouldHint(db, ev.sessionId, RESUME_HINT_KEY)) return ALLOW2;
   return { kind: "hint", text: withPrefix(RESUME_HINT, row5), onceKey: RESUME_HINT_KEY };
 }

@@ -24,3 +24,8 @@ export function READ_DENY_RANGE_MESSAGE(path: string, size: number | string): st
 export function ANTIGRAVITY_READ_DENY_MESSAGE(path: string, size: number | string, prefix = ""): string {
   return READ_DENY_MESSAGE(path, size, prefix) + " Or read in ranges with StartLine/EndLine (use quick_outline first for code).";
 }
+
+/** Antigravity out-of-workspace read_file / shell-dump deny (>cap): names StartLine/EndLine + quick_outline(cwd) instead of POSIX offset/limit/sed. */
+export function ANTIGRAVITY_READ_DENY_RANGE_MESSAGE(path: string, size: number | string): string {
+  return `context-mode: ${size}-byte file, over the one-read limit. Read "${path}" in ranges with StartLine/EndLine (use quick_outline with cwd set to its directory first for code).`;
+}

@@ -507,4 +507,113 @@ describe("Antigravity × agy-fast compatibility patches", () => {
       tool: { name: "Read", canonicalName: "Read", input: { file_path: medium } },
     }, codexRow, [], work).kind, "deny");
   });
+
+  test("Patch F: Antigravity out-of-workspace >46 KB read_file deny uses StartLine/EndLine + quick_outline(cwd) instead of POSIX offset/limit/sed", (t) => {
+    const work = tmp(t);
+    const siblingRepo = tmp(t);
+    const agyRow = getAdapter("antigravity");
+    const codexRow = getAdapter("codex");
+
+    const siblingMedium = path.join(siblingRepo, "MediumDriver.cs");
+    writeFileSync(siblingMedium, "a".repeat(25_000));
+    const siblingHuge = path.join(siblingRepo, "Driver_EC.cs");
+    writeFileSync(siblingHuge, "b".repeat(ANTIGRAVITY_READ_CAP + 5000));
+
+    // Out-of-workspace <=46 KB stays allowed on Antigravity
+    assert.equal(decide(decode({
+      hookEventName: "PreToolUse",
+      conversationId: "c-out",
+      cwd: work,
+      toolCall: { name: "read_file", args: { Path: siblingMedium } },
+    }), agyRow, [], work).kind, "allow");
+
+    // Out-of-workspace >46 KB on Antigravity gives StartLine/EndLine + quick_outline(cwd), NOT offset/limit/sed or ctx_execute
+    const outDeny = decide(decode({
+      hookEventName: "PreToolUse",
+      conversationId: "c-out",
+      cwd: work,
+      toolCall: { name: "read_file", args: { Path: siblingHuge } },
+    }), agyRow, [], work);
+    assert.equal(outDeny.kind, "deny");
+    assert.ok(outDeny.reason.includes("StartLine/EndLine"), outDeny.reason);
+    assert.ok(outDeny.reason.includes("quick_outline"), outDeny.reason);
+    assert.ok(!outDeny.reason.includes("offset and limit"), outDeny.reason);
+    assert.ok(!outDeny.reason.includes("sed -n"), outDeny.reason);
+    assert.ok(!outDeny.reason.includes("ctx_execute("), outDeny.reason);
+
+    // Out-of-workspace ranged read_file stays allowed
+    assert.equal(decide(decode({
+      hookEventName: "PreToolUse",
+      conversationId: "c-out",
+      cwd: work,
+      toolCall: { name: "read_file", args: { Path: siblingHuge, StartLine: 1, EndLine: 200 } },
+    }), agyRow, [], work).kind, "allow");
+
+    // Non-Antigravity host preserves upstream READ_DENY_RANGE_MESSAGE
+    const codexOutDeny = decide({
+      event: "PreToolUse",
+      agent: "codex",
+      sessionId: "c-codex-out",
+      cwd: work,
+      tool: { name: "Read", canonicalName: "Read", input: { file_path: siblingHuge } },
+    }, codexRow, [], work);
+    assert.equal(codexOutDeny.kind, "deny");
+    assert.ok(codexOutDeny.reason.includes("offset and limit"), codexOutDeny.reason);
+  });
+
+  test("Patch G: Antigravity SessionStart suppresses false-positive ctx_resume on fresh sessions/subagents and fires once on real resume", async (t) => {
+    const work = tmp(t);
+    const dataDir = tmp(t);
+    const env = { ...process.env, CONTEXT_MODE_DATA_DIR: dataDir };
+    const mainSession = "agy-fresh-main";
+    const subagentSession = "agy-fresh-subagent";
+
+    // 1. Fresh main session -> silent (no ctx_resume hint)
+    const freshMain = await handleHook("antigravity", {
+      hookEventName: "SessionStart",
+      conversationId: mainSession,
+      cwd: work,
+    }, env);
+    assert.equal(freshMain.stdout, "{}");
+
+    // 2. Fresh subagent -> silent (no ctx_resume hint)
+    const freshSub = await handleHook("antigravity", {
+      hookEventName: "SessionStart",
+      conversationId: subagentSession,
+      cwd: work,
+    }, env);
+    assert.equal(freshSub.stdout, "{}");
+
+    // 3. Main session journals activity via PreInvocation
+    await handleHook("antigravity", {
+      hookEventName: "PreInvocation",
+      conversationId: mainSession,
+      cwd: work,
+      lastUserInput: "implement calibration parser",
+    }, env);
+
+    // 4. Resuming mainSession now fires ctx_resume hint once (not burned during step 1!)
+    const resumed = await handleHook("antigravity", {
+      hookEventName: "SessionStart",
+      conversationId: mainSession,
+      cwd: work,
+    }, env);
+    assert.ok(resumed.stdout.includes("ctx_resume"), resumed.stdout);
+
+    // 5. Subsequent SessionStart for the same session stays silent
+    const resumedAgain = await handleHook("antigravity", {
+      hookEventName: "SessionStart",
+      conversationId: mainSession,
+      cwd: work,
+    }, env);
+    assert.equal(resumedAgain.stdout, "{}");
+
+    // 6. Another brand-new subagent in the same workspace still stays silent
+    const secondSub = await handleHook("antigravity", {
+      hookEventName: "SessionStart",
+      conversationId: "agy-fresh-subagent-2",
+      cwd: work,
+    }, env);
+    assert.equal(secondSub.stdout, "{}");
+  });
 });

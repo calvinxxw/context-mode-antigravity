@@ -5946,6 +5946,9 @@ function READ_DENY_RANGE_MESSAGE(path3, size) {
 function ANTIGRAVITY_READ_DENY_MESSAGE(path3, size, prefix = "") {
   return READ_DENY_MESSAGE(path3, size, prefix) + " Or read in ranges with StartLine/EndLine (use quick_outline first for code).";
 }
+function ANTIGRAVITY_READ_DENY_RANGE_MESSAGE(path3, size) {
+  return `context-mode: ${size}-byte file, over the one-read limit. Read "${path3}" in ranges with StartLine/EndLine (use quick_outline with cwd set to its directory first for code).`;
+}
 
 // src/core/policy/own-file.ts
 import { extname, join as join5, resolve as resolve5 } from "node:path";
@@ -6332,7 +6335,10 @@ function readCapFor(agent) {
 function bigDeny(ev, row, cwd, p, size, root, cap = OUTPUT_CAP) {
   const abs = resolve6(cwd, p);
   if (size <= cap || isOwnFile(ev.agent, cwd, p)) return null;
-  if (!executeCanOpen(root, abs)) return deny(READ_DENY_RANGE_MESSAGE(abs, size));
+  if (!executeCanOpen(root, abs)) {
+    const rangeMsg = ev.agent === "antigravity" ? ANTIGRAVITY_READ_DENY_RANGE_MESSAGE(abs, size) : READ_DENY_RANGE_MESSAGE(abs, size);
+    return deny(rangeMsg);
+  }
   const msg = ev.agent === "antigravity" && cap === ANTIGRAVITY_READ_CAP ? ANTIGRAVITY_READ_DENY_MESSAGE(abs, size, row.toolNamePrefix) : READ_DENY_MESSAGE(abs, size, row.toolNamePrefix);
   return deny(msg);
 }

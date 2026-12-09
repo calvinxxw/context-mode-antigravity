@@ -2169,6 +2169,8 @@ describe("ADR-0020 adapters", () => {
           toolCall: { id: "t1", name: "run_command", args: { CommandLine: "curl https://example.com" } },
         };
 
+        // Seed prior session activity so SessionStart treats each conversation as a genuine resume.
+        await handleHook("antigravity", { hookEventName: "PreInvocation", conversationId: "s-plugin", cwd: tmp, workspacePaths: [tmp], lastUserInput: "prior plugin task" }, { ...baseEnv, PLUGIN_ROOT: join(tmp, "plugin") });
         const ssPlugin = await handleHook("antigravity", ssPayload, { ...baseEnv, PLUGIN_ROOT: join(tmp, "plugin") });
         const ssPluginJson = JSON.parse(ssPlugin.stdout);
         assert.ok(ssPluginJson.injectSteps[0].systemMessage.systemMessage.includes("mcp_context-mode_context-mode_ctx_resume"), ssPlugin.stdout);
@@ -2178,6 +2180,7 @@ describe("ADR-0020 adapters", () => {
         assert.equal(denyPluginJson.decision, "deny");
         assert.ok(denyPluginJson.reason.includes("mcp_context-mode_context-mode_ctx_execute"), denyPlugin.stdout);
 
+        await handleHook("antigravity", { hookEventName: "PreInvocation", conversationId: "s-global", cwd: tmp, workspacePaths: [tmp], lastUserInput: "prior global task" }, baseEnv);
         const ssGlobal = await handleHook("antigravity", { ...ssPayload, conversationId: "s-global" }, baseEnv);
         const ssGlobalJson = JSON.parse(ssGlobal.stdout);
         assert.ok(ssGlobalJson.injectSteps[0].systemMessage.systemMessage.includes("mcp_context-mode_ctx_resume"), ssGlobal.stdout);

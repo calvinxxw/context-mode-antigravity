@@ -139,6 +139,10 @@ Antigravity 支持在 `mcp_config.json` 的 server 配置下声明 `"tools": { "
 3. **插件工具名前缀动态适配（`src/core/hooks/dispatch.ts` + `fallback.ts`）**：Antigravity 启动插件 Hook 时注入 `PLUGIN_ROOT` 环境变量。检测到 `PLUGIN_ROOT` 非空时自动采用 `mcp_context-mode_context-mode_` 前缀，全局安装（无 `PLUGIN_ROOT`）保持 `mcp_context-mode_`。
 4. **`PreInvocation` 重复提示去重（`src/core/hooks/dispatch.ts` + `src/core/compaction/candidates.ts`）**：Antigravity 的 `PreInvocation` 在单轮多步工具调用的每次模型调用前都会触发且 `lastUserInput` 不变。Hook 写入阶段跳过空白及与同会话最新一条 `prompt` 相同的重复文本，同时在 `buildCandidates()` 渲染层折叠连续重复的 `prompt` 行，避免挤占 `ctx_resume` 2048 B 预算。
 5. **Windows GBK / UTF-8 沙箱防乱码（`src/core/sandbox/decode.ts` + `env.ts` / `execute.ts` / `batch.ts` / `run-wrapper.ts`）**：配合上游 `#1417` 在 `buildChildEnv` 默认注入 `PYTHONUTF8=1`（同时尊重用户自定义 `PYTHONUTF8` 与 `PYTHONIOENCODING`），PowerShell 预置无 BOM UTF-8 输入/输出/管道编码，并在 Windows 侧对 `stdout`/`stderr` 采用严格 UTF-8 优先、GB18030/GBK 整块与逐行回退解码（Linux/macOS 保持零开销直通 UTF-8）。
+6. **跨仓库大文件拦截与 `SessionStart` 误报收敛（`src/core/policy/{decide,read-deny}.ts` + `src/core/hooks/{dispatch,fallback}.ts`）**：
+   - 跨仓库（工作区外）`>46 KB` `read_file` 拦截改为返回 Antigravity 原生指引（`StartLine/EndLine` + 指定 `cwd` 的 `quick_outline`），不再输出不适用于 Antigravity/Windows 的 `offset and limit` / `sed -n` 提示，并将 `fallback.ts` 兜底阈值同步对齐至 `46,080 B`；
+   - `SessionStart` 仅在当前 `conversationId` 于 `context.db` 中已有历史事件时注入 `ctx_resume` 提示，避免新会话与子 Agent 启动时产生误报噪声，同时保留真实恢复会话时的首次提示机会。
+   - **平台限制说明**：由于 Antigravity `PostToolUse` 不传递工具输出文本，且压缩（`CHECKPOINT`）不会重新触发 `SessionStart`，当伴生工具（如 `agy-fast` `run_checks`）在非零退出时仍返回普通 `DONE` 响应而非 MCP error 时，`PostToolUse` 无法将其归类为 `toolerr`；同样，压缩后的 `ctx_resume` 调用需依赖模型在看到 `# Resuming from a compaction` 后主动触发。
 
 ---
 

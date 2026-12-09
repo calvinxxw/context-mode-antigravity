@@ -10,7 +10,7 @@ import { join, resolve } from "node:path";
 import type { AgentId } from "../contracts/agents.ts";
 import { dataRootOf } from "../project/config-dir.ts";
 import {
-  ANTIGRAVITY_PLUGIN_ROOT_ENV,
+  ANTIGRAVITY_PLUGIN_ROOT_ENV, ANTIGRAVITY_READ_CAP,
   DATA_DIR_ENV, HOOK_ERROR_LOG_FILE, HOOK_FAULT_ENV, HOOK_FAULT_STAGES, NODE_MIN, HOOK_FAIL_CWD_KEYS, HOOK_FAIL_EVENT_KEYS, HOOK_FAIL_INPUT_KEYS, HOOK_FAIL_LINE, HOOK_FAIL_PRE_EVENTS, HOOK_FAIL_REDIRECT,
   HOOK_FAIL_TOOLS, HOOK_FAIL_TOOL_KEYS, HOOK_LOG_TAIL_BYTES, OUTPUT_CAP, OWN_TOOL_PREFIX, prefixToolNames, READ_PATH_KEYS, READ_PATH_LIST_KEY,
 } from "../contracts/constants.ts";
@@ -152,10 +152,10 @@ function isPreTool(row: AdapterRow, event: string): boolean {
   return HOOK_FAIL_PRE_EVENTS.includes(e) || (row.eventMap.PreToolUse ?? "").toLowerCase() === e;
 }
 
-function bigFile(abs: string): boolean {
+function bigFile(abs: string, cap = OUTPUT_CAP): boolean {
   try {
     const st = fs.statSync(abs);
-    return st.isFile() && st.size > OUTPUT_CAP;
+    return st.isFile() && st.size > cap;
   } catch {
     return false;
   }
@@ -164,10 +164,11 @@ function bigFile(abs: string): boolean {
 /** True when the Read target is a whole file over the output cap. An unreadable, unnamed or ranged target is not denied. */
 function bigRead(agent: AgentId, input: Rec, cwd: string): boolean {
   if ((input.offset ?? null) !== null || (input.limit ?? null) !== null || (input.StartLine ?? null) !== null || (input.EndLine ?? null) !== null) return false; // a ranged Read is never denied (same as decide)
+  const cap = agent === "antigravity" ? ANTIGRAVITY_READ_CAP : OUTPUT_CAP;
   const many = Array.isArray(input[READ_PATH_LIST_KEY]) ? (input[READ_PATH_LIST_KEY] as unknown[]).filter((x): x is string => typeof x === "string") : [];
   // D-R47-READ-MEDIA-1: an image or PDF the host shows as a block is not denied (same as decide).
   // D-R48-OWN-FILE-1 (#1326): the agent's own skill and rule files are not denied (same as decide).
-  return [firstString(input, READ_PATH_KEYS), ...many].some((p) => p !== "" && bigFile(resolve(cwd, p))
+  return [firstString(input, READ_PATH_KEYS), ...many].some((p) => p !== "" && bigFile(resolve(cwd, p), cap)
     && !isMediaRead(agent, resolve(cwd, p)) && !isOwnFile(agent, cwd, p));
 }
 
