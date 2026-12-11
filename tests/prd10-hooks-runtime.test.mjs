@@ -132,6 +132,29 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     assert.ok(cap.lines[0].startsWith("hooks: decode failed: "));
   });
 
+  // #1477: a subprocess host owns no terminal, so its hook keeps the one stderr line. Pi, OMP and OpenCode run handleHook in
+  // their own process, where stderr is the host's TUI: there the failure writes 0 B to stderr. Both keep the hook-errors.log
+  // line (D-HNE-GUARD-1, doctor D5).
+  test("#1477 decode failure: in-process hosts write 0 B to stderr, claude-code keeps its line, all log it", async () => {
+    const logged = () => { try { return readFileSync(hookLogPath(env), "utf8").split("\n").filter((l) => l !== "").length; } catch { return 0; } };
+    const run = async (agent, raw) => {
+      const before = logged();
+      const cap = captureStderr();
+      let out;
+      try { out = await handleHook(agent, raw, env); } finally { cap.restore(); }
+      return { out, stderr: cap.lines.join(""), logged: logged() - before };
+    };
+    for (const agent of ["pi", "omp", "opencode"]) {
+      const r = await run(agent, { type: "Nope" });
+      assert.deepEqual(r.out.exitCode, 0);
+      assert.equal(r.stderr, "", `${agent}: nothing on the host's terminal`);
+      assert.equal(r.logged, 1, `${agent}: one hook-errors.log line`);
+    }
+    const cc = await run("claude-code", { hook_event_name: "Nope" });
+    assert.ok(cc.stderr.startsWith("hooks: decode failed: "), cc.stderr);
+    assert.equal(cc.logged, 1, "claude-code: one hook-errors.log line");
+  });
+
   test("no project: allow, no hint, no DB", async () => {
     const bare = { HOME: root, USERPROFILE: root, PATH: process.env.PATH };
     const out = await handleHook("claude-code", cc({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "curl https://x.y" } }), bare);
@@ -767,7 +790,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
       const src = query("SELECT id FROM sources WHERE session_id = ?", p.session_id);
       assert.equal(src.length, 1);
       const id = "s" + Number(src[0].id).toString(36);
-      const handle = "Cut, " + Buffer.byteLength(text) + " B: " + CCP + "ctx_search({queries:[" + JSON.stringify(DOC_TOOL) + "], source:" + JSON.stringify(id) + "}); queries:[\"\"] in order";
+      const handle = "Cut, " + Buffer.byteLength(text) + " B. Call " + CCP + "ctx_search({queries:[" + JSON.stringify(DOC_TOOL) + "], source:" + JSON.stringify(id) + "}) ([\"\"] in order)";
       const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), SEARCH_WRAPPER_FILE), id, DOC_TOOL, realpathSync.native(repo));
       assert.equal(replaced, body + handle + twin);
     }
@@ -1166,7 +1189,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const nl = replaced.lastIndexOf("\n");
     assert.ok(nl > 0, "a body, then the handle line");
     const intent = p.tool_input.description ?? p.tool_input.command;
-    const golden = "Cut, " + Buffer.byteLength(text) + " B: " + CCP + "ctx_search({queries:[" + JSON.stringify(intent) + "], source:" + JSON.stringify(id) + "}); queries:[\"\"] in order";
+    const golden = "Cut, " + Buffer.byteLength(text) + " B. Call " + CCP + "ctx_search({queries:[" + JSON.stringify(intent) + "], source:" + JSON.stringify(id) + "}) ([\"\"] in order)";
     // D-CC-POINTER-2 (#1358): the claude-code line then names the MCP-free search.mjs call; it sits outside the
     // selection budget, so the body is the same as before and the bound grows by the twin only.
     const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), SEARCH_WRAPPER_FILE), id, intent, realpathSync.native(repo));
@@ -1187,7 +1210,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     assert.equal(Buffer.byteLength(text), 6128);
     const p = mainBashPost(text, "Print test output");
     const replaced = replacedText(parsed(await handleHook("claude-code", p, env)).updatedToolOutput);
-    const src = query("SELECT id FROM sources WHERE session_id = ?", p.session_id);
+    const src = query("SELECT id, label FROM sources WHERE session_id = ?", p.session_id);
     assert.equal(src.length, 1, "the output is stored");
     const id = "s" + Number(src[0].id).toString(36);
     const intent = p.tool_input.description;
@@ -1201,16 +1224,35 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const cue = handle.slice(0, call);
     assert.ok(cue.startsWith("Cut"), "the line opens with a cut cue, before the call: " + JSON.stringify(handle));
     assert.ok(cue.includes(String(Buffer.byteLength(text)) + " B"), "the cue names the full size: " + JSON.stringify(handle));
-    assert.ok(handle.includes('queries:[""]'), "the ordered read stays named: " + handle);
+    assert.ok(handle.endsWith(' ([""] in order)'), "the ordered read stays named: " + handle);
     // The D-1439-ORDERED-HANDLE-1 line, written out: the stub with the cue is not larger than with that line.
     const before = CCP + "ctx_search({queries:[" + JSON.stringify(intent) + "], source:" + JSON.stringify(id) + "}) (6128 B); queries:[\"\"] is in order.";
+    // D-1474-CALL-VERB-1 (#1474): "Call" and the bracketed note keep the line at or under the D-1454 length; it counts inside the
+    // selection budget (D-CR3-HANDLE-1), so the stub stays inside the same bound.
     assert.ok(Buffer.byteLength(handle) <= Buffer.byteLength(before), Buffer.byteLength(handle) + " > " + Buffer.byteLength(before) + ": " + handle);
-    assert.ok(Buffer.byteLength(replaced) <= Buffer.byteLength(replaced.slice(0, nl + 1) + before + twin), "stub bytes do not grow");
+    const { moreLine } = await import("../src/core/index/select.ts");
+    const bound = REPLACE_RETURN_BYTES + Buffer.byteLength("\n" + moreLine(intent, src[0].label)) + Buffer.byteLength(twin);
+    assert.ok(Buffer.byteLength(replaced) <= bound, "stub bytes do not grow: " + Buffer.byteLength(replaced) + " > " + bound);
     // The unit: the same cue, at no more bytes, with and without the host prefix.
     for (const pre of ["", CCP]) {
       const u = REPLACE_HANDLE_LINE("q", "s1", 6128, pre);
       assert.ok(u.startsWith("Cut") && u.slice(0, u.indexOf(pre + "ctx_search(")).includes("6128 B"), u);
       assert.ok(Buffer.byteLength(u) <= Buffer.byteLength(pre + 'ctx_search({queries:["q"], source:"s1"}) (6128 B); queries:[""] is in order.'), u);
+    }
+  });
+
+  // #1474 (ADR-0027 FR2, line 83): small local models on pi did not act on "Cut, N B: ctx_search(...); queries:[""] in order":
+  // no verb, and a fragment after the call. D-1474-CALL-VERB-1: the cue is its own sentence, "Call" names the act,
+  // the ordered read is a bracketed note, and the line is not longer than the D-1454-CUT-CUE-1 line.
+  test("[#1474] D-1474-CALL-VERB-1: the handle line is a cut cue, then Call and the exact call, then the ordered-read note", () => {
+    for (const pre of ["", CCP]) {
+      for (const asked of ["", "2201 quantity wx"]) {
+        const u = REPLACE_HANDLE_LINE("cat inventory.csv", "s1", 10486, pre, asked);
+        const call = pre + "ctx_search({queries:[" + (asked === "" ? '"cat inventory.csv"' : '"cat inventory.csv","2201 quantity wx"') + '], source:"s1"})';
+        assert.equal(u, "Cut, 10486 B. Call " + call + ' ([""] in order)');
+        const old = "Cut, 10486 B: " + call + '; queries:[""] in order';
+        assert.ok(Buffer.byteLength(u) <= Buffer.byteLength(old), Buffer.byteLength(u) + " > " + Buffer.byteLength(old));
+      }
     }
   });
 
@@ -1224,7 +1266,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     assert.equal(src.length, 1);
     const last = replaced.slice(replaced.lastIndexOf("\n") + 1);
     assert.ok(last.includes(", source:" + JSON.stringify("s" + Number(src[0].id).toString(36)) + "})"), last);
-    assert.ok(last.startsWith("Cut, " + Buffer.byteLength(text) + " B: ") && last.includes("; queries:[\"\"] in order"), last);
+    assert.ok(last.startsWith("Cut, " + Buffer.byteLength(text) + " B. Call ") && last.includes("}) ([\"\"] in order)"), last);
   });
 
   // D-CC-POINTER-7 (#1342, #1358): the twin names the project dir in its native form (resolve.ts realpathSync.native:
@@ -1257,7 +1299,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     assert.ok(nl > 0, "a body, then the handle line");
     const intent = p.tool_input.description;
     const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), SEARCH_WRAPPER_FILE), id, intent, realpathSync.native(repo));
-    assert.equal(replaced.slice(nl + 1), "Cut, " + Buffer.byteLength(text) + " B: " + CCP + "ctx_search({queries:[" + JSON.stringify(intent) + "], source:" + JSON.stringify(id) + "}); queries:[\"\"] in order" + twin);
+    assert.equal(replaced.slice(nl + 1), "Cut, " + Buffer.byteLength(text) + " B. Call " + CCP + "ctx_search({queries:[" + JSON.stringify(intent) + "], source:" + JSON.stringify(id) + "}) ([\"\"] in order)" + twin);
     assert.ok(Buffer.byteLength(replaced.slice(0, nl)) > 0 && replaced.slice(0, nl).includes("needle target"), "the selection budget is not 0");
     const bound = REPLACE_RETURN_BYTES + Buffer.byteLength("\n" + moreLine(intent, src[0].label)) + Buffer.byteLength(twin);
     assert.ok(Buffer.byteLength(replaced) <= bound, Buffer.byteLength(replaced) + " > " + bound);
@@ -3231,7 +3273,7 @@ describe("PRD-v2 section 10: saving on live payload shapes", () => {
       tool_input: { command: "cat logs/app.log" }, tool_response: { llmContent: big, returnDisplay: big } }, env);
     const reason = JSON.parse(out.stdout).reason;
     const hl = reason.slice(reason.lastIndexOf("\n") + 1);
-    assert.ok(hl.startsWith("Cut, ") && hl.includes(" B: mcp_context-mode_ctx_search({queries:["), hl);
+    assert.ok(hl.startsWith("Cut, ") && hl.includes(" B. Call mcp_context-mode_ctx_search({queries:["), hl);
     const queries = JSON.parse(hl.slice(hl.indexOf("queries:") + 8, hl.indexOf("], source:") + 1));
     const source = JSON.parse(hl.slice(hl.indexOf("source:") + 7, hl.indexOf("})")));
     const project = resolveProject("gemini", { env, argv: [], cwd: repo });
@@ -3497,8 +3539,8 @@ describe("PRD-v2 section 10: host tool names in hook output", () => {
   test("REPLACE_HANDLE_LINE and renderState take the host prefix; the intent is never rewritten", () => {
     const p = "mcp_context-mode_";
     const line = REPLACE_HANDLE_LINE("grep ctx_search notes", "s1", 9, p);
-    assert.equal(line, "Cut, 9 B: " + p + 'ctx_search({queries:["grep ctx_search notes"], source:"s1"}); queries:[""] in order');
-    assert.equal(REPLACE_HANDLE_LINE("q", "s1", 9), 'Cut, 9 B: ctx_search({queries:["q"], source:"s1"}); queries:[""] in order');
+    assert.equal(line, "Cut, 9 B. Call " + p + 'ctx_search({queries:["grep ctx_search notes"], source:"s1"}) ([""] in order)');
+    assert.equal(REPLACE_HANDLE_LINE("q", "s1", 9), 'Cut, 9 B. Call ctx_search({queries:["q"], source:"s1"}) ([""] in order)');
     const rows = [{
       seq: 1, session_id: "s1", worktree: "/w", agent: "gemini", kind: "prompt", tool: null, key: null, path: null, ok: 1,
       exit_code: null, bytes: 0, body: "fix the login test", turn: 1, sandbox_bytes: 0, returned_bytes: 0, created_at: 0, accessed_at: 0,
@@ -3638,8 +3680,11 @@ describe("PRD-v2 section 10: usage rows", () => {
   });
 
   test("[M5] usage/no-project-fails-open-with-no-row", async () => {
-    const out = await handleHook("opencode", { type: "step-finish", sessionID: "s-usage-4", turn: 1 }, env);
+    const { label, stderr, ...out } = await handleHook("opencode", { type: "step-finish", sessionID: "s-usage-4", turn: 1 }, env);
     assert.deepEqual(out, { stdout: "", exitCode: 0 });
+    // D-1477-INPROC-STDERR-1: in process, the failure line rides on the output for the host channel, not on process.stderr.
+    assert.equal(label, "NO_PROJECT");
+    assert.ok(stderr.startsWith("hooks: no project: NO_PROJECT"), stderr);
     await new Promise((r) => setTimeout(r, 100));
     assert.equal(costRows("s-usage-4").length, 0);
   });

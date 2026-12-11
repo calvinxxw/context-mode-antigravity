@@ -2537,9 +2537,7 @@ var ANSI_CSI = "[";
 var ANSI_OSC = "]";
 var ANSI_SGR_TERMINATOR = "m";
 var ANSI_ESCAPE_LINK = `${ANSI_OSC}8;;`;
-var GROUP_REGEX = new RegExp(`(?:\\${ANSI_CSI}(?<code>\\d+)m|\\${ANSI_ESCAPE_LINK}(?<uri>[^${ANSI_ESCAPE_BELL}]*)${ANSI_ESCAPE_BELL})`, "y");
-var ESC_REGEX = new RegExp(`[${ESC}${CSI}
-]`, "g");
+var GROUP_REGEX = new RegExp(`(?:\\${ANSI_CSI}(?<code>\\d+)m|\\${ANSI_ESCAPE_LINK}(?<uri>.*)${ANSI_ESCAPE_BELL})`, "y");
 var getClosingCode = (openingCode) => {
   if (openingCode >= 30 && openingCode <= 37)
     return 39;
@@ -2567,11 +2565,8 @@ var getClosingCode = (openingCode) => {
 };
 var wrapAnsiCode = (code) => `${ESC}${ANSI_CSI}${code}${ANSI_SGR_TERMINATOR}`;
 var wrapAnsiHyperlink = (url) => `${ESC}${ANSI_ESCAPE_LINK}${url}${ANSI_ESCAPE_BELL}`;
-var hasSegmenter = typeof Intl !== "undefined" && typeof Intl.Segmenter === "function";
-var segmenter = hasSegmenter ? new Intl.Segmenter() : void 0;
-var NON_ASCII_REGEX = new RegExp("\\P{ASCII}", "u");
 var wrapWord = (rows, word, columns) => {
-  const characters = (segmenter && NON_ASCII_REGEX.test(word) ? Array.from(segmenter.segment(word), (segment) => segment.segment) : word)[Symbol.iterator]();
+  const characters = word[Symbol.iterator]();
   let isInsideEscape = false;
   let isInsideLinkEscape = false;
   let lastRow = rows.at(-1);
@@ -2598,7 +2593,7 @@ var wrapWord = (rows, word, columns) => {
           isInsideEscape = false;
           isInsideLinkEscape = false;
         }
-      } else if (character[0] === ANSI_SGR_TERMINATOR) {
+      } else if (character === ANSI_SGR_TERMINATOR) {
         isInsideEscape = false;
       }
     } else {
@@ -2617,15 +2612,7 @@ var wrapWord = (rows, word, columns) => {
     rows[rows.length - 2] += rows.pop();
   }
 };
-var NON_PRINTABLE_ASCII_REGEX = /[^\x20-\x7E]/;
 var stringVisibleTrimSpacesRight = (string) => {
-  if (!NON_PRINTABLE_ASCII_REGEX.test(string)) {
-    let end = string.length;
-    while (end && string.charCodeAt(end - 1) === 32) {
-      end--;
-    }
-    return end === string.length ? string : string.slice(0, end);
-  }
   const words2 = string.split(" ");
   let last2 = words2.length;
   while (last2) {
@@ -2702,68 +2689,45 @@ var exec = (string, columns, options = {}) => {
     rows = rows.map((row) => stringVisibleTrimSpacesRight(row));
   }
   const preString = rows.join("\n");
-  const length = preString.length;
-  const close = () => {
-    if (escapeUrl) {
-      returnValue += wrapAnsiHyperlink("");
-    }
-    const closingCode = escapeCode ? getClosingCode(escapeCode) : void 0;
-    if (escapeCode && closingCode) {
-      returnValue += wrapAnsiCode(closingCode);
-    }
-  };
-  const reopen = () => {
-    if (escapeCode && getClosingCode(escapeCode)) {
-      returnValue += wrapAnsiCode(escapeCode);
-    }
-    if (escapeUrl) {
-      returnValue += wrapAnsiHyperlink(escapeUrl);
-    }
-  };
-  let i2 = 0;
-  while (i2 < length) {
-    ESC_REGEX.lastIndex = i2;
-    const special = ESC_REGEX.exec(preString);
-    if (special === null) {
-      returnValue += preString.slice(i2);
-      break;
-    }
-    const index = special.index;
-    if (index > i2) {
-      returnValue += preString.slice(i2, index);
-      if (preString[index] === "\n") {
-        close();
-      }
-    }
-    const character = preString[index];
+  let inSurrogate = false;
+  for (let i2 = 0; i2 < preString.length; i2++) {
+    const character = preString[i2];
     returnValue += character;
-    if (character === "\n") {
-      if (preString[index + 1] === "\n") {
-        close();
-      } else {
-        reopen();
+    if (!inSurrogate) {
+      inSurrogate = character >= "\uD800" && character <= "\uDBFF";
+      if (inSurrogate) {
+        continue;
       }
-      i2 = index + 1;
-      continue;
+    } else {
+      inSurrogate = false;
     }
-    let end = index;
-    GROUP_REGEX.lastIndex = index + 1;
-    const groupsResult = GROUP_REGEX.exec(preString);
-    if (groupsResult) {
-      const groups = groupsResult.groups;
+    if (character === ESC || character === CSI) {
+      GROUP_REGEX.lastIndex = i2 + 1;
+      const groupsResult = GROUP_REGEX.exec(preString);
+      const groups = groupsResult?.groups;
       if (groups?.code !== void 0) {
         const code = Number.parseFloat(groups.code);
         escapeCode = code === END_CODE ? void 0 : code;
       } else if (groups?.uri !== void 0) {
         escapeUrl = groups.uri.length === 0 ? void 0 : groups.uri;
       }
-      returnValue += groupsResult[0];
-      end += groupsResult[0].length;
     }
-    if (preString[end + 1] === "\n") {
-      close();
+    if (preString[i2 + 1] === "\n") {
+      if (escapeUrl) {
+        returnValue += wrapAnsiHyperlink("");
+      }
+      const closingCode = escapeCode ? getClosingCode(escapeCode) : void 0;
+      if (escapeCode && closingCode) {
+        returnValue += wrapAnsiCode(closingCode);
+      }
+    } else if (character === "\n") {
+      if (escapeCode && getClosingCode(escapeCode)) {
+        returnValue += wrapAnsiCode(escapeCode);
+      }
+      if (escapeUrl) {
+        returnValue += wrapAnsiHyperlink(escapeUrl);
+      }
     }
-    i2 = end + 1;
   }
   return returnValue;
 };
@@ -2777,7 +2741,7 @@ var ESC2 = "\x1B";
 var CSI2 = `${ESC2}[`;
 var cursor = {
   to(x2, y) {
-    if (y === void 0)
+    if (!y)
       return `${CSI2}${x2 + 1}G`;
     return `${CSI2}${y + 1};${x2 + 1}H`;
   },
@@ -2793,10 +2757,10 @@ var cursor = {
       ret += `${CSI2}${y}B`;
     return ret;
   },
-  up: (count = 1) => count === 0 ? "" : `${CSI2}${count}A`,
-  down: (count = 1) => count === 0 ? "" : `${CSI2}${count}B`,
-  forward: (count = 1) => count === 0 ? "" : `${CSI2}${count}C`,
-  backward: (count = 1) => count === 0 ? "" : `${CSI2}${count}D`,
+  up: (count = 1) => `${CSI2}${count}A`,
+  down: (count = 1) => `${CSI2}${count}B`,
+  forward: (count = 1) => `${CSI2}${count}C`,
+  backward: (count = 1) => `${CSI2}${count}D`,
   nextLine: (count = 1) => `${CSI2}E`.repeat(count),
   prevLine: (count = 1) => `${CSI2}F`.repeat(count),
   left: `${CSI2}G`,
@@ -8516,9 +8480,9 @@ function sourceName(source) {
   const name = at > 0 ? last2.slice(0, at) : last2;
   return name.endsWith(".git") ? name.slice(0, -4) : name;
 }
-function isOwn(source, pkgDir) {
+function isOwn(source, pkgDir, base) {
   if (typeof source !== "string") return false;
-  return real(source) === real(pkgDir) || sourceName(source) === SERVER_KEY;
+  return real(path5.resolve(base, source)) === real(pkgDir) || sourceName(source) === SERVER_KEY;
 }
 function ownEntries(src, pkgDir) {
   const list2 = hostConfigValueAt(src.doc, [PI_PACKAGES_KEY]);
@@ -8526,7 +8490,7 @@ function ownEntries(src, pkgDir) {
   const out2 = [];
   for (const e of list2) {
     const obj = typeof e === "object" && e !== null && !Array.isArray(e) ? e : void 0;
-    if (!isOwn(obj ? obj[PI_PACKAGE_SOURCE_KEY] : e, pkgDir)) continue;
+    if (!isOwn(obj ? obj[PI_PACKAGE_SOURCE_KEY] : e, pkgDir, path5.dirname(src.file))) continue;
     const ext = obj?.[EXTENSIONS_KEY];
     out2.push({ source: src, patterns: Array.isArray(ext) ? ext.filter((x2) => typeof x2 === "string") : void 0 });
   }
@@ -8569,6 +8533,14 @@ function projectTrusted(agentDir, userDoc, cwd) {
     dir = up;
   }
   return hostConfigValueAt(userDoc, ["defaultProjectTrust"]) === ALWAYS;
+}
+var piUserSettings = (env, home) => path5.join(piAgentDirOf(env, home), SETTINGS_FILE);
+function piInstalledIn(env, home, pkgDir, cwd) {
+  const agentDir = piAgentDirOf(env, home);
+  const user = load(path5.join(agentDir, SETTINGS_FILE));
+  const project = load(path5.join(cwd, PROJECT_DIR, SETTINGS_FILE));
+  if (project && projectTrusted(agentDir, user?.doc, cwd) && ownEntries(project, pkgDir).length > 0) return project.file;
+  return user && ownEntries(user, pkgDir).length > 0 ? user.file : void 0;
 }
 function piSettingsGate(env, home, pkgDir, cwd) {
   const agentDir = piAgentDirOf(env, home);
@@ -10366,8 +10338,8 @@ function planRow(row, listed, stale, env, disabled = false) {
   if (listed && disabled && row.copy) refresh.push(row.copy.enable);
   return { edits, cli, refresh };
 }
-function listCheck(row, env) {
-  const ls = listState(row, env);
+function listCheck(row, ctx) {
+  const ls = listState(row, ctx);
   return ls.noList ? void 0 : ls.check;
 }
 var STATUS_KEY = "Status:";
@@ -10436,7 +10408,12 @@ var HOST_BROKEN = {
   ],
   // #1467 D-1467-OMP-BUN-1: OMP 19.4.9 checks its Bun runtime before any command (plugin list, --version, plugin install):
   // "error: Bun runtime must be >= 1.4.4 (found v1.3.12). Please upgrade: bun upgrade", exit 1, nothing written.
-  omp: [{ text: "Bun runtime must be", prefix: "omp needs a newer Bun: run ", fix: "bun upgrade" }]
+  omp: [{ text: "Bun runtime must be", prefix: "omp needs a newer Bun: run ", fix: "bun upgrade" }],
+  // #1475 D-1475-HOST-NO-START-1: Node stops each launcher before the host runs. @openai/codex bin/codex.js throws
+  // "Missing optional dependency @openai/codex-<platform>. Reinstall Codex: <pm> install -g @openai/codex@latest" when its
+  // platform package is gone; npm's gemini shim runs a @google/gemini-cli bundle/gemini.js that is gone (MODULE_NOT_FOUND).
+  codex: [{ text: "Missing optional dependency @openai/codex", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @openai/codex@latest" }],
+  gemini: [{ text: "Cannot find module", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @google/gemini-cli@latest" }]
 };
 function hostBroken(bin, out2) {
   const b3 = HOST_BROKEN[bin]?.find((e) => out2.includes(e.text));
@@ -10486,7 +10463,8 @@ function linkedExtension(row, ctx) {
   const n3 = row.nativePlugin;
   return n3 ? diskHookCheck(row, n3, ctx.pkgDir) : { name: "hook-registered", ok: true };
 }
-function listState(row, env) {
+function listState(row, ctx) {
+  const env = ctx.env;
   const l = row.listCommand;
   if (!l || !hostBin(l.bin, env).file) return { status: void 0 };
   if (row.id === "opencode") {
@@ -10496,17 +10474,24 @@ function listState(row, env) {
   const r2 = runBin(l.bin, l.args, env);
   const what = `${l.bin} ${l.args.join(" ")}`;
   if (r2.error?.code === "ETIMEDOUT") {
-    return { check: { name: "list", ok: false, detail: `${what} did not answer in ${VERIFY_TIMEOUT_MS / 1e3} s (${r2.signal ?? "timeout"}); run it in a terminal` }, status: void 0 };
+    const late = `${what} did not answer in ${VERIFY_TIMEOUT_MS / 1e3} s (${r2.signal ?? "timeout"})`;
+    if (row.id === "pi") {
+      const file = piInstalledIn(env, ctx.home, ctx.pkgDir, process.cwd());
+      return { check: file ? { name: "list", ok: true, warn: true, detail: `${late}; context-mode checked the packages[] entry in ${file} on disk` } : { name: "list", ok: false, detail: `${late}, and ${piUserSettings(env, ctx.home)} does not list context-mode; run it in a terminal` }, status: void 0 };
+    }
+    return { check: { name: "list", ok: false, detail: `${late}; run it in a terminal` }, status: void 0 };
   }
-  if (l.reader === "codex-mcp-get") return { check: codexGetCheck(what, r2), status: void 0 };
   const out2 = `${r2.stdout}${r2.stderr}`;
+  const broken = r2.status === 0 ? void 0 : hostBroken(l.bin, out2);
+  if (broken) return { check: { name: "list", ok: false, detail: broken }, status: void 0, broken };
+  if (l.reader === "codex-mcp-get") return { check: codexGetCheck(what, r2), status: void 0 };
   if (row.id === "gemini" && (r2.status !== 0 || !extensionListAnswered(out2) && !out2.includes(SERVER_KEY))) {
     const host = `${r2.stderr}${r2.stdout}`.split("\n").map((l2) => l2.trim()).filter(Boolean).slice(0, 3).join(" ").slice(0, 300);
     return { check: { name: "list", ok: true, warn: true, detail: `${what} gave no extension list (exit ${r2.status}): ${host || "no output"}; context-mode checked the linked extension on disk` }, status: void 0, noList: true };
   }
   const ok = r2.status === 0 && out2.includes("context-mode");
   const check = { name: "list", ok, detail: ok ? void 0 : `${what} does not list context-mode` };
-  return { check, status: r2.status === 0 ? statusOf(row, `${r2.stdout}`) : void 0, broken: r2.status === 0 ? void 0 : hostBroken(l.bin, out2) };
+  return { check, status: r2.status === 0 ? statusOf(row, `${r2.stdout}`) : void 0 };
 }
 var DISABLE_ALL_HOOKS = "disableAllHooks";
 var SETTINGS_FILES = ["settings.json", "settings.local.json"];
@@ -11200,11 +11185,11 @@ async function enableCopilotHooks(row, ctx, run) {
   return edit.edits.map((e) => ({ file: settings2, ...e }));
 }
 var isObjSetup = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
-function listOnce(row, env) {
+function listOnce(row, ctx) {
   let ls;
-  return () => ls ??= listState(row, env);
+  return () => ls ??= listState(row, ctx);
 }
-async function verifyRow(row, ctx, list2 = () => listState(row, ctx.env)) {
+async function verifyRow(row, ctx, list2 = () => listState(row, ctx)) {
   const env = ctx.env;
   const checks = [parseCheck(row)];
   const ls = list2();
@@ -11247,23 +11232,28 @@ var Run = class {
     this.manifest.entries.push(e);
     this.save();
   }
+  /** Returns the host undo commands that did not finish (#1476 D-1476-PI-UNDO-1). */
   rollback(agent, env) {
-    if (!this.manifest) return;
-    undo(this.dir, this.manifest.entries.filter((e) => e.agent === agent), env);
+    if (!this.manifest) return [];
+    const left = undo(this.dir, this.manifest.entries.filter((e) => e.agent === agent), env);
     this.manifest.entries = this.manifest.entries.filter((e) => e.agent !== agent);
     this.save();
+    return left;
   }
 };
 function undo(dir, entries, env) {
+  const left = [];
   for (const e of [...entries].reverse()) {
     if (e.undo) {
-      runBin(e.undo.bin, e.undo.args, env);
+      const r2 = runBin(e.undo.bin, e.undo.args, env, void 0, INSTALL_TIMEOUT_MS);
+      if (r2.error || r2.status !== 0) left.push([e.undo.bin, ...e.undo.args].join(" "));
       continue;
     }
     if (!e.file) continue;
     if (e.existed && e.backup) atomicWrite(e.file, readFileSync15(path14.join(dir, e.backup), "utf8"));
     else unlinkWithRetry(e.file);
   }
+  return left;
 }
 function copilotDirs(ctx) {
   const own3 = copilotDirOf(ctx.env, ctx.home);
@@ -11370,7 +11360,7 @@ async function runSetup(opts) {
   }
   return { exitCode: agents.some((a2) => a2.status === "FAIL") ? 1 : 0, agents, backupDir: run.manifest ? run.dir : void 0 };
 }
-async function setupRow(row, ctx, run, dryRun, list2 = () => listState(row, ctx.env)) {
+async function setupRow(row, ctx, run, dryRun, list2 = () => listState(row, ctx)) {
   const res = { id: row.id, status: "PASS", v1: [], changes: [], checks: [] };
   const needsBin = !row.config && row.cli;
   if (needsBin) {
@@ -11383,10 +11373,17 @@ async function setupRow(row, ctx, run, dryRun, list2 = () => listState(row, ctx.
   const open = openCopilotDir(row, ctx);
   if (open) return { ...res, status: "FAIL", reason: `${open} is writable by group or others; Copilot CLI keeps its storage dir private`, fix: `chmod go-w ${open}` };
   let plan;
+  const readsList = needsBin || dryRun && row.listCommand?.reader === "codex-mcp-get";
+  let down;
+  const verifyList = () => {
+    const s = listState(row, ctx);
+    down = s.broken;
+    return s;
+  };
   try {
-    const ls = needsBin ? list2() : { status: void 0, check: void 0, broken: void 0 };
+    const ls = readsList ? list2() : { status: void 0, check: void 0, broken: void 0 };
     if (ls.broken) return { ...res, status: "SKIPPED", reason: ls.broken };
-    const listed = ls.check?.ok === true && (!ls.noList || linkedExtension(row, ctx).ok);
+    const listed = !!needsBin && ls.check?.ok === true && (!ls.noList || linkedExtension(row, ctx).ok);
     plan = planRow(row, listed, copyCheck(row, ctx.pkgDir)?.ok === false, ctx.env, listed && ls.status === "disabled");
     if (row.id === "omp") planOmpImport(row, plan.edits, ctx);
   } catch (e) {
@@ -11406,7 +11403,7 @@ async function setupRow(row, ctx, run, dryRun, list2 = () => listState(row, ctx.
     }
     for (const args of plan.cli) {
       const r2 = runBin(row.cli.bin, args, ctx.env, row.cli.input ?? "", INSTALL_TIMEOUT_MS);
-      if (!installExitOk(r2.status, r2.status === WIN_EXIT_CRASH && listCheck(row, ctx.env)?.ok === true)) throw new Error(installExitLine(row.cli.bin, res.bin, args, r2, ctx.env));
+      if (!installExitOk(r2.status, r2.status === WIN_EXIT_CRASH && listCheck(row, ctx)?.ok === true)) throw new Error(installExitLine(row.cli.bin, res.bin, args, r2, ctx.env));
     }
     if (plan.cli.length) for (const args of row.cli.remove) run.record({ agent: row.id, undo: { bin: row.cli.bin, args } });
     const refreshNotes = [];
@@ -11421,7 +11418,7 @@ async function setupRow(row, ctx, run, dryRun, list2 = () => listState(row, ctx.
       run.record({ agent: row.id, ran: { bin: row.cli.bin, args } });
     }
     res.changes.push(...await enableCopilotHooks(row, ctx, run));
-    res.checks = await verifyRow(row, ctx);
+    res.checks = await verifyRow(row, ctx, verifyList);
     if (plan.refresh.length) {
       const w = copyWarn(row, ctx.pkgDir, refreshNotes);
       if (w) res.checks = res.checks.map((c3) => c3.name === "copy" ? w : c3);
@@ -11432,12 +11429,13 @@ async function setupRow(row, ctx, run, dryRun, list2 = () => listState(row, ctx.
     if (bad.length) throw new Error(bad.map((c3) => `${c3.name}: ${c3.detail}`).join("; "));
   } catch (e) {
     const fix = fixLineOf(row);
-    run.rollback(row.id, ctx.env);
-    const broken = row.cli ? hostBroken(row.cli.bin, e.message) : void 0;
+    const left = run.rollback(row.id, ctx.env);
+    const broken = down ?? (row.cli ? hostBroken(row.cli.bin, e.message) : void 0);
     if (broken) return { ...res, status: "SKIPPED", reason: broken };
+    const reason = left.length ? `${e.message}; to finish the rollback, run: ${left.join("; ")}` : e.message;
     const gone = qwenGone(row, ctx);
-    if (gone) return { ...res, status: "FAIL", reason: `${e.message}; ${gone.reason}`, rolledBack: true, fix: gone.fix };
-    return { ...res, status: "FAIL", reason: e.message, rolledBack: true, ...fix ? { fix } : {} };
+    if (gone) return { ...res, status: "FAIL", reason: `${reason}; ${gone.reason}`, rolledBack: true, fix: gone.fix };
+    return { ...res, status: "FAIL", reason, rolledBack: true, ...fix ? { fix } : {} };
   }
   return res;
 }
@@ -11465,7 +11463,7 @@ async function runDoctor(opts) {
       opts.onAgent?.(id, "done", native);
       continue;
     }
-    const list2 = listOnce(row, ctx.env);
+    const list2 = listOnce(row, ctx);
     const res = await setupRow(row, ctx, run, true, list2);
     const gone = row.id === "codex" ? missingPinnedChecks(row) : [];
     if (gone.length) {

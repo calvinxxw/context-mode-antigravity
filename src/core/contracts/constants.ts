@@ -56,10 +56,14 @@ export const REPLACE_CHUNK_BYTES = 48; // D-M7-SV-3: was 256; two whole chunks f
 // D-1454-CUT-CUE-1 (#1454, ADR-0027 line 83): the line opens with "Cut, N B: " so the caller knows the lines above are
 // a part of an N B output, not all of it. The size moves to the head and " is" and the last "." go, so the line keeps
 // its byte length: the stub size stays the same, byte for byte.
+// D-1474-CALL-VERB-1 (#1474, ADR-0027 FR2 and line 83): small models (pi, local) act on a plain order. "Cut, N B." is
+// its own sentence, "Call" comes right before the call, and the ordered read is a note in brackets after it,
+// ([""] in order): the same call with queries:[""]. The line ends on the call, not on a fragment, and it is 2 B
+// shorter than the D-1454-CUT-CUE-1 line: the stub size stays the same or gets smaller.
 export function REPLACE_HANDLE_LINE(intent: string, handle: string, bytes: number, prefix = "", asked = ""): string {
   const queries = asked === "" ? [intent] : [intent, asked];
   const source = JSON.stringify(handle);
-  return "Cut, " + bytes + " B: " + prefix + "ctx_search({queries:[" + queries.map((q) => JSON.stringify(q)).join(",") + "], source:" + source + "}); queries:[\"\"] in order";
+  return "Cut, " + bytes + " B. Call " + prefix + "ctx_search({queries:[" + queries.map((q) => JSON.stringify(q)).join(",") + "], source:" + source + "}) ([\"\"] in order)";
 }
 // D-CC-POINTER-1 (#1342, ADR-0016 line 16): the handle line of a subagent replace in case B or C. It names no ctx
 // tool (the subagent cannot call one). It states the size and the short id; it names Read with offset and limit
@@ -72,7 +76,12 @@ export function SUBAGENT_HANDLE_LINE(handle: string, bytes: number, read: boolea
 // row. search.mjs takes the short id and the project dir, so it works from any cwd and with no MCP server.
 // D-CC-POINTER-5: every word is a POSIX single-quoted word, so the shell runs no $( ), backtick or $VAR in it.
 export function SEARCH_TWIN_LINE(searchPath: string, handle: string, terms: string, projectDir: string): string {
-  return " Or run: node " + shellWord(searchPath) + " " + handle + " " + shellWord(terms) + " " + shellWord(projectDir);
+  return " Or run: " + SEARCH_TWIN_CALL(searchPath, handle, terms, projectDir);
+}
+// D-1466-TWIN-READ-1 (#1466): the twin call itself; with terms '' it reads the output in order, and a fifth word is the
+// byte offset of the next page (the search.mjs More: line).
+export function SEARCH_TWIN_CALL(searchPath: string, handle: string, terms: string, projectDir: string): string {
+  return "node " + shellWord(searchPath) + " " + handle + " " + shellWord(terms) + " " + shellWord(projectDir);
 }
 // D-CC-POINTER-6 (#1406): Claude Code kept the whole output in this file (D-M2-SHAPE-2) and the replace drops the host's
 // persistedOutputPath field, so the pointer names the file. A Read with offset and limit passes whole
@@ -206,7 +215,7 @@ export const PLAIN_OUTPUT_ENV: Readonly<Record<string, string>> = Object.freeze(
 
 // impl/04 §4, ADR-0016 case B: the run.mjs wrapper and its search.mjs follow-up (DEVIATIONS D-M3-X1-1..5).
 export const RUN_USAGE_LINE = "Usage: run.mjs <base64>"; // §4 step 1
-export const SEARCH_USAGE_LINE = "Usage: search.mjs <source-id> <terms> [project-dir]"; // D-M3-X1-2
+export const SEARCH_USAGE_LINE = "Usage: search.mjs <source-id> <terms> [project-dir] [offset]"; // D-M3-X1-2, D-1466-TWIN-READ-1
 export const RUN_FAIL_EXIT = 1; // §4 steps 1, 4: usage error or deny, the command never runs
 export const RUN_TIMEOUT_EXIT = 124; // §4 step 11, A18: POSIX timeout convention
 export const RUN_LABEL_PREFIX = "run.mjs:"; // §4 step 7 source label, + first line of the command

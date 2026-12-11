@@ -3,7 +3,7 @@
 // Owner decisions D3 (hook overhead budget) and D4 (v1 forms replaced by the absolute form).
 import { geminiSettingsGate } from "./gemini-gate.ts";
 import { zcodeConfigGate } from "./zcode-gate.ts";
-import { piSettingsGate } from "./pi-gate.ts";
+import { piInstalledIn, piSettingsGate, piUserSettings } from "./pi-gate.ts";
 import { vscodeSettingsGate } from "./vscode-gate.ts";
 import { qwenHooksOff, qwenLinkGone } from "./qwen-gate.ts";
 import { CODEX_TRUST_PATH, CODEX_UNTRUSTED_FIX, codexTrustEntries, listPluginHooks, pluginTrustEntries, untrustedPluginHooksDetail } from "./codex-trust.ts";
@@ -430,8 +430,8 @@ function planRow(row: CheckRow, listed: boolean, stale: boolean, env: SetupConte
 
 // ---------- verify ----------
 
-function listCheck(row: CheckRow, env: SetupContext["env"]): Check | undefined {
-  const ls = listState(row, env);
+function listCheck(row: CheckRow, ctx: SetupContext): Check | undefined {
+  const ls = listState(row, ctx);
   return ls.noList ? undefined : ls.check;
 }
 
@@ -516,6 +516,11 @@ const HOST_BROKEN: Partial<Record<string, readonly { text: string; prefix: strin
   // #1467 D-1467-OMP-BUN-1: OMP 19.4.9 checks its Bun runtime before any command (plugin list, --version, plugin install):
   // "error: Bun runtime must be >= 1.4.4 (found v1.3.12). Please upgrade: bun upgrade", exit 1, nothing written.
   omp: [{ text: "Bun runtime must be", prefix: "omp needs a newer Bun: run ", fix: "bun upgrade" }],
+  // #1475 D-1475-HOST-NO-START-1: Node stops each launcher before the host runs. @openai/codex bin/codex.js throws
+  // "Missing optional dependency @openai/codex-<platform>. Reinstall Codex: <pm> install -g @openai/codex@latest" when its
+  // platform package is gone; npm's gemini shim runs a @google/gemini-cli bundle/gemini.js that is gone (MODULE_NOT_FOUND).
+  codex: [{ text: "Missing optional dependency @openai/codex", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @openai/codex@latest" }],
+  gemini: [{ text: "Cannot find module", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @google/gemini-cli@latest" }],
 };
 function hostBroken(bin: string, out: string): string | undefined {
   const b = HOST_BROKEN[bin]?.find((e) => out.includes(e.text));
@@ -576,7 +581,8 @@ function linkedExtension(row: CheckRow, ctx: SetupContext): Check {
   return n ? diskHookCheck(row, n, ctx.pkgDir) : { name: "hook-registered", ok: true };
 }
 /** One run of the host list command (claude plugin list takes ~1.8 s): the list check and the plugin status share it. */
-function listState(row: CheckRow, env: SetupContext["env"]): ListState {
+function listState(row: CheckRow, ctx: SetupContext): ListState {
+  const env = ctx.env;
   const l = row.listCommand;
   if (!l || !hostBin(l.bin, env).file) return { status: undefined };
   if (row.id === "opencode") {
@@ -587,11 +593,24 @@ function listState(row: CheckRow, env: SetupContext["env"]): ListState {
   const what = `${l.bin} ${l.args.join(" ")}`;
   // D-1413-CODEX-LIST-1: a list killed at the budget says nothing about our entry; the detail names the timeout.
   if ((r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") {
-    return { check: { name: "list", ok: false, detail: `${what} did not answer in ${VERIFY_TIMEOUT_MS / 1000} s (${r.signal ?? "timeout"}); run it in a terminal` }, status: undefined };
+    const late = `${what} did not answer in ${VERIFY_TIMEOUT_MS / 1000} s (${r.signal ?? "timeout"})`;
+    // #1476 D-1476-PI-LIST-DISK-1 (as D-1428-GEMINI-LINK-LIST-1): pi resolves every user package before it lists (a network
+    // install on a first run), so the list can miss the budget. The packages[] entry `pi install` wrote (D-R38-PI-D3-1) is
+    // what pi loads: with it the list check is a WARN that names the timeout and the file; without it the check stays red.
+    if (row.id === "pi") {
+      const file = piInstalledIn(env, ctx.home, ctx.pkgDir, process.cwd());
+      return { check: file
+        ? { name: "list", ok: true, warn: true, detail: `${late}; context-mode checked the packages[] entry in ${file} on disk` }
+        : { name: "list", ok: false, detail: `${late}, and ${piUserSettings(env, ctx.home)} does not list context-mode; run it in a terminal` }, status: undefined };
+    }
+    return { check: { name: "list", ok: false, detail: `${late}; run it in a terminal` }, status: undefined };
   }
-  if (l.reader === "codex-mcp-get") return { check: codexGetCheck(what, r), status: undefined };
   // Gemini 0.65.0 writes the list to stderr (D-INST-2), so both streams count.
   const out = `${r.stdout}${r.stderr}`;
+  // #1475 D-1475-HOST-NO-START-1: a host that cannot start found nothing; its own cause line and fix are the answer.
+  const broken = r.status === 0 ? undefined : hostBroken(l.bin, out);
+  if (broken) return { check: { name: "list", ok: false, detail: broken }, status: undefined, broken };
+  if (l.reader === "codex-mcp-get") return { check: codexGetCheck(what, r), status: undefined };
   // #1428 D-1428-GEMINI-LINK-LIST-1 (as D-1386-OC-LIST-EXIT-1): no list says nothing about our entry. The list check is a
   // WARN that quotes gemini's own lines; hook-registered reads the link on disk. A list without our entry stays red.
   // An exit-0 answer that names context-mode stays a list hit, as before #1428.
@@ -601,7 +620,7 @@ function listState(row: CheckRow, env: SetupContext["env"]): ListState {
   }
   const ok = r.status === 0 && out.includes("context-mode");
   const check: Check = { name: "list", ok, detail: ok ? undefined : `${what} does not list context-mode` };
-  return { check, status: r.status === 0 ? statusOf(row, `${r.stdout}`) : undefined, broken: r.status === 0 ? undefined : hostBroken(l.bin, out) };
+  return { check, status: r.status === 0 ? statusOf(row, `${r.stdout}`) : undefined };
 }
 
 
@@ -1286,12 +1305,12 @@ async function enableCopilotHooks(row: CheckRow, ctx: SetupContext, run: Run): P
 const isObjSetup = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 /** D-OMP-DOCTOR-PERF-1: one doctor call reads the host list at most once; plan and verify share it. Never kept past the call. */
-function listOnce(row: CheckRow, env: SetupContext["env"]): () => ListState {
+function listOnce(row: CheckRow, ctx: SetupContext): () => ListState {
   let ls: ListState | undefined;
-  return () => (ls ??= listState(row, env));
+  return () => (ls ??= listState(row, ctx));
 }
 
-async function verifyRow(row: CheckRow, ctx: SetupContext, list: () => ListState = () => listState(row, ctx.env)): Promise<Check[]> {
+async function verifyRow(row: CheckRow, ctx: SetupContext, list: () => ListState = () => listState(row, ctx)): Promise<Check[]> {
   const env = ctx.env;
   const checks: Check[] = [parseCheck(row)];
   const ls = list();
@@ -1333,21 +1352,31 @@ class Run {
     this.manifest.entries.push(e);
     this.save();
   }
-  rollback(agent: AgentId, env: SetupContext["env"]): void {
-    if (!this.manifest) return;
-    undo(this.dir, this.manifest.entries.filter((e) => e.agent === agent), env);
+  /** Returns the host undo commands that did not finish (#1476 D-1476-PI-UNDO-1). */
+  rollback(agent: AgentId, env: SetupContext["env"]): string[] {
+    if (!this.manifest) return [];
+    const left = undo(this.dir, this.manifest.entries.filter((e) => e.agent === agent), env);
     this.manifest.entries = this.manifest.entries.filter((e) => e.agent !== agent);
     this.save();
+    return left;
   }
 }
 
-function undo(dir: string, entries: Entry[], env: SetupContext["env"]): void {
+/** #1476 D-1476-PI-UNDO-1: a host undo command (`pi remove`) resolves packages as its install does, so it gets the install
+ *  budget; one that still does not finish is returned, so the result names it. */
+function undo(dir: string, entries: Entry[], env: SetupContext["env"]): string[] {
+  const left: string[] = [];
   for (const e of [...entries].reverse()) {
-    if (e.undo) { runBin(e.undo.bin, e.undo.args, env); continue; }
+    if (e.undo) {
+      const r = runBin(e.undo.bin, e.undo.args, env, undefined, INSTALL_TIMEOUT_MS);
+      if (r.error || r.status !== 0) left.push([e.undo.bin, ...e.undo.args].join(" "));
+      continue;
+    }
     if (!e.file) continue;
     if (e.existed && e.backup) atomicWrite(e.file, readFileSync(path.join(dir, e.backup), "utf8"));
     else unlinkWithRetry(e.file); // D-WIN-ATOMIC-4
   }
+  return left;
 }
 
 /** D-COPILOT-PRIVATE-DIR-1 (#1432): Copilot CLI makes its storage dir (COPILOT_HOME, else ~/.copilot) with mode 700 and refuses
@@ -1465,7 +1494,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
   return { exitCode: agents.some((a) => a.status === "FAIL") ? 1 : 0, agents, backupDir: run.manifest ? run.dir : undefined };
 }
 
-async function setupRow(row: CheckRow, ctx: SetupContext, run: Run, dryRun: boolean, list: () => ListState = () => listState(row, ctx.env)): Promise<AgentResult> {
+async function setupRow(row: CheckRow, ctx: SetupContext, run: Run, dryRun: boolean, list: () => ListState = () => listState(row, ctx)): Promise<AgentResult> {
   const res: AgentResult = { id: row.id, status: "PASS", v1: [], changes: [], checks: [] };
   const needsBin = !row.config && row.cli;
   if (needsBin) {
@@ -1478,10 +1507,15 @@ async function setupRow(row: CheckRow, ctx: SetupContext, run: Run, dryRun: bool
   const open = openCopilotDir(row, ctx); // D-COPILOT-PRIVATE-DIR-1: the host refuses this dir, so its mode is the one fix
   if (open) return { ...res, status: "FAIL", reason: `${open} is writable by group or others; Copilot CLI keeps its storage dir private`, fix: `chmod go-w ${open}` };
   let plan: Plan;
+  // #1475 D-1475-HOST-NO-START-1: codex has a config row, so setup reads its list only in verify, after the write (no extra
+  // run); a dry run and doctor (one shared list run) read it first, so a host that cannot start is SKIPPED there too.
+  const readsList = needsBin || (dryRun && row.listCommand?.reader === "codex-mcp-get");
+  let down: string | undefined;
+  const verifyList = (): ListState => { const s = listState(row, ctx); down = s.broken; return s; };
   try {
-    const ls = needsBin ? list() : { status: undefined, check: undefined, broken: undefined };
+    const ls = readsList ? list() : { status: undefined, check: undefined, broken: undefined };
     if (ls.broken) return { ...res, status: "SKIPPED", reason: ls.broken };
-    const listed = ls.check?.ok === true && (!ls.noList || linkedExtension(row, ctx).ok);
+    const listed = !!needsBin && ls.check?.ok === true && (!ls.noList || linkedExtension(row, ctx).ok);
     plan = planRow(row, listed, copyCheck(row, ctx.pkgDir)?.ok === false, ctx.env, listed && ls.status === "disabled");
     if (row.id === "omp") planOmpImport(row, plan.edits, ctx);
   } catch (e) { return { ...res, status: "FAIL", reason: (e as Error).message }; }
@@ -1500,7 +1534,7 @@ async function setupRow(row: CheckRow, ctx: SetupContext, run: Run, dryRun: bool
     }
     for (const args of plan.cli) {
       const r = runBin(row.cli!.bin, args, ctx.env, row.cli!.input ?? "", INSTALL_TIMEOUT_MS);
-      if (!installExitOk(r.status, r.status === WIN_EXIT_CRASH && listCheck(row, ctx.env)?.ok === true)) throw new Error(installExitLine(row.cli!.bin, res.bin, args, r, ctx.env));
+      if (!installExitOk(r.status, r.status === WIN_EXIT_CRASH && listCheck(row, ctx)?.ok === true)) throw new Error(installExitLine(row.cli!.bin, res.bin, args, r, ctx.env));
     }
     if (plan.cli.length) for (const args of row.cli!.remove) run.record({ agent: row.id, undo: { bin: row.cli!.bin, args } });
     const refreshNotes: string[] = [];
@@ -1513,7 +1547,7 @@ async function setupRow(row: CheckRow, ctx: SetupContext, run: Run, dryRun: bool
       run.record({ agent: row.id, ran: { bin: row.cli!.bin, args } });
     }
     res.changes.push(...await enableCopilotHooks(row, ctx, run));
-    res.checks = await verifyRow(row, ctx);
+    res.checks = await verifyRow(row, ctx, verifyList);
     if (plan.refresh.length) { // the re-check: a copy that is still old after the host's update
       const w = copyWarn(row, ctx.pkgDir, refreshNotes);
       if (w) res.checks = res.checks.map((c) => (c.name === "copy" ? w : c));
@@ -1527,13 +1561,14 @@ async function setupRow(row: CheckRow, ctx: SetupContext, run: Run, dryRun: bool
     if (bad.length) throw new Error(bad.map((c) => `${c.name}: ${c.detail}`).join("; "));
   } catch (e) {
     const fix = fixLineOf(row); // before the rollback: it reads the files as setup left them
-    run.rollback(row.id, ctx.env);
+    const left = run.rollback(row.id, ctx.env);
     // D-SETUP-HOST-BROKEN-1: the host broke on the install step itself (the list passed): the same SKIPPED line.
-    const broken = row.cli ? hostBroken(row.cli.bin, (e as Error).message) : undefined;
+    const broken = down ?? (row.cli ? hostBroken(row.cli.bin, (e as Error).message) : undefined);
     if (broken) return { ...res, status: "SKIPPED", reason: broken };
+    const reason = left.length ? `${(e as Error).message}; to finish the rollback, run: ${left.join("; ")}` : (e as Error).message;
     const gone = qwenGone(row, ctx); // D-1467-QWEN-LINK-GONE-1: the link qwen refused points into a dir that is gone
-    if (gone) return { ...res, status: "FAIL", reason: `${(e as Error).message}; ${gone.reason}`, rolledBack: true, fix: gone.fix };
-    return { ...res, status: "FAIL", reason: (e as Error).message, rolledBack: true, ...(fix ? { fix } : {}) };
+    if (gone) return { ...res, status: "FAIL", reason: `${reason}; ${gone.reason}`, rolledBack: true, fix: gone.fix };
+    return { ...res, status: "FAIL", reason, rolledBack: true, ...(fix ? { fix } : {}) };
   }
   return res;
 }
@@ -1557,7 +1592,7 @@ export async function runDoctor(opts: SetupOptions): Promise<SetupResult> {
     opts.onAgent?.(id, "start");
     const native = await nativeResult(row, ctx);
     if (native) { agents.push(native); opts.onAgent?.(id, "done", native); continue; }
-    const list = listOnce(row, ctx.env); // doctor writes nothing, so the list setupRow read is still true for verify
+    const list = listOnce(row, ctx); // doctor writes nothing, so the list setupRow read is still true for verify
     const res = await setupRow(row, ctx, run, true, list);
     // #1376 D-1376-CODEX-PLUGIN-CACHE-1: an entry of ours that names a server.mjs or hook.mjs that is gone (a Codex plugin
     // update replaced the version dir it pointed into) fails with that path and the fix line.

@@ -20,6 +20,8 @@ import type {
 import { PLUGIN_TOOL_NAME_PREFIX as ANTIGRAVITY_PLUGIN_TOOL_PREFIX } from "../../adapters/antigravity.ts";
 import { getAdapter, hasRecall, hasReplace } from "../../adapters/table.ts";
 import { decide } from "../policy/decide.ts";
+import { substitutions } from "../policy/lexer.ts";
+import { parseShell } from "../policy/parse.ts";
 import { isOwnFile } from "../policy/own-file.ts";
 import { isScriptCall, isSubagentCall, pickSubagentCase, toolSetForAgentType, type ToolSetSources } from "../policy/subagent.ts";
 import { readUserRules } from "../policy/user-deny.ts";
@@ -43,7 +45,7 @@ import { askedWords } from "./handle-query.ts";
 import { answerDecisions, askOptionLabels, optionEchoDecision, type DecisionPart } from "./decision.ts";
 import { shouldHint } from "./throttle.ts";
 import { CtxError } from "../contracts/errors.ts";
-import { allowOutput, failureOutput, fault, logHookError, nodeTooOld } from "./fallback.ts";
+import { allowOutput, errorLabel, failureOutput, fault, logHookError, nodeTooOld, reportDetached } from "./fallback.ts";
 
 export { failureOutput, logHookError } from "./fallback.ts"; // D-HNE-GUARD-1: the entry's last-resort catch
 export { readStdin, writeOut } from "./io.ts"; // D-M7-HP-1: entry I/O without process.stdin/stdout streams
@@ -77,13 +79,20 @@ export async function handleHook(agent: AgentId, raw: unknown, env: NodeJS.Proce
     ? { ...baseRow, toolNamePrefix: ANTIGRAVITY_PLUGIN_TOOL_PREFIX }
     : baseRow;
   // D-HNE-GUARD-1: every failure below ends in failureOutput (exit 0, this host's shape, tool table only) and a log line.
+  const lineOf = (stage: string, err: unknown, line?: string): string => line ?? "hooks: " + stage + " failed: " + message(err) + "\n";
   const report = (stage: string, err: unknown, line?: string): void => {
     logHookError(env, agent, stage, err);
-    process.stderr.write(line ?? "hooks: " + stage + " failed: " + message(err) + "\n");
+    process.stderr.write(lineOf(stage, err, line));
   };
+  // D-1477-INPROC-STDERR-1 (#1477): an in-process host (Pi, OMP, OpenCode) owns this process's stderr, its TUI. There the
+  // line rides back on HookOutput.stderr with its label, and the entry shows it through the host's own channel.
   const fail = (stage: string, err: unknown, line?: string): HookOutput => {
-    report(stage, err, line);
-    return failureOutput(agent, raw, err, "", env);
+    if (row.installMode !== "in-process") {
+      report(stage, err, line);
+      return failureOutput(agent, raw, err, "", env);
+    }
+    logHookError(env, agent, stage, err);
+    return { ...failureOutput(agent, raw, err, "", env), stderr: lineOf(stage, err, line).trimEnd(), label: errorLabel(err) };
   };
   // D-1448-BUN-NODE-1 (#1448): under Bun, process.version is Bun's node-compat string, not a Node. The in-process host
   // runs on Bun itself, so the Node floor applies to the PATH node (doctor D2), never to this string.
@@ -353,7 +362,7 @@ function echoDetached(ev: CanonicalHookEvent, project: ProjectContext, prompt: s
       if (part !== null) writeDecisions(db, ev, project, [part]);
     })
     .catch((err: unknown) => {
-      process.stderr.write("hooks: decision write failed: " + message(err) + "\n");
+      reportDetached(ev.agent, "decision", err, "hooks: decision write failed: " + message(err) + "\n");
     });
 }
 
@@ -385,7 +394,7 @@ function askDetached(ev: CanonicalHookEvent, project: ProjectContext, tool: Tool
       metaSet(db, optionsKey(ev.sessionId), JSON.stringify({ seq: last.seq, labels }));
     })
     .catch((err: unknown) => {
-      process.stderr.write("hooks: decision write failed: " + message(err) + "\n");
+      reportDetached(ev.agent, "decision", err, "hooks: decision write failed: " + message(err) + "\n");
     });
 }
 
@@ -581,6 +590,7 @@ async function postReplace(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
   }
   if (result.bytes <= REPLACE_TRIGGER_BYTES) return ALLOW; // D-M7-SV-1
   if (ompSpillRead(ev, tool)) return ALLOW; // D-1444-OMP-SPILL-1 (#1444): omp's own spill file, which omp told the model to read
+  if (result.bytes <= OUTPUT_CAP && twinReadBack(tool)) return ALLOW; // D-1466-TWIN-READ-1 (#1466): the printed search.mjs call
   if (ownRead(ev, tool, env)) return ALLOW; // D-R48-OWN-FILE-1 (#1326): a skill or rule file reaches the model whole
   if (SKILL_LOAD_TOOLS.includes(tool.canonicalName)) return ALLOW; // D-1404-SKILL-LOAD-1 (#1404): a loaded skill joins the prompt whole
   if (result.keep === true) return ALLOW; // D-M2-MCP-1: an MCP result with a non-text block stays as the host made it
@@ -703,6 +713,17 @@ async function rangedAfterBet(ev: CanonicalHookEvent, row: AdapterRow, project: 
 // D-1402-PLUGIN-CALL-1: MCP tools only. An Agent call a plugin serves for the model may carry the same id prefix.
 function pluginMcpCall(tool: ToolCall): boolean {
   return tool.callId !== undefined && tool.callId.startsWith(PLUGIN_CALL_ID_PREFIX) && tool.name.startsWith(MCP_SERVER_TOOL_PREFIX);
+}
+
+// D-1466-TWIN-READ-1 (#1466, D-CC-POINTER-2): a shell call of the search.mjs this hook prints (next to hook.mjs) as one
+// simple command with no substitution. Its reply is a read-back the agent asked for, as a ctx_search reply is, so it
+// reaches the agent whole up to OUTPUT_CAP. Any other command costs one startsWith; a search.mjs elsewhere stays replaced.
+function twinReadBack(tool: ToolCall): boolean {
+  const command = str(tool.input.command);
+  if (tool.canonicalName !== SHELL_TOOL || !command.startsWith(RUN_WRAPPER_NODE + " ")) return false;
+  const parsed = parseShell(command);
+  if (!parsed.ok || parsed.commands.length !== 1 || parsed.commands[0].redirectsToFile) return false;
+  return parsed.commands[0].args[0] === join(dirname(process.argv[1] ?? ""), SEARCH_WRAPPER_FILE) && substitutions(command).length === 0;
 }
 
 // search.mjs sits next to hook.mjs (D-M3-arch-3, as caseB's run.mjs). A long intent is not echoed (D-NO-LOSSY-CUT-2).

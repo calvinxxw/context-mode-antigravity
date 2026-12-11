@@ -5,7 +5,7 @@ import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import * as opencodePlugin from "../src/entries/opencode.ts";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, realpathSync, readFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, realpathSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir, homedir } from "node:os";
 import { join } from "node:path";
 import piExtension from "../src/entries/pi.ts";
@@ -928,13 +928,52 @@ describe("ADR-0020 plugins", () => {
       // D-1439-ORDERED-HANDLE-1: the handle line names the ranked call, then the same call with queries:[""] for the ordered read.
       const head = ', source:"';
       const at = stub.indexOf(head);
-      assert.ok(at >= 0 && stub.endsWith('; queries:[""] in order') && stub.includes("Cut, "), "the stub names the ordered read: " + stub);
+      assert.ok(at >= 0 && stub.endsWith(' ([""] in order)') && stub.includes("Cut, "), "the stub names the ordered read: " + stub);
       const source = stub.slice(at + head.length, stub.indexOf('"', at + head.length));
       const r = await tools.get("ctx_search").execute("e2", { queries: [""], source }, undefined, undefined, ctx);
       const back = r.content.map((c) => c.text).join("");
       const id = back.indexOf("Response ID: rsp_HEAD01");
       assert.ok(id >= 0, "the ordered read returns the responseId line");
       assert.ok(id < back.indexOf("Para 0:") && back.indexOf("Para 0:") < back.indexOf("Para 1:"), "in order, from byte 0");
+    });
+
+    test("[#1474] a cut bash CSV on pi ends with one plain order: a cut cue, then Call and the exact ctx_search call, no fragment after it", async () => {
+      // #1474: small local models on pi (Qwen3 35B-A3B IQ1_S: 15/18 on the 2.2.3 line, 9/18 on 2.2.11) answered from the
+      // cut part or ran the first tool again. The 2.2.11 line had no verb ("Cut, N B: ctx_search(...)") and ended in the
+      // fragment '; queries:[""] in order'. ADR-0027 FR2 and line 83: the stub says it is cut and names the way back.
+      // D-1474-CALL-VERB-1: "Cut, N B." is its own sentence, "Call" comes right before the call, the ordered read is a
+      // note in brackets after it, and the line is not longer than the D-1454-CUT-CUE-1 line.
+      const handlers = new Map();
+      const tools = new Map();
+      const pi = { on: (n, f) => handlers.set(n, f), registerTool: (t) => tools.set(t.name, t) };
+      piExtension(pi);
+      const ctx = { cwd: repo, sessionManager: { getSessionId: () => "pi-1474-a" } };
+      await handlers.get("before_agent_start")({ systemPrompt: "" }, ctx);
+      await handlers.get("input")?.({ text: "what is the quantity of WX-2201 in inventory.csv?" }, ctx);
+      const rows = Array.from({ length: 260 }, (_, i) => "WX-" + (1000 + i * 7) + ",widget part " + i + ",bin " + (i % 40) + "," + (i * 3) + "\n");
+      const text = "sku,name,bin,quantity\n" + rows.join("") + "WX-2201,gear wheel,bin 9,4711\n";
+      const out = await handlers.get("tool_result")({
+        toolName: "bash", toolCallId: "c1", input: { command: "cat inventory.csv" },
+        content: [{ type: "text", text }], details: {}, isError: false,
+      }, ctx);
+      const stub = out.content[0].text;
+      assert.ok(Buffer.byteLength(stub) < Buffer.byteLength(text) / 2, "the content is replaced");
+      const line = stub.slice(stub.lastIndexOf("\n") + 1);
+      const call = line.indexOf("ctx_search({queries:[");
+      assert.ok(call > 0, "the line names the call: " + line);
+      const cue = "Cut, " + Buffer.byteLength(text) + " B. ";
+      assert.ok(line.startsWith(cue), "the cut cue with the full size is its own sentence: " + line);
+      assert.equal(line.slice(cue.length, call), "Call ", "a plain verb comes right before the call: " + line);
+      const close = line.indexOf("})", call) + 2;
+      assert.equal(line.slice(close), ' ([""] in order)', "after the call only the ordered-read note in brackets: " + line);
+      const old = "Cut, " + Buffer.byteLength(text) + " B: " + line.slice(call, close) + '; queries:[""] in order';
+      assert.ok(Buffer.byteLength(line) <= Buffer.byteLength(old), Buffer.byteLength(line) + " > " + Buffer.byteLength(old) + ": " + line);
+      // The exact call in the line runs as written and gives back the asked row; the ordered read still starts at byte 0.
+      const args = JSON.parse("{" + line.slice(call + "ctx_search({".length, close - 2).replace("queries:", '"queries":').replace(", source:", ', "source":') + "}");
+      const hit = (await tools.get("ctx_search").execute("c2", args, undefined, undefined, ctx)).content.map((c) => c.text).join("");
+      assert.ok(hit.includes("WX-2201,gear wheel,bin 9,4711"), "the named call returns the asked row: " + hit.slice(0, 400));
+      const back = (await tools.get("ctx_search").execute("c3", { queries: [""], source: args.source }, undefined, undefined, ctx)).content.map((c) => c.text).join("");
+      assert.ok(back.indexOf("sku,name,bin,quantity") >= 0 && back.indexOf("sku,name,bin,quantity") < back.indexOf("WX-1000,"), "in order, from byte 0");
     });
   });
 
@@ -1031,13 +1070,22 @@ describe("ADR-0020 plugins", () => {
     const FIRST = INSTRUCTIONS + "\n\n" + RESUME_HINT.split("{prefix}").join("");
     const once = (blocks, part) => blocks.join("\n").split(part).length - 1;
 
-    // Hook failure seam: a project that no longer resolves (an empty cwd -> NO_PROJECT; a missing dir resolves to
-    // its nearest existing parent since D-1409-MISSING-CWD-1) makes handleHook write its stderr line; a throwing
-    // stderr makes that line throw out of handleHook, which is the entry's "hook throws" path.
+    // Hook failure seam: a data root under a plain file makes the hook fail and its hook-errors.log line unwritable, so
+    // logHookError takes its last resort, a stderr line; a throwing stderr makes that line throw out of handleHook,
+    // which is the entry's "hook throws" path. D-1477-INPROC-STDERR-1: an in-process hook writes no stderr otherwise.
     async function withThrowingHook(fn) {
       const write = process.stderr.write;
-      process.stderr.write = () => { throw new Error("hook failed"); };
-      try { return await fn(); } finally { process.stderr.write = write; }
+      const dataDir = process.env.CONTEXT_MODE_DATA_DIR;
+      const file = join(root, "not-a-dir");
+      writeFileSync(file, "");
+      process.env.CONTEXT_MODE_DATA_DIR = join(file, "data");
+      let threw = false;
+      process.stderr.write = () => { threw = true; throw new Error("hook failed"); };
+      try { return await fn(); } finally {
+        process.stderr.write = write;
+        if (dataDir === undefined) delete process.env.CONTEXT_MODE_DATA_DIR; else process.env.CONTEXT_MODE_DATA_DIR = dataDir;
+        assert.ok(threw, "the hook threw");
+      }
     }
 
     test("[T1] array: every OMP block stays, in order, and the payload is the last block, once", async () => {
@@ -1250,6 +1298,127 @@ describe("ADR-0020 plugins", () => {
         }
       });
       assert.equal(reads, 2, "read once per tool_result, so a settings change counts at once");
+    });
+  });
+
+  describe("ADR-0020 in-process hook errors reach the host, not its terminal (#1477)", () => {
+    // #1477: Pi, OMP and OpenCode run handleHook inside the host process, so a hook failure line on process.stderr lands in
+    // the host's TUI (Pi 1.9.0 on Node 24.13.1: NODE_TOO_OLD on every tool call). D-HNE-GUARD-1: the error and its stack
+    // still go to hook-errors.log (doctor D5). The host gets one short line through its own channel, once per error label
+    // per session: Pi and OMP ctx.ui.notify(message, "warning") when ctx.hasUI (types.d.ts:97, Pi 1.9.0); OpenCode 1.19
+    // client.app.log({body: {service, level: "warn", message}}) (@opencode-ai/plugin 1.19.6 PluginInput.client). OpenCode 2
+    // ctx has no log channel (@opencode/plugin 2.5.1 Context), so there the log file is the record.
+    // Trigger: the reporter's own case, process.version below NODE_MIN (repeatable, unlike the one-shot CM_HOOK_FAULT seam).
+    let root;
+    let repo;
+    let oldHome;
+    let n = 0;
+
+    before(() => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "cm-1477-")));
+      repo = join(root, "repo");
+      mkdirSync(repo);
+      execFileSync("git", ["init", "-q", repo]);
+      oldHome = process.env.HOME;
+      process.env.HOME = root; process.env.USERPROFILE = root;
+    });
+
+    after(() => {
+      process.env.HOME = oldHome;
+      try { rmSync(root, { recursive: true, force: true, maxRetries: 3 }); } catch (err) { if (process.platform !== "win32") throw err; }
+    });
+
+    const logFile = () => join(root, ".context-mode", "hook-errors.log");
+    const logLines = () => {
+      try { return readFileSync(logFile(), "utf8").split("\n").filter((l) => l !== "").map((l) => JSON.parse(l)); } catch { return []; }
+    };
+
+    // The hook runs on Node 24.13.1 (the #1477 report); stderr bytes are counted while it runs.
+    async function onOldNode(fn) {
+      const desc = Object.getOwnPropertyDescriptor(process, "version");
+      const write = process.stderr.write;
+      let bytes = 0;
+      Object.defineProperty(process, "version", { ...desc, value: "v24.13.1" });
+      process.stderr.write = (chunk) => { bytes += Buffer.byteLength(String(chunk)); return true; };
+      try { await fn(); } finally {
+        process.stderr.write = write;
+        Object.defineProperty(process, "version", desc);
+      }
+      return bytes;
+    }
+
+    function piHost(host, hasUI) {
+      const handlers = new Map();
+      piEntry.hostExtension({ on: (name, fn) => handlers.set(name, fn), registerTool() {} }, host);
+      const notes = [];
+      const ctx = { cwd: repo, hasUI, ui: { notify: (message, type) => notes.push({ message, type }) }, sessionManager: { getSessionId: () => host + "-1477-" + ++n } };
+      const bash = (id) => handlers.get("tool_call")({ toolName: "bash", toolCallId: id, input: { command: "echo hi" } }, ctx);
+      return { notes, bash };
+    }
+
+    for (const host of ["pi", "omp"]) {
+      test(`[#1477] ${host}: a hook error writes 0 B to stderr, logs every call, and notifies the TUI once`, async () => {
+        const s = piHost(host, true);
+        const before = logLines().length;
+        const replies = [];
+        const bytes = await onOldNode(async () => { replies.push(await s.bash("c1"), await s.bash("c2")); });
+        assert.equal(bytes, 0, `${host}: nothing reaches the host terminal through process.stderr`);
+        const added = logLines().slice(before);
+        assert.equal(added.length, 2, "hook-errors.log keeps one line per failed call (D5)");
+        assert.ok(added.every((l) => l.agent === host && l.stage === "node" && l.label === "NODE_TOO_OLD"), JSON.stringify(added));
+        assert.equal(s.notes.length, 1, `one notice per error label per session: ${JSON.stringify(s.notes)}`);
+        assert.equal(s.notes[0].type, "warning");
+        assert.ok(s.notes[0].message.includes("Node 24.15.0") && !s.notes[0].message.includes("\n"), s.notes[0].message);
+        assert.ok(replies.every((r) => r?.block === true), "D-1370-OLDNODE-ALLOW-1: the in-process redirect deny stays");
+      });
+
+      test(`[#1477] ${host}: with no UI (print or json mode) a hook error writes 0 B to stderr and still logs`, async () => {
+        const s = piHost(host, false);
+        const before = logLines().length;
+        const bytes = await onOldNode(() => s.bash("c1"));
+        assert.equal(bytes, 0, `${host}: print mode stdout and stderr belong to the host`);
+        assert.equal(logLines().length - before, 1, "the error is in hook-errors.log");
+        assert.equal(s.notes.length, 0, "ctx.ui.notify only when ctx.hasUI");
+      });
+    }
+
+    test("[#1477] opencode 1.19: a hook error writes 0 B to stderr, logs, and sends one warn line to client.app.log", async () => {
+      const sent = [];
+      const hooks = await opencodePlugin.server({ directory: repo, client: { app: { log: async (o) => { sent.push(o); return true; } } } });
+      const before = logLines().length;
+      const bytes = await onOldNode(async () => {
+        for (const callID of ["c1", "c2"]) {
+          await assert.rejects(hooks["tool.execute.before"]({ tool: "bash", sessionID: "oc-1477", callID }, { args: { command: "echo hi" } }), /NODE_TOO_OLD|24\.15\.0/);
+        }
+      });
+      assert.equal(bytes, 0, "nothing reaches the OpenCode TUI through process.stderr");
+      const added = logLines().slice(before);
+      assert.ok(added.length >= 2 && added.every((l) => l.agent === "opencode" && l.stage === "node"), JSON.stringify(added));
+      assert.equal(sent.length, 1, `one client.app.log line per error label per session: ${JSON.stringify(sent)}`);
+      const body = sent[0].body ?? {};
+      assert.equal(body.level, "warn");
+      assert.ok(typeof body.service === "string" && body.service !== "");
+      assert.ok(typeof body.message === "string" && body.message.includes("Node 24.15.0") && !body.message.includes("\n"), body.message);
+    });
+
+    test("[#1477] opencode 2: a hook error writes 0 B to stderr and the error is in hook-errors.log", async () => {
+      const hooks = {};
+      const dispose = await opencodePlugin.default.setup({
+        location: { directory: repo },
+        tool: { hook: async (name, cb) => { hooks[name] = cb; return {}; }, transform: async () => ({}), list: async () => [] },
+        session: { hook: async () => ({}) },
+        event: { subscribe: () => (async function* () {})() },
+      });
+      const before = logLines().length;
+      try {
+        const bytes = await onOldNode(async () => {
+          await assert.rejects(hooks["execute.before"]({ tool: "shell", sessionID: "oc2-1477", id: "c1", input: { command: "echo hi" } }));
+        });
+        assert.equal(bytes, 0, "nothing reaches the OpenCode TUI through process.stderr");
+      } finally {
+        dispose();
+      }
+      assert.ok(logLines().slice(before).some((l) => l.agent === "opencode" && l.stage === "node"), "the error is in hook-errors.log (D5)");
     });
   });
 });

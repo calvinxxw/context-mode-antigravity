@@ -936,6 +936,71 @@ exit 0`);
     assert.equal(list.detail, "codex mcp get context-mode --json did not answer in 10 s (SIGTERM); run it in a terminal");
   });
 
+  // #1476 (pi on darwin-arm64, 2.2.11): "list: pi list did not answer in 10 s (timeout); hook-registered: ..." (rolled back).
+  // pi 1.9.0 / 1.4.0: in a cwd that asks for project trust (<cwd>/.pi/settings.json and friends, or a parent .agents/skills),
+  // every package command (list, install, remove) first resolves the user's packages and installs each missing npm or git
+  // package from the network (createCommandSettingsManager -> loadProjectTrustExtensions -> packageManager.resolve). Live:
+  // 7.47 s with a real network, past 10 s with a slow registry. A list killed at the budget says nothing about our entry
+  // (D-1413-CODEX-LIST-1); pi has a disk check like gemini (D-1428-GEMINI-LINK-LIST-1): the packages[] entry `pi install`
+  // writes (D-R38-PI-D3-1), which pi writes relative to its agent dir.
+  const PI_REL_1476 = (s) => path.relative(path.join(s.home, ".pi", "agent"), s.pkgDir);
+  const PI_SETTINGS_1476 = (s) => path.join(s.home, ".pi", "agent", "settings.json");
+  function fakePi1476(s, log, { list, install, remove }) {
+    const file = PI_SETTINGS_1476(s);
+    const entry = JSON.stringify({ packages: [PI_REL_1476(s)] });
+    fakeBin(s.root, "pi", `echo "$@" >> "${log}"
+case "$1" in
+  install) ${install ?? `mkdir -p "${path.dirname(file)}"; printf '%s' '${entry}' > "${file}"`} ;;
+  list) ${list} ;;
+  remove) ${remove ?? `printf '%s' '{"packages":[]}' > "${file}"`} ;;
+esac
+exit 0`);
+    return file;
+  }
+
+  test("[#1476] setup: a pi list killed at the budget keeps a good install; the list check is a WARN that names the timeout and the settings file pi wrote (D-1413-CODEX-LIST-1, D-R38-PI-D3-1)", SKIP_SH_1413, async (t) => {
+    const s = sandbox(t);
+    const log = path.join(s.root, "pi.log");
+    const file = fakePi1476(s, log, { list: `sleep 12; echo "User packages:"; echo "  ${PI_REL_1476(s)}"` });
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["pi"], runId: "r" });
+    const a = res.agents[0];
+    assert.equal(a.status, "PASS", JSON.stringify(a, null, 2));
+    assert.ok(!a.rolledBack, JSON.stringify(a, null, 2));
+    const list = a.checks.find((c) => c.name === "list");
+    assert.ok(list && list.ok && list.warn, JSON.stringify(a.checks));
+    assert.ok(list.detail.includes("pi list did not answer in 10 s") && list.detail.includes(file), list.detail);
+    const reg = a.checks.find((c) => c.name === "hook-registered");
+    assert.ok(reg && reg.ok, JSON.stringify(a.checks));
+    assert.ok(readFileSync(file, "utf8").includes(PI_REL_1476(s)), readFileSync(file, "utf8"));
+    assert.ok(!readFileSync(log, "utf8").includes("remove"), readFileSync(log, "utf8"));
+  });
+
+  test("[#1476] setup: a pi list killed at the budget with no context-mode entry in the settings file stays a FAIL that names the timeout and that file (D-1413-CODEX-LIST-1)", SKIP_SH_1413, async (t) => {
+    const s = sandbox(t);
+    const log = path.join(s.root, "pi.log");
+    const file = fakePi1476(s, log, { list: "sleep 12", install: "true" });
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["pi"], runId: "r" });
+    const a = res.agents[0];
+    assert.equal(a.status, "FAIL", JSON.stringify(a, null, 2));
+    const list = a.checks.find((c) => c.name === "list");
+    assert.ok(list && !list.ok, JSON.stringify(a.checks));
+    assert.ok(list.detail.includes("pi list did not answer in 10 s") && list.detail.includes(file), list.detail);
+  });
+
+  test("[#1476] setup: a rollback tells the truth; when pi still lists context-mode after the undo, the result names pi remove and the settings file (ADR-0023 point 4)", SKIP_SH_1413, async (t) => {
+    const s = sandbox(t);
+    const log = path.join(s.root, "pi.log");
+    const file = PI_SETTINGS_1476(s);
+    fakePi1476(s, log, { list: `echo "User packages:"`, remove: `sleep 12; printf '%s' '{"packages":[]}' > "${file}"` });
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["pi"], runId: "r" });
+    const a = res.agents[0];
+    assert.equal(a.status, "FAIL", JSON.stringify(a, null, 2));
+    assert.ok(readFileSync(log, "utf8").includes(`remove ${s.pkgDir}`), readFileSync(log, "utf8"));
+    if (readFileSync(file, "utf8").includes(PI_REL_1476(s))) {
+      assert.ok((a.reason ?? "").includes(`pi remove ${s.pkgDir}`) && (a.reason ?? "").includes(file), JSON.stringify(a, null, 2));
+    }
+  });
+
   // D-OC2-LIST-1 (#1308, Raidan-Ai, Windows, OpenCode 2): "list: opencode mcp list --standalone does not list
   // context-mode" (rolled back). OpenCode 2.2.5 --standalone prints the list before its private server has connected
   // the MCP servers, so it says "No MCP servers configured" for a correct entry. The list check on OpenCode 2 reads
@@ -1133,6 +1198,68 @@ exit 0`);
       assert.ok(doc.agents[0].reason.includes("run bun upgrade"), doc.agents[0].reason);
     }
   });
+
+  // #1475 (Windows, node 24.20.0, @openai/codex 0.175.0, @google/gemini-cli 0.73.0): setup said "codex FAIL list: codex
+  // mcp get context-mode --json does not find context-mode: file:///C:/.../codex.js:108 throw new Error( ^ (rolled back)"
+  // and "gemini FAIL gemini extensions link <pkg> --consent exited 1: node:internal/modules/cjs/loader:1568 ...", each
+  // with "Fix: context-mode setup --agents <id>" (a loop). Neither host could start: codex's npm launcher throws when its
+  // platform package is gone (bin/codex.js l.108), and npm's gemini shim runs a bundle/gemini.js that is gone. Node prints
+  // the file:line, the source line and "^" before the cause, so the first 3 lines hold no cause. That is a broken host
+  // install with the host's own fix (D-SETUP-HOST-BROKEN-1): SKIPPED with the native npm install line and the host's line,
+  // nothing left on disk, the run does not fail on it, and doctor says the same. Text as the windows-latest repro printed it.
+  const CODEX_NO_PLATFORM = (eol) => ["file:///C:/npm/prefix/node_modules/@openai/codex/bin/codex.js:108", "  throw new Error(", "        ^", "",
+    "Error: Missing optional dependency @openai/codex-win32-x64. Reinstall Codex: npm install -g @openai/codex@latest",
+    "    at findCodexExecutable (file:///C:/npm/prefix/node_modules/@openai/codex/bin/codex.js:108:9)",
+    "    at file:///C:/npm/prefix/node_modules/@openai/codex/bin/codex.js:113:20", "", "Node.js v24.20.0"].join(eol);
+  const GEMINI_NO_BUNDLE = (eol, file) => ["node:internal/modules/cjs/loader:1568", "  throw err;", "  ^", "",
+    `Error: Cannot find module '${file}'`, "    at Module._resolveFilename (node:internal/modules/cjs/loader:1564:15)",
+    "    at Module._load (node:internal/modules/cjs/loader:1341:5)", "    at node:internal/main/run_main_module:33:47 {",
+    "  code: 'MODULE_NOT_FOUND',", "  requireStack: []", "}", "", "Node.js v24.20.0"].join(eol);
+  const crashBin = (s, name, log, text) => {
+    const file = path.join(s.root, `${name}.crash`);
+    writeFileSync(file, text + "\n");
+    fakeBin(s.root, name, `echo "$@" >> "${log}"\ncat "${file}" >&2\nexit 1`);
+  };
+  for (const [eol, variant] of [["\n", "LF"], ["\r\n", "CRLF"]]) {
+    test(`[#1475] setup and doctor: a codex whose launcher has no platform package is SKIPPED with npm install -g @openai/codex@latest and codex's own line, nothing left on disk (${variant}; D-SETUP-HOST-BROKEN-1)`, SKIP_SH_1413, async (t) => {
+      const s = sandbox(t);
+      const log = path.join(s.root, "codex.log");
+      crashBin(s, "codex", log, CODEX_NO_PLATFORM(eol));
+      const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"], runId: "r" });
+      const a = res.agents[0];
+      assert.equal(a.status, "SKIPPED", JSON.stringify(a, null, 2));
+      assert.ok(a.reason.startsWith("host broken: run npm install -g @openai/codex@latest"), a.reason);
+      assert.ok(a.reason.includes("Missing optional dependency @openai/codex-win32-x64"), `the reason holds codex's own cause line: ${a.reason}`);
+      assert.equal(a.reason.includes("does not find context-mode"), false, `codex never ran, so it found nothing: ${a.reason}`);
+      assert.equal(a.fix, undefined, `no setup fix line for a host that cannot start: ${a.fix}`);
+      assert.equal(res.exitCode, 0);
+      assert.equal(existsSync(path.join(s.home, ".codex", "config.toml")), false, "no codex entry left for a host that cannot start");
+      const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"] });
+      assert.equal(doc.agents[0].status, "SKIPPED", JSON.stringify(doc.agents[0], null, 2));
+      assert.ok(doc.agents[0].reason.startsWith("host broken: run npm install -g @openai/codex@latest"), doc.agents[0].reason);
+    });
+  }
+
+  const GEMINI_BUNDLES = [["Windows npm prefix, CRLF", "\r\n", "C:\\npm\\prefix\\node_modules\\@google\\gemini-cli\\bundle\\gemini.js"], ["POSIX npm prefix, LF", "\n", "/usr/local/lib/node_modules/@google/gemini-cli/bundle/gemini.js"]];
+  for (const [variant, eol, file] of GEMINI_BUNDLES) {
+    test(`[#1475] setup and doctor: a gemini whose npm shim runs a bundle/gemini.js that is gone is SKIPPED with npm install -g @google/gemini-cli@latest and gemini's own line, no link (${variant}; D-SETUP-HOST-BROKEN-1)`, SKIP_SH_1413, async (t) => {
+      const s = sandbox(t);
+      const log = path.join(s.root, "gemini.log");
+      crashBin(s, "gemini", log, GEMINI_NO_BUNDLE(eol, file));
+      const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["gemini"], runId: "r" });
+      const a = res.agents[0];
+      assert.equal(a.status, "SKIPPED", JSON.stringify(a, null, 2));
+      assert.equal(a.rolledBack, undefined, JSON.stringify(a, null, 2));
+      assert.ok(a.reason.startsWith("host broken: run npm install -g @google/gemini-cli@latest"), a.reason);
+      assert.ok(a.reason.includes(`Cannot find module '${file}'`), `the reason holds gemini's own cause line: ${a.reason}`);
+      assert.equal(res.exitCode, 0);
+      assert.equal(readFileSync(log, "utf8").includes("extensions link"), false, `no link for a host that cannot start: ${readFileSync(log, "utf8")}`);
+      assert.equal(existsSync(path.join(s.home, ".gemini")), false, "nothing written for a host that cannot start");
+      const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["gemini"] });
+      assert.equal(doc.agents[0].status, "SKIPPED", JSON.stringify(doc.agents[0], null, 2));
+      assert.ok(doc.agents[0].reason.startsWith("host broken: run npm install -g @google/gemini-cli@latest"), doc.agents[0].reason);
+    });
+  }
 
   // D-COPILOT-PRIVATE-DIR-1 (#1432): Copilot CLI refuses a storage dir that group or others can write ("The storage
   // directory is writable by group or other users ..."), and makes ~/.copilot itself with mode 700. The VS Code hook file
