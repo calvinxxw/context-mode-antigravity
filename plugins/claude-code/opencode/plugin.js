@@ -36,6 +36,10 @@ function REPLACE_HANDLE_LINE(intent, handle, bytes6, prefix = "", asked = "") {
   const source = JSON.stringify(handle);
   return "Cut, " + bytes6 + " B. Call " + prefix + "ctx_search({queries:[" + queries.map((q) => JSON.stringify(q)).join(",") + "], source:" + source + '}) ([""] in order)';
 }
+function REPLACE_READ_LINE(handle, bytes6, prefix = "", asked = "") {
+  const call = prefix + "ctx_search({queries:[" + JSON.stringify(asked) + "], source:" + JSON.stringify(handle) + "})";
+  return "Cut, " + bytes6 + " B, stored whole. Call " + call + (asked === "" ? " (in order)" : ' ([""] in order)');
+}
 function SUBAGENT_HANDLE_LINE(handle, bytes6, read3) {
   return "The full output (" + bytes6 + " B) is stored as " + handle + "; above is the best-matching part." + (read3 ? " Read the file with offset and limit for other lines." : "");
 }
@@ -502,7 +506,7 @@ var DECISION_ANSWERS_KEY = "answers";
 var DECISION_OPTION_KEY = "option";
 var DECISION_LABEL_JOIN = " | ";
 var RELEASE_REPO_URL = "https://github.com/mksglu/context-mode.git";
-var BUNDLE_SHA = true ? "e7a45fc15ce434c8fd48bb45230811a9ef1b871e" : void 0;
+var BUNDLE_SHA = true ? "22d3ad0e3bc9c36812af79e05afa1f63b40ce97d" : void 0;
 var DOCTOR_CHECK_ORDER = Object.freeze(["D1", "D2", "D3", "D4", "D5", "D5b", "D6", "D7", "D8", "D9", "D10", "D11"]);
 var DOCTOR_LABEL = Object.freeze({
   D1: "version",
@@ -10722,9 +10726,12 @@ async function postReplace(ev, row5, project, env, tool, result, text, persisted
   if (RANGE_READ_TOOLS.includes(tool.canonicalName) && betOn !== "" && !hasBet(db, ev.sessionId, betOn)) noteBet(db, ev.sessionId, betOn, handle);
   const prompt = await lastPrompt(project, ev.sessionId);
   const rankQuery = prompt.trim() === "" ? void 0 : intent + " " + prompt;
-  const handleLine = caller.ctx ? REPLACE_HANDLE_LINE(intent, handle, result.bytes, row5.toolNamePrefix, askedWords(intent, prompt, text)) : SUBAGENT_HANDLE_LINE(handle, result.bytes, caller.read);
-  const budget = replaceBudget(handleLine, moreLine2(intent, label2));
-  const pointer = handleLine + (caller.shell && ev.agent === RUN_WRAPPER_AGENT && sourceId !== null ? searchTwin(handle, intent, project) : "") + (persistedFile !== void 0 && canRead ? PERSISTED_FILE_LINE(persistedFile) : "");
+  const wholeRead = RANGE_READ_TOOLS.includes(tool.canonicalName);
+  const asked = caller.ctx ? askedWords(intent, prompt, text) : "";
+  const handleLine = !caller.ctx ? SUBAGENT_HANDLE_LINE(handle, result.bytes, caller.read) : wholeRead ? REPLACE_READ_LINE(handle, result.bytes, row5.toolNamePrefix, asked) : REPLACE_HANDLE_LINE(intent, handle, result.bytes, row5.toolNamePrefix, asked);
+  const budgetLine = caller.ctx && wholeRead ? REPLACE_HANDLE_LINE(intent, handle, result.bytes, row5.toolNamePrefix, asked) : handleLine;
+  const budget = replaceBudget(budgetLine, moreLine2(intent, label2));
+  const pointer = handleLine + (caller.shell && ev.agent === RUN_WRAPPER_AGENT && sourceId !== null ? searchTwin(handle, wholeRead ? "" : intent, project) : "") + (persistedFile !== void 0 && canRead ? PERSISTED_FILE_LINE(persistedFile) : "");
   const digest = shapeDigest(text, rankQuery ?? intent, SHAPE_RETURN_BYTES);
   if (digest !== null) return { kind: "replace", output: replaceOutput(digest, pointer) };
   const selected = selectChunksInMemory(chunks, intent, budget, label2, rankQuery);
