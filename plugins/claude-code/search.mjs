@@ -175,7 +175,7 @@ var SQLITE_NOTADB_CODE = 26;
 var HOOK_TIMEOUT_MS = 5e3;
 var IN_PROCESS_TIMEOUT_MS = 0;
 var PROJECT_KEY_HEX_LEN = 16;
-var SCHEMA_VERSION = 9;
+var SCHEMA_VERSION = 10;
 var PROJECTS_DIR_NAME = "projects";
 var DB_FILE_NAME = "context.db";
 var GIT_DIR_NAME = ".git";
@@ -524,6 +524,7 @@ var V1_CODEX_SCRIPT_NAMES = Object.freeze([
 ]);
 var V1_CACHE_HEAL_EXTS = Object.freeze([".mjs", ".sh"]);
 var V1_PI_PACKAGE = "npm:context-mode";
+var OPENCODE_CACHE_HOME_SEGS = Object.freeze([".cache"]);
 var CLAUDE_CONFIG_DIR_ENV = "CLAUDE_CONFIG_DIR";
 var CODEX_HOME_ENV = "CODEX_HOME";
 var COPILOT_HOME_ENV = "COPILOT_HOME";
@@ -2253,6 +2254,9 @@ var DDL_V9 = `
 ALTER TABLE events ADD COLUMN call_id TEXT;
 CREATE INDEX IF NOT EXISTS idx_events_call_id ON events(call_id) WHERE call_id IS NOT NULL;
 `;
+var DDL_V10 = `
+CREATE INDEX IF NOT EXISTS idx_events_session_seq_state ON events(session_id, seq, kind, ok, path, turn);
+`;
 var MIGRATIONS = [
   { version: 1, sql: DDL },
   { version: 2, sql: DDL_V2 },
@@ -2262,7 +2266,8 @@ var MIGRATIONS = [
   { version: 6, sql: DDL_V6 },
   { version: 7, sql: DDL_V7 },
   { version: 8, sql: DDL_V8 },
-  { version: 9, sql: DDL_V9 }
+  { version: 9, sql: DDL_V9 },
+  { version: 10, sql: DDL_V10 }
 ];
 function applyMigrations(db, fromVersion) {
   if (fromVersion === SCHEMA_VERSION2) return;
@@ -2421,6 +2426,7 @@ async function openDb(project, opts) {
   }
 }
 function withWrite(db, fn) {
+  if (db.raw.isTransaction) return fn(db);
   db.raw.exec("BEGIN IMMEDIATE");
   try {
     const result = fn(db);
@@ -4144,6 +4150,7 @@ WITH s AS (
   SELECT id, label, created_ts FROM sources
   WHERE created_ts > :after${TL_SCOPE}
     AND (:source IS NULL OR label = :source)
+    AND (:ids IS NULL OR id IN (SELECT value FROM json_each(:ids)))
     AND label <> :reserved
 )
 SELECT id, label, created_ts FROM s
@@ -4152,7 +4159,7 @@ ORDER BY created_ts ASC, id ASC`;
 var TL_MORE = `
 SELECT EXISTS(SELECT 1 FROM events WHERE created_at > :after${TL_SCOPE} AND (:source IS NULL OR kind = :source))
     OR EXISTS(SELECT 1 FROM sources WHERE created_ts > :after${TL_SCOPE} AND (:source IS NULL OR label = :source)
-                 AND label <> :reserved) AS more`;
+                 AND (:ids IS NULL OR id IN (SELECT value FROM json_each(:ids))) AND label <> :reserved) AS more`;
 var RANK_DDL = `CREATE VIRTUAL TABLE r USING fts5(body, ${FTS_TOKENIZE}, content='')`;
 var RANK_INSERT = "INSERT INTO r(rowid, body) VALUES (?, ?)";
 var RANK_QUERY = "SELECT rowid AS id, bm25(r) AS bm FROM r WHERE r MATCH ?";

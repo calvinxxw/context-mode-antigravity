@@ -112,6 +112,13 @@ function unknownSource(db: DbHandle, scope: SearchScope, ctx: ToolContext, given
 interface Named { arg: string | undefined; note: string | null; pick: SourcePick | null; lost: LostBet | null }
 interface LostBet { sessionId: string; key: string; source: string }
 
+// D-HANDLE-SCOPE-1 (#1489): a handle names one stored source, so the ranked path filters by its id; a label keeps
+// every source of that label (D-V1DIFF-REINDEX-1). D-HANDLE-SCOPE-2 (#1493): the JSON rows, timeline and
+// position listing paths take the same ids.
+function handleIds(pick: SourcePick | null): number[] | undefined {
+  return pick !== null && pick.via === "handle" && pick.id !== null ? [pick.id] : undefined;
+}
+
 function named(given: string | undefined, pick: SourcePick | null): Named {
   if (given === undefined || pick === null) return { arg: given, note: null, pick: null, lost: null };
   const arg = pick.id !== null && isLongLabel(given) ? sourceHandle(pick.id) : given;
@@ -154,20 +161,20 @@ function pageSize(input: CtxSearchInput): number {
 // `h9` counts the queries that take the H9 path (no query word in the source); with `list` false that path returns no
 // rows, so relevance() can read the source in order first and lists by position only when it does not
 // (D-1372-ORDERED-READ-1).
-function page(db: DbHandle, q: string, input: CtxSearchInput, scope: SearchScope, ctx: ToolContext, offset: number, extra = 0, h9 = { n: 0, list: true }): Hit[] {
+function page(db: DbHandle, q: string, input: CtxSearchInput, scope: SearchScope, ctx: ToolContext, offset: number, extra = 0, h9 = { n: 0, list: true }, ids?: readonly number[]): Hit[] {
   const size = pageSize(input) + extra;
   if (input.source === DECISION_SOURCE && q.trim() === "") {
     return ftsListSource(db, DECISION_SOURCE, scope, ctx.project, ctx.sessionId, size, offset);
   }
-  const hits = ftsQuery(db, q, scope, ctx.project, ctx.sessionId, size, offset, input.source);
+  const hits = ftsQuery(db, q, scope, ctx.project, ctx.sessionId, size, offset, input.source, ids);
   // H9 (D-HL-H9-1): the replace handle line names a source and uses the command as the query. When no query
   // word is in that source, the source's chunks are listed by position, so the handle line always returns rows.
   if (hits.length > 0 || input.source === undefined) return hits;
-  const any = offset === 0 ? hits : ftsQuery(db, q, scope, ctx.project, ctx.sessionId, 1, 0, input.source);
+  const any = offset === 0 ? hits : ftsQuery(db, q, scope, ctx.project, ctx.sessionId, 1, 0, input.source, ids);
   if (any.length > 0) return hits;
   h9.n++;
   if (!h9.list) return [];
-  return ftsListSource(db, input.source, scope, ctx.project, ctx.sessionId, size, offset);
+  return ftsListSource(db, input.source, scope, ctx.project, ctx.sessionId, size, offset, ids);
 }
 
 // D-M2-JSON-3: a `source` that holds a JSON array of objects answers with whole rows, BM25-ranked over the row
@@ -178,13 +185,15 @@ const JSON_SOURCE_MAX_BYTES = 8 * 1024 * 1024;
 const JSON_SOURCE = `
 SELECT id, bytes_total FROM sources
 WHERE label = :source
+  AND (:id IS NULL OR id = :id)
   AND (:scope <> 'session' OR session_id = :session_id)
   AND (:scope <> 'worktree' OR worktree = :worktree)
 ORDER BY id DESC LIMIT 1`;
 
 function jsonRowsReply(db: DbHandle, input: CtxSearchInput, scope: SearchScope, ctx: ToolContext, nm: Named): ToolReply | null {
   if (input.source === undefined || input.source === DECISION_SOURCE || input.queries.length === 0) return null;
-  const src = db.raw.prepare(JSON_SOURCE).get({ source: input.source, scope, session_id: ctx.sessionId, worktree: ctx.project.worktree }) as { id: number; bytes_total: number } | undefined;
+  const id = handleIds(nm.pick)?.[0] ?? null;
+  const src = db.raw.prepare(JSON_SOURCE).get({ source: input.source, id, scope, session_id: ctx.sessionId, worktree: ctx.project.worktree }) as { id: number; bytes_total: number } | undefined;
   if (src === undefined || Number(src.bytes_total) > JSON_SOURCE_MAX_BYTES) return null;
   const bodies = (db.raw.prepare("SELECT body FROM chunks WHERE source_id = ? ORDER BY CAST(ord AS INTEGER)").all(Number(src.id)) as unknown as Array<{ body: string }>).map((r) => r.body);
   const parsed = jsonRows(bodies.join("")) ?? jsonRows(bodies.join("\n"));
@@ -280,15 +289,16 @@ function relevance(db: DbHandle, given: CtxSearchInput, scope: SearchScope, ctx:
   const count = (hits: Hit[], n: number): number => (ms.named ? Math.min(n, hits.length) : contentIn(hits, n));
   // One hit past the page: a `More:` line is printed only when a hit is left behind it (D-SEARCH-SMALL-1).
   const h9 = { n: 0, list: false };
+  const ids = handleIds(nm.pick);
   const listed: number[] = []; // queries on the H9 path, listed by position below unless the source is read in order
   const fetched: Hit[][] = input.queries.map((q, qi) => {
     if (ms.named) {
       const want = offset + size + 1;
-      const content = indexed ? ftsQuery(db, q, scope, ctx.project, ctx.sessionId, want, 0, input.source) : [];
+      const content = indexed ? ftsQuery(db, q, scope, ctx.project, ctx.sessionId, want, 0, input.source, ids) : [];
       return mergeMemory(content, memoryHits(mem, q, want)).slice(offset, want);
     }
     const before = h9.n;
-    const content = page(db, q, input, scope, ctx, offset, 1, h9);
+    const content = page(db, q, input, scope, ctx, offset, 1, h9, ids);
     if (h9.n > before) listed.push(qi);
     return mem.length === 0 ? content : mergeMemory(content, memoryHits(mem, q, MEMORY_HITS));
   });
@@ -298,7 +308,7 @@ function relevance(db: DbHandle, given: CtxSearchInput, scope: SearchScope, ctx:
     if (ordered !== null) return ordered;
   }
   for (const qi of listed) {
-    const content = ftsListSource(db, input.source as string, scope, ctx.project, ctx.sessionId, size + 1, offset);
+    const content = ftsListSource(db, input.source as string, scope, ctx.project, ctx.sessionId, size + 1, offset, ids);
     fetched[qi] = mem.length === 0 ? content : mergeMemory(content, memoryHits(mem, input.queries[qi], MEMORY_HITS));
   }
   const take: number[] = fetched.map((h) => replyHits(h, size));
@@ -422,7 +432,7 @@ function timelineLine(r: TimelineRow): string {
 // a group that does not fit ends the page there, so the `after` cursor never skips a row (M18).
 function timeline(db: DbHandle, input: CtxSearchInput, scope: SearchScope, ctx: ToolContext, nm: Named, ms: MemorySide): ToolReply {
   // D-M2-T9-1: memory files belong to the worktree, not to a session (ms.rows is empty for scope "session").
-  const page = ftsQueryTimeline(db, scope, ctx.project, ctx.sessionId, SEARCH_PAGE_SIZE, input.after ?? null, input.source, ms.rows);
+  const page = ftsQueryTimeline(db, scope, ctx.project, ctx.sessionId, SEARCH_PAGE_SIZE, input.after ?? null, input.source, ms.rows, handleIds(nm.pick));
   if (page.rows.length === 0) return zeroHits(db, scope, ctx, input.source, ms, nm, input.queries);
 
   const moreLine = (ts: number): string =>

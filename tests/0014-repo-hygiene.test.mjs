@@ -776,7 +776,7 @@ describe("ADR-0013 repo: scheduled workflows", () => {
     const win = l.indexOf("- name: omp 18.20.0 (native install script, Windows) for the omp fire tests (D-OMP-CI-1)");
     const ver = l.indexOf("- run: omp --version");
     const e2e = l.indexOf("- run: node --test --test-name-pattern \"/omp-\" e2e/cases/GP2-prompt-surface.e2e.mjs e2e/cases/GP3-hooks.e2e.mjs e2e/cases/GP11-doctor-upgrade.e2e.mjs");
-    const unit = l.indexOf("- run: node --test \"tests/**/*.test.mjs\"");
+    const unit = l.indexOf('- run: node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./tests/_lib/exit-code-reporter.mjs --test-reporter-destination=stdout "tests/**/*.test.mjs"');
     assert.ok(unix > 0 && win > 0, "both install steps");
     assert.ok(l.slice(unix, unix + 3).includes("if: runner.os != 'Windows'"), "unix step skips Windows");
     assert.ok(l.slice(win, win + 3).includes("if: runner.os == 'Windows'"), "Windows step runs on Windows");
@@ -818,6 +818,29 @@ describe("ADR-0013 repo: scheduled workflows", () => {
     assert.ok(body.filter((x) => x.includes("irm https://omp.sh/install.ps1))) -Binary -Ref v18.20.0")).length === 1, "pinned Windows script");
     assert.ok(unix < ver && win < ver, "omp --version after both installs, before the matrix");
     assert.ok(!body.slice(ver, ver + 3).some((x) => x.startsWith("if:") || x.startsWith("continue-on-error")), "omp --version fails the job on every OS");
+  });
+
+  // D-CI-EXITCODE-1: CI run 48844881728 (windows, node 24.15.0) showed only "test failed" for tests/prd8-index-search.test.mjs.
+  // When a test file process ends on its own, node emits a file-level test:fail with details.error.exitCode and signal;
+  // the spec reporter drops both. A second reporter prints one line per such file, and nothing for an ordinary failure.
+  test("the exit-code reporter names a test file whose process ended, with its exit code and signal (D-CI-EXITCODE-1)", () => {
+    // NODE_TEST_CONTEXT marks a file process of the outer run; without it the child is its own test run.
+    const { NODE_TEST_CONTEXT, ...env } = process.env;
+    const r = spawnSync(process.execPath, [
+      "--test", "--test-reporter=./tests/_lib/exit-code-reporter.mjs", "--test-reporter-destination=stdout",
+      "tests/fixtures/exit-code/ends-with-7.mjs", "tests/fixtures/exit-code/plain-fail.mjs",
+    ], { cwd: root, env, encoding: "utf8", windowsHide: true });
+    const ended = r.stdout.split("\n").filter((x) => x.startsWith("file process ended: "));
+    assert.equal(ended.length, 1, `one line for the file whose process ended:\n${r.stdout}\n${r.stderr}`);
+    assert.ok(ended[0].endsWith(`${path.join("exit-code", "ends-with-7.mjs")} exitCode=7 signal=null`), ended[0]);
+    assert.equal(r.status, 1, "the run still fails");
+  });
+
+  test("ci.yml: the v2 unit step runs the spec reporter and the exit-code reporter, both to stdout (D-CI-EXITCODE-1)", () => {
+    const l = lines(read(".github/workflows/ci.yml"));
+    const unit = l.indexOf('- run: node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./tests/_lib/exit-code-reporter.mjs --test-reporter-destination=stdout "tests/**/*.test.mjs"');
+    assert.ok(unit > 0, "unit step with both reporters");
+    assert.ok(l[unit + 1].startsWith("name: v2 unit tests"), "the v2 unit step keeps its name");
   });
 
   // D-RN-GEM-1: v2.0.0-next.2 smoke hung on the gemini step until the 20-minute job timeout cancelled the job, so
@@ -1368,7 +1391,8 @@ describe("ADR-0015 repo: README agent lines", () => {
     for (const r of agentRows()) {
       if (!r.cmds.own) continue;
       const bin = r.cmds.install[0].split(" ")[0];
-      for (const l of r.cmds.remove) assert.ok(l.startsWith(bin + " "), `${r.id}: remove uses ${bin}: ${l}`);
+      // #1482: a host version with no remove of its own (opencode-ai 1.19.6) names its line in a trailing comment and uses setup --remove.
+      for (const l of r.cmds.remove) assert.ok(l.startsWith(bin + " ") || (l.startsWith(`context-mode setup --remove --agents ${r.id} `) && l.includes("  # ")), `${r.id}: remove uses ${bin}: ${l}`);
     }
     assert.ok(renderAgentBlocks().pi.includes("\n# remove\npi remove npm:context-mode\n"), "Pi removes with pi remove");
     const codex = renderAgentBlocks().codex.split("```sh\n")[1].split("\n```")[0].split("\n");

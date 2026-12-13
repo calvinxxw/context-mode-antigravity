@@ -308,6 +308,36 @@ rl.on("line", (l) => {
     assert.equal(existsSync(kiro), false);
   });
 
+  // D-OC2-REMOVE-1 (#1482 lane, r131): OpenCode 2's own install (`opencode plugin add context-mode`) writes "plugins" into
+  // the opencode.json setup edits (D-OC2-NATIVE-CMD-1). The documented removal runs `opencode plugin remove context-mode`
+  // first, then `context-mode setup --remove`. Real @opencode/cli 2.5.1: the host left `"plugins": []`, then --remove wrote
+  // the whole pre-setup backup back, so `"plugins": ["context-mode"]` returned and a key the user added after setup was lost.
+  // ADR-0019: setup touches only keys context-mode owns; --remove undoes setup's own changes and keeps every later edit.
+  test("[D-OC2-REMOVE-1] setup --remove after the host removed its own plugin entry keeps it removed and keeps a key the user added after setup", async (t) => {
+    const s = sandbox(t);
+    const file = put(path.join(s.home, ".config", "opencode", "opencode.json"), `{\n  "model": "user/model",\n  "plugins": ["context-mode"]\n}\n`);
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["opencode"], runId: "r1" });
+    assert.equal(res.exitCode, 0, JSON.stringify(res.agents, null, 2));
+    const set = JSON.parse(readFileSync(file, "utf8"));
+    assert.ok(set.mcp?.["context-mode"], "setup wrote its MCP entry");
+    // `opencode plugin remove context-mode` (OpenCode 2.5.1 leaves an empty list), then the user adds a key.
+    writeFileSync(file, JSON.stringify({ ...set, plugins: [], theme: "user-theme" }, null, 2) + "\n");
+    const rm = runRemove({ home: s.home, env: s.env });
+    assert.equal(rm.exitCode, 0, JSON.stringify(rm));
+    assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { model: "user/model", plugins: [], theme: "user-theme" });
+  });
+
+  test("[D-OC2-REMOVE-1] setup --remove keeps a line the user added to a touched file after setup, and still drops setup's own entries", async (t) => {
+    const s = sandbox(t);
+    const codexToml = put(path.join(s.home, ".codex", "config.toml"), `model = "o3"\n`);
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"], runId: "r1" });
+    assert.equal(res.exitCode, 0, JSON.stringify(res.agents, null, 2));
+    writeFileSync(codexToml, readFileSync(codexToml, "utf8").replace('model = "o3"\n', 'model = "o3"\napproval_policy = "never"\n'));
+    const rm = runRemove({ home: s.home, env: s.env });
+    assert.equal(rm.exitCode, 0, JSON.stringify(rm));
+    assert.equal(readFileSync(codexToml, "utf8"), `model = "o3"\napproval_policy = "never"\n`);
+  });
+
   test("setup: host files with a BOM and CRLF (PowerShell 5 UTF8) parse, are edited, and keep their layout; the backup holds the original bytes (CC-WIN-3)", async (t) => {
     const s = sandbox(t);
     const bom = "\uFEFF";
@@ -1001,6 +1031,75 @@ exit 0`);
     }
   });
 
+  // r129 (main CI 48844881728 and 47904482484, windows-latest, qwen 0.29.6 / 0.29.9): "qwen extensions list did not answer
+  // in 10 s". qwen lists in about 1 s (160 fresh-HOME runs: p50 0.55-0.92 s, max 4.23 s); a loaded runner made it slow (2
+  // busy processes per vCPU: max 6.7 s, and the red job ran other hosts 2x slower). nativeState (D-1427-CODEX-PLUGIN-SCOPE-1)
+  // returned FAIL on the timeout before it read disk, so setup never ran `qwen extensions link`. qwen keeps its extensions
+  // on disk: no <qwen dir>/extensions/context-mode means no native install to hide; the link record that `qwen extensions
+  // link` writes (D-1467-QWEN-LINK-GONE-1) is what qwen loads (as D-1476-PI-LIST-DISK-1, D-1428-GEMINI-LINK-LIST-1).
+  const QWEN_EXT_R129 = (s) => path.join(s.home, ".qwen", "extensions", "context-mode");
+  function fakeQwenR129(s, log, { slow = "all" } = {}) {
+    const ext = QWEN_EXT_R129(s);
+    const count = path.join(s.root, "list.count");
+    for (const f of ["qwen-extension.json", path.join("hooks", "qwen.json")]) put(path.join(s.pkgDir, f), readFileSync(path.join(import.meta.dirname, "..", f), "utf8"));
+    fakeBin(s.root, "qwen", `echo "$@" >> "${log}"
+case "$1 $2" in
+  "extensions list") n=$(cat "${count}" 2>/dev/null || echo 0); echo $((n+1)) > "${count}"
+    if [ "${slow}" = all ] || { [ "${slow}" = first ] && [ "$n" = 0 ]; }; then sleep 12; fi
+    if [ -f "${ext}/.qwen-extension-install.json" ]; then printf '%s\\n' "✓ context-mode (2.0.0)" "  Enabled (User): true" "  Enabled (Workspace): true"; else echo "No extensions installed."; fi ;;
+  "extensions link") read a; mkdir -p "${ext}"; printf '{"source":"%s","type":"link"}' "$3" > "${ext}/.qwen-extension-install.json" ;;
+  "extensions uninstall") rm -rf "${ext}" ;;
+esac
+exit 0`);
+    return path.join(ext, ".qwen-extension-install.json");
+  }
+
+  test("[r129] setup: a fresh HOME whose qwen extensions list is killed at the budget links the extension; the list check is a WARN that names the timeout and the link record (D-1427-CODEX-PLUGIN-SCOPE-1, D-1476-PI-LIST-DISK-1)", SKIP_SH_1413, async (t) => {
+    for (const slow of ["all", "first"]) {
+      const s = sandbox(t);
+      const log = path.join(s.root, "qwen.log");
+      const file = fakeQwenR129(s, log, { slow });
+      const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["qwen"], runId: "r" });
+      const a = res.agents[0];
+      assert.equal(a.status, "PASS", `${slow}: ${JSON.stringify(a, null, 2)}`);
+      assert.ok(readFileSync(log, "utf8").includes(`extensions link ${s.pkgDir}`), readFileSync(log, "utf8"));
+      assert.ok(!readFileSync(log, "utf8").includes("uninstall"), readFileSync(log, "utf8"));
+      const list = a.checks.find((c) => c.name === "list");
+      if (slow === "all") {
+        assert.ok(list && list.ok && list.warn, JSON.stringify(a.checks));
+        assert.ok(list.detail.includes("qwen extensions list did not answer in 10 s") && list.detail.includes(file), list.detail);
+      } else assert.ok(list && list.ok && !list.warn, JSON.stringify(a.checks));
+      assert.ok(a.checks.find((c) => c.name === "hook-registered")?.ok, JSON.stringify(a.checks));
+    }
+  });
+
+  test("[r129] doctor: a qwen extensions list killed at the budget is never a PASS by itself: no link record says not set up, the link record setup wrote is a PASS whose list check names the timeout and that file", SKIP_SH_1413, async (t) => {
+    const s = sandbox(t);
+    const file = fakeQwenR129(s, path.join(s.root, "qwen.log"));
+    const before = (await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["qwen"] })).agents[0];
+    assert.equal(before.status, "FAIL", JSON.stringify(before, null, 2));
+    assert.equal(before.reason, "not set up, run context-mode setup");
+    put(file, JSON.stringify({ source: s.pkgDir, type: "link" }));
+    const after = (await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["qwen"] })).agents[0];
+    assert.equal(after.status, "PASS", JSON.stringify(after, null, 2));
+    const list = after.checks.find((c) => c.name === "list");
+    assert.ok(list && list.ok && list.warn, JSON.stringify(after.checks));
+    assert.ok(list.detail.includes("qwen extensions list did not answer in 10 s") && list.detail.includes(file), list.detail);
+  });
+
+  test("[r129] setup: a qwen extensions list killed at the budget over a native copy on disk keeps the FAIL that names the timeout; setup writes nothing over it (D-1427-CODEX-PLUGIN-SCOPE-1)", SKIP_SH_1413, async (t) => {
+    const s = sandbox(t);
+    const log = path.join(s.root, "qwen.log");
+    fakeQwenR129(s, log);
+    put(path.join(QWEN_EXT_R129(s), ".qwen-extension-install.json"), JSON.stringify({ source: "https://github.com/mksglu/context-mode", type: "git" }));
+    put(path.join(QWEN_EXT_R129(s), "qwen-extension.json"), JSON.stringify({ name: "context-mode", version: "2.0.0" }));
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["qwen"], runId: "r" });
+    const a = res.agents[0];
+    assert.equal(a.status, "FAIL", JSON.stringify(a, null, 2));
+    assert.equal(a.reason, "qwen extensions list did not answer in 10 s (SIGTERM); run it in a terminal");
+    assert.ok(!readFileSync(log, "utf8").includes("extensions link"), readFileSync(log, "utf8"));
+  });
+
   // D-OC2-LIST-1 (#1308, Raidan-Ai, Windows, OpenCode 2): "list: opencode mcp list --standalone does not list
   // context-mode" (rolled back). OpenCode 2.2.5 --standalone prints the list before its private server has connected
   // the MCP servers, so it says "No MCP servers configured" for a correct entry. The list check on OpenCode 2 reads
@@ -1646,7 +1745,7 @@ exit 0`);
     Object.assign(s.env, { FAKE_COMPOSITE: "1", FAKE_LEGACY_BASELINE: "sha256:" + "0".repeat(64), FAKE_CONTENT: "sha256:" + "c".repeat(64) });
     const doc0 = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"] });
     const reg = doc0.agents[0].checks.find((c) => c.name === "hook-registered");
-    assert.equal(reg.detail, "codex lists 4 of 4 context-mode plugin hooks untrusted or modified (3 untrusted, 1 modified), so they do not run; run: context-mode setup");
+    assert.equal(reg.detail, "codex lists 4 of 4 context-mode plugin hooks untrusted or modified (3 untrusted, 1 modified), so they do not run; Codex asks to approve plugin hooks again after each plugin update: type /hooks in Codex or restart Codex and pick \"Trust all and continue\", or run: context-mode setup");
     const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"], runId: "u1" });
     assert.equal(res.agents[0].status, "PASS", JSON.stringify(res.agents[0], null, 2));
     const text = readFileSync(toml, "utf8");
@@ -1656,7 +1755,7 @@ exit 0`);
     assert.equal(doc.agents[0].status, "PASS", JSON.stringify(doc.agents[0], null, 2));
     s.env.FAKE_CONTENT = "sha256:" + "d".repeat(64); // the next upgrade
     const docAfter = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"] });
-    assert.equal(docAfter.agents[0].checks.find((c) => c.name === "hook-registered").detail, "codex lists 4 of 4 context-mode plugin hooks modified, so they do not run; run: context-mode setup");
+    assert.equal(docAfter.agents[0].checks.find((c) => c.name === "hook-registered").detail, "codex lists 4 of 4 context-mode plugin hooks modified, so they do not run; Codex asks to approve plugin hooks again after each plugin update: type /hooks in Codex or restart Codex and pick \"Trust all and continue\", or run: context-mode setup"); // #1483
     const again = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"], runId: "u2" });
     assert.equal(again.agents[0].status, "PASS", JSON.stringify(again.agents[0], null, 2));
   });

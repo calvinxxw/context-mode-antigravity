@@ -492,6 +492,8 @@ var PI_NODE_MODULES_DIR = "node_modules";
 var PI_PACKAGE_JSON_FILE = "package.json";
 var PI_CURRENT_MAJOR = 2;
 var V1_OPENCODE_PLUGIN_SPEC = "context-mode";
+var OPENCODE_CACHE_PACKAGES_DIR = "packages";
+var OPENCODE_CACHE_HOME_SEGS = Object.freeze([".cache"]);
 var V1_TMP_PREFIX = "context-mode-";
 var V1_TOML_SECTION_ROOT = "mcp_servers";
 var V1_HOOKS_DIR_NAME = "hooks";
@@ -509,6 +511,7 @@ var OPENCODE_CONFIG_DIR_ENV = "OPENCODE_CONFIG_DIR";
 var APPDATA_ENV = "APPDATA";
 var VSCODE_USER_DIR_SEGMENTS = Object.freeze(["Code", "User"]);
 var XDG_CONFIG_HOME_ENV = "XDG_CONFIG_HOME";
+var XDG_CACHE_HOME_ENV = "XDG_CACHE_HOME";
 var PI_CONFIG_DIR_ENV = "PI_CONFIG_DIR";
 var CONFIG_TOML_FILE = "config.toml";
 var CONFIG_JSON_FILE = "config.json";
@@ -2321,7 +2324,7 @@ Examples:
 
 // src/cli/commands.ts
 import { spawnSync as spawnSync5 } from "node:child_process";
-import { createHash as createHash2 } from "node:crypto";
+import { createHash as createHash3 } from "node:crypto";
 import { existsSync as existsSync20, mkdirSync as mkdirSync6, writeFileSync as writeFileSync4 } from "node:fs";
 import os from "node:os";
 import path15 from "node:path";
@@ -2537,9 +2540,7 @@ var ANSI_CSI = "[";
 var ANSI_OSC = "]";
 var ANSI_SGR_TERMINATOR = "m";
 var ANSI_ESCAPE_LINK = `${ANSI_OSC}8;;`;
-var GROUP_REGEX = new RegExp(`(?:\\${ANSI_CSI}(?<code>\\d+)m|\\${ANSI_ESCAPE_LINK}(?<uri>[^${ANSI_ESCAPE_BELL}]*)${ANSI_ESCAPE_BELL})`, "y");
-var ESC_REGEX = new RegExp(`[${ESC}${CSI}
-]`, "g");
+var GROUP_REGEX = new RegExp(`(?:\\${ANSI_CSI}(?<code>\\d+)m|\\${ANSI_ESCAPE_LINK}(?<uri>.*)${ANSI_ESCAPE_BELL})`, "y");
 var getClosingCode = (openingCode) => {
   if (openingCode >= 30 && openingCode <= 37)
     return 39;
@@ -2567,11 +2568,8 @@ var getClosingCode = (openingCode) => {
 };
 var wrapAnsiCode = (code) => `${ESC}${ANSI_CSI}${code}${ANSI_SGR_TERMINATOR}`;
 var wrapAnsiHyperlink = (url) => `${ESC}${ANSI_ESCAPE_LINK}${url}${ANSI_ESCAPE_BELL}`;
-var hasSegmenter = typeof Intl !== "undefined" && typeof Intl.Segmenter === "function";
-var segmenter = hasSegmenter ? new Intl.Segmenter() : void 0;
-var NON_ASCII_REGEX = new RegExp("\\P{ASCII}", "u");
 var wrapWord = (rows, word, columns) => {
-  const characters = (segmenter && NON_ASCII_REGEX.test(word) ? Array.from(segmenter.segment(word), (segment) => segment.segment) : word)[Symbol.iterator]();
+  const characters = word[Symbol.iterator]();
   let isInsideEscape = false;
   let isInsideLinkEscape = false;
   let lastRow = rows.at(-1);
@@ -2598,7 +2596,7 @@ var wrapWord = (rows, word, columns) => {
           isInsideEscape = false;
           isInsideLinkEscape = false;
         }
-      } else if (character[0] === ANSI_SGR_TERMINATOR) {
+      } else if (character === ANSI_SGR_TERMINATOR) {
         isInsideEscape = false;
       }
     } else {
@@ -2617,15 +2615,7 @@ var wrapWord = (rows, word, columns) => {
     rows[rows.length - 2] += rows.pop();
   }
 };
-var NON_PRINTABLE_ASCII_REGEX = /[^\x20-\x7E]/;
 var stringVisibleTrimSpacesRight = (string) => {
-  if (!NON_PRINTABLE_ASCII_REGEX.test(string)) {
-    let end = string.length;
-    while (end && string.charCodeAt(end - 1) === 32) {
-      end--;
-    }
-    return end === string.length ? string : string.slice(0, end);
-  }
   const words2 = string.split(" ");
   let last2 = words2.length;
   while (last2) {
@@ -2702,68 +2692,45 @@ var exec = (string, columns, options = {}) => {
     rows = rows.map((row) => stringVisibleTrimSpacesRight(row));
   }
   const preString = rows.join("\n");
-  const length = preString.length;
-  const close = () => {
-    if (escapeUrl) {
-      returnValue += wrapAnsiHyperlink("");
-    }
-    const closingCode = escapeCode ? getClosingCode(escapeCode) : void 0;
-    if (escapeCode && closingCode) {
-      returnValue += wrapAnsiCode(closingCode);
-    }
-  };
-  const reopen = () => {
-    if (escapeCode && getClosingCode(escapeCode)) {
-      returnValue += wrapAnsiCode(escapeCode);
-    }
-    if (escapeUrl) {
-      returnValue += wrapAnsiHyperlink(escapeUrl);
-    }
-  };
-  let i2 = 0;
-  while (i2 < length) {
-    ESC_REGEX.lastIndex = i2;
-    const special = ESC_REGEX.exec(preString);
-    if (special === null) {
-      returnValue += preString.slice(i2);
-      break;
-    }
-    const index = special.index;
-    if (index > i2) {
-      returnValue += preString.slice(i2, index);
-      if (preString[index] === "\n") {
-        close();
-      }
-    }
-    const character = preString[index];
+  let inSurrogate = false;
+  for (let i2 = 0; i2 < preString.length; i2++) {
+    const character = preString[i2];
     returnValue += character;
-    if (character === "\n") {
-      if (preString[index + 1] === "\n") {
-        close();
-      } else {
-        reopen();
+    if (!inSurrogate) {
+      inSurrogate = character >= "\uD800" && character <= "\uDBFF";
+      if (inSurrogate) {
+        continue;
       }
-      i2 = index + 1;
-      continue;
+    } else {
+      inSurrogate = false;
     }
-    let end = index;
-    GROUP_REGEX.lastIndex = index + 1;
-    const groupsResult = GROUP_REGEX.exec(preString);
-    if (groupsResult) {
-      const groups = groupsResult.groups;
+    if (character === ESC || character === CSI) {
+      GROUP_REGEX.lastIndex = i2 + 1;
+      const groupsResult = GROUP_REGEX.exec(preString);
+      const groups = groupsResult?.groups;
       if (groups?.code !== void 0) {
         const code = Number.parseFloat(groups.code);
         escapeCode = code === END_CODE ? void 0 : code;
       } else if (groups?.uri !== void 0) {
         escapeUrl = groups.uri.length === 0 ? void 0 : groups.uri;
       }
-      returnValue += groupsResult[0];
-      end += groupsResult[0].length;
     }
-    if (preString[end + 1] === "\n") {
-      close();
+    if (preString[i2 + 1] === "\n") {
+      if (escapeUrl) {
+        returnValue += wrapAnsiHyperlink("");
+      }
+      const closingCode = escapeCode ? getClosingCode(escapeCode) : void 0;
+      if (escapeCode && closingCode) {
+        returnValue += wrapAnsiCode(closingCode);
+      }
+    } else if (character === "\n") {
+      if (escapeCode && getClosingCode(escapeCode)) {
+        returnValue += wrapAnsiCode(escapeCode);
+      }
+      if (escapeUrl) {
+        returnValue += wrapAnsiHyperlink(escapeUrl);
+      }
     }
-    i2 = end + 1;
   }
   return returnValue;
 };
@@ -2777,7 +2744,7 @@ var ESC2 = "\x1B";
 var CSI2 = `${ESC2}[`;
 var cursor = {
   to(x2, y) {
-    if (y === void 0)
+    if (!y)
       return `${CSI2}${x2 + 1}G`;
     return `${CSI2}${y + 1};${x2 + 1}H`;
   },
@@ -2793,10 +2760,10 @@ var cursor = {
       ret += `${CSI2}${y}B`;
     return ret;
   },
-  up: (count = 1) => count === 0 ? "" : `${CSI2}${count}A`,
-  down: (count = 1) => count === 0 ? "" : `${CSI2}${count}B`,
-  forward: (count = 1) => count === 0 ? "" : `${CSI2}${count}C`,
-  backward: (count = 1) => count === 0 ? "" : `${CSI2}${count}D`,
+  up: (count = 1) => `${CSI2}${count}A`,
+  down: (count = 1) => `${CSI2}${count}B`,
+  forward: (count = 1) => `${CSI2}${count}C`,
+  backward: (count = 1) => `${CSI2}${count}D`,
   nextLine: (count = 1) => `${CSI2}E`.repeat(count),
   prevLine: (count = 1) => `${CSI2}F`.repeat(count),
   left: `${CSI2}G`,
@@ -5408,6 +5375,11 @@ function opencodeDirOf(env, home) {
   if (xdg !== void 0 && xdg !== "") return join2(xdg, AGENT_HOME_DIR.opencode[AGENT_HOME_DIR.opencode.length - 1]);
   return join2(home, ...AGENT_HOME_DIR.opencode);
 }
+function opencodeCacheDirOf(env, home) {
+  const name = AGENT_HOME_DIR.opencode[AGENT_HOME_DIR.opencode.length - 1];
+  const xdg = env[XDG_CACHE_HOME_ENV];
+  return xdg !== void 0 && xdg !== "" ? join2(xdg, name) : join2(home, ...OPENCODE_CACHE_HOME_SEGS, name);
+}
 function piAgentDirOf(env, home) {
   const dir = env[PI_AGENT_DIR_ENV];
   return dir !== void 0 && dir !== "" ? dir : join2(home, ...AGENT_HOME_DIR.pi, PI_AGENT_DIR);
@@ -7991,18 +7963,39 @@ function nest(path17, value) {
   for (let k = path17.length - 1; k >= 0; k -= 1) out2 = { [path17[k]]: out2 };
   return out2;
 }
+function dropJsonMember(text2, clean, obj, m3) {
+  const k = obj.members.indexOf(m3);
+  if (obj.members.length === 1) return text2.slice(0, obj.start + 1) + text2.slice(obj.end - 1);
+  if (k === obj.members.length - 1) return text2.slice(0, obj.members[k - 1].node.end) + text2.slice(m3.node.end);
+  let start = m3.keyStart;
+  let end = m3.node.end;
+  while (clean[end] !== ",") end += 1;
+  end += 1;
+  const ls = lineStartOf(text2, start);
+  const le = lineEndOf(clean, end);
+  if (clean.slice(ls, start).trim() === "" && clean.slice(end, le).trim() === "") {
+    start = ls;
+    end = le;
+  } else while (clean[end] === " " || clean[end] === "	") end += 1;
+  return text2.slice(0, start) + text2.slice(end);
+}
 function setJsonText(text2, format, path17, value) {
   const doc = scanJson(text2, format);
   const unit = indentUnit(doc.root, doc.clean);
-  if (doc.root === null) return render(nest(path17, value), unit, "") + "\n";
+  if (doc.root === null) return value === void 0 ? text2 : render(nest(path17, value), unit, "") + "\n";
   let node = doc.root;
   let depth = 0;
+  let owner;
+  let hitMember;
   while (depth < path17.length && node.kind === "object") {
     const hit = node.members.find((m3) => m3.key === path17[depth]);
     if (hit === void 0) break;
+    owner = node;
+    hitMember = hit;
     node = hit.node;
     depth += 1;
   }
+  if (value === void 0) return depth === path17.length && owner !== void 0 && hitMember !== void 0 ? dropJsonMember(text2, doc.clean, owner, hitMember) : text2;
   if (depth === path17.length) {
     return text2.slice(0, node.start) + render(value, unit, lineIndent(doc.clean, node.start)) + text2.slice(node.end);
   }
@@ -8364,13 +8357,19 @@ function scanPi(piAgentDir, agentHome, out2) {
   });
   dataDir(join8(agentHome, V1_DATA_DIR_NAME), V1_REASON.dataDir, out2);
 }
-function scanOpencode(agentHome, out2) {
+function opencodeBareLoadsV1(cacheDir) {
+  const doc = readJson(join8(cacheDir, OPENCODE_CACHE_PACKAGES_DIR, OPENCODE_NPM_LATEST, PI_NODE_MODULES_DIR, SERVER_KEY, PI_PACKAGE_JSON_FILE));
+  const major = Number.parseInt(isObj(doc) && typeof doc.version === "string" ? doc.version : "", 10);
+  return major < PI_CURRENT_MAJOR;
+}
+function scanOpencode(agentHome, cacheDir, out2) {
   for (const name of OPENCODE_CONFIG_FILES) {
     const file = join8(agentHome, name);
     const doc = readJson(file);
     if (!isObj(doc) || !Array.isArray(doc[OPENCODE_PLUGIN_KEY])) continue;
+    let bareV1;
     doc[OPENCODE_PLUGIN_KEY].forEach((spec, i2) => {
-      if (spec === V1_OPENCODE_PLUGIN_SPEC) out2.push(finding(file, keyPath(OPENCODE_PLUGIN_KEY, i2), V1_REASON.opencodePlugin));
+      if (spec === V1_OPENCODE_PLUGIN_SPEC && (bareV1 ??= opencodeBareLoadsV1(cacheDir))) out2.push(finding(file, keyPath(OPENCODE_PLUGIN_KEY, i2), V1_REASON.opencodePlugin));
       if (spec === OPENCODE_GIT_SPEC) out2.push(finding(file, keyPath(OPENCODE_PLUGIN_KEY, i2), V1_REASON.opencodeGit));
     });
     return;
@@ -8466,7 +8465,7 @@ function detectV1(agent, home, scope = {}) {
       break;
     // D-WIN-PIDIR-1: empty is unset
     case "opencode":
-      scanOpencode(agentHome, out2);
+      scanOpencode(agentHome, scope.opencodeCacheDir ?? opencodeCacheDirOf({}, home), out2);
       break;
     case "zcode":
       scanZcode(agentHome, out2);
@@ -8722,10 +8721,10 @@ var CODEX_PLUGIN_KEY = `${SERVER_KEY}@${SERVER_KEY}`;
 function opencodeEntrySpec(entry2) {
   return isObject(entry2) ? entry2[OPENCODE_PACKAGE_FIELD] : Array.isArray(entry2) ? entry2[0] : entry2;
 }
-function isNativeOpencodeEntry(entry2, key) {
+function isNativeOpencodeEntry(entry2, key, bareV1) {
   const spec = opencodeEntrySpec(entry2);
   if (typeof spec !== "string") return false;
-  return spec.startsWith(OPENCODE_NPM_SPEC_PREFIX) || key === OPENCODE_PLUGINS_KEY && spec === SERVER_KEY;
+  return spec.startsWith(OPENCODE_NPM_SPEC_PREFIX) || spec === SERVER_KEY && (key === OPENCODE_PLUGINS_KEY || !bareV1);
 }
 function stringLiterals(src) {
   const out2 = [];
@@ -9148,6 +9147,8 @@ function hookInstallFor(ctx, row, command) {
       key: ["plugin"],
       worktree: ctx.cwd ?? process.cwd(),
       // D-R54-OC-PLUGINS-DIR-1: <project>/.opencode/plugins
+      cache: opencodeCacheDirOf(ctx.env, ctx.home),
+      // D-1494-OC119-BARE-NATIVE-1: what the bare 1.19 entry loads
       entry: ctx.pkgDir
     };
   }
@@ -9734,6 +9735,7 @@ function pluginTrustEntries(hooks, doc) {
 }
 var CODEX_PLUGIN_ID = `${SERVER_KEY}@${SERVER_KEY}`;
 var CODEX_UNTRUSTED_FIX = "run: context-mode setup";
+var CODEX_MODIFIED_STEP = 'Codex asks to approve plugin hooks again after each plugin update: type /hooks in Codex or restart Codex and pick "Trust all and continue", or ';
 function untrustedPluginHooksDetail(hooks) {
   const bad = hooks.filter((h2) => !h2.trusted);
   if (!bad.length) return void 0;
@@ -9741,7 +9743,7 @@ function untrustedPluginHooksDetail(hooks) {
   for (const h2 of bad) counts.set(h2.status, (counts.get(h2.status) ?? 0) + 1);
   const words2 = [...counts].sort((a2, b3) => b3[1] - a2[1] || (a2[0] < b3[0] ? -1 : 1));
   const state = words2.length === 1 ? words2[0][0] : `${words2.map(([w]) => w).join(" or ")} (${words2.map(([w, n3]) => `${n3} ${w}`).join(", ")})`;
-  return `codex lists ${bad.length} of ${hooks.length} context-mode plugin hooks ${state}, so they do not run; ${CODEX_UNTRUSTED_FIX}`;
+  return `codex lists ${bad.length} of ${hooks.length} context-mode plugin hooks ${state}, so they do not run; ${counts.has("modified") ? CODEX_MODIFIED_STEP : ""}${CODEX_UNTRUSTED_FIX}`;
 }
 
 // src/setup/print.ts
@@ -9952,6 +9954,7 @@ function listCopilotHooks(env, file, cwd) {
 
 // src/setup/engine.ts
 import { spawn as spawn5, spawnSync as spawnSync4 } from "node:child_process";
+import { createHash as createHash2 } from "node:crypto";
 import { closeSync as closeSync3, existsSync as existsSync19, mkdirSync as mkdirSync5, mkdtempSync, openSync as openSync3, readFileSync as readFileSync15, readSync as readSync3, readdirSync as readdirSync6, realpathSync as realpathSync10, rmSync as rmSync2, statSync as statSync4, writeFileSync as writeFileSync3 } from "node:fs";
 import { tmpdir as tmpdir2 } from "node:os";
 import path14 from "node:path";
@@ -10218,7 +10221,7 @@ function planJsonKeys(row, edits, file, format, want) {
   if (prior) {
     prior.after = res.text;
     prior.changes.push(...changes);
-  } else edits.push({ file, before: text2, after: res.text, changes });
+  } else edits.push({ file, before: text2, after: res.text, changes, format });
 }
 function planCodexTrust(row, edits, hooksFile, file, command, env) {
   const hooksText = edits.find((e) => e.file === hooksFile)?.after ?? readOr(hooksFile);
@@ -10239,10 +10242,10 @@ function planCodexTrust(row, edits, hooksFile, file, command, env) {
   if (prior) {
     prior.after = res.text;
     prior.changes.push(...changes);
-  } else edits.push({ file, before: text2, after: res.text, changes });
+  } else edits.push({ file, before: text2, after: res.text, changes, format: "toml" });
 }
-function isNativeSpec(e) {
-  return isNativeOpencodeEntry(e, OPENCODE_PLUGIN_KEY);
+function isNativeSpec(e, bareV1) {
+  return isNativeOpencodeEntry(e, OPENCODE_PLUGIN_KEY, bareV1);
 }
 function isStaleOwnPlugin(e, entry2) {
   if (typeof e !== "string" || e === entry2 || !path14.isAbsolute(e)) return false;
@@ -10253,15 +10256,15 @@ function isStaleOwnPlugin(e, entry2) {
   if (n3 >= 3 && seg[n3 - 1] === "plugin.js" && seg[n3 - 2] === "opencode" && seg[n3 - 3] === "context-mode") return true;
   return n3 >= 2 && seg[n3 - 1] === "context-mode" && seg[n3 - 2] === "node_modules";
 }
-function wantedPluginList(list2, entry2, nativeElsewhere = false) {
-  const native = nativeElsewhere || list2.some(isNativeSpec);
+function wantedPluginList(list2, entry2, nativeElsewhere, bareV1) {
+  const native = nativeElsewhere || list2.some((e) => isNativeSpec(e, bareV1));
   const kept = list2.filter((e) => !(native && e === entry2) && !isStaleOwnPlugin(e, entry2));
   return native || kept.includes(entry2) ? kept : [...kept, entry2];
 }
-function nativePluginsKey(doc, file) {
+function nativePluginsKey(doc, file, bareV1) {
   const native = (d) => isObj5(d) && [OPENCODE_PLUGINS_KEY, OPENCODE_PLUGIN_KEY].some((k) => {
     const v = d[k];
-    return Array.isArray(v) && v.some((e) => isNativeOpencodeEntry(e, k));
+    return Array.isArray(v) && v.some((e) => isNativeOpencodeEntry(e, k, bareV1));
   });
   if (native(doc)) return true;
   if (opencodeDirPlugin([path14.dirname(file)]) !== void 0) return true;
@@ -10296,7 +10299,7 @@ function pluginListIssue(h2) {
   const cur = isObj5(doc) ? doc[h2.key[0]] : void 0;
   const list2 = Array.isArray(cur) ? cur : [];
   const listed = list2.includes(h2.entry);
-  if (listed && nativePluginsKey(doc, h2.file)) return `${h2.file}: context-mode loads twice (native entry and ${h2.entry}), every hook fires twice; run: context-mode setup`;
+  if (listed && nativePluginsKey(doc, h2.file, opencodeBareLoadsV1(h2.cache))) return `${h2.file}: context-mode loads twice (native entry and ${h2.entry}), every hook fires twice; run: context-mode setup`;
   const proj = listed ? projectPluginFile(h2) : void 0;
   if (proj !== void 0) return `${proj}: context-mode loads twice in this project (this file and ${h2.entry} in ${h2.file}), every hook fires twice; remove ${proj}, the ${h2.file} entry loads the hooks in every project`;
   const stale = list2.find((e) => isStaleOwnPlugin(e, h2.entry));
@@ -10325,7 +10328,8 @@ function planHookInstall(row, edits, env) {
     planJsonKeys(row, edits, h2.file, fileFormat(row, h2.file), (doc) => {
       const cur = doc[h2.key[0]];
       const list2 = Array.isArray(cur) ? cur : [];
-      const want = wantedPluginList(list2, h2.entry, nativePluginsKey(doc, h2.file));
+      const bareV1 = opencodeBareLoadsV1(h2.cache);
+      const want = wantedPluginList(list2, h2.entry, nativePluginsKey(doc, h2.file, bareV1), bareV1);
       if (cur === void 0 && want.length === 0) return [];
       return [[h2.key, want.length === list2.length && want.every((e, i2) => e === list2[i2]) ? list2 : want]];
     });
@@ -10361,7 +10365,7 @@ function planRow(row, listed, stale, env, disabled = false) {
       if (e instanceof CtxError) throw new Error(parseFail(row, c3.file, e));
       throw e;
     }
-    if (res.edits.length) edits.push({ file: c3.file, before, after: res.text, changes: res.edits.map((e) => ({ file: c3.file, ...e })) });
+    if (res.edits.length) edits.push({ file: c3.file, before, after: res.text, changes: res.edits.map((e) => ({ file: c3.file, ...e })), format: c3.format });
   }
   for (const hf of row.hookFiles) {
     const e = planHookFile(row, hf);
@@ -10485,17 +10489,26 @@ function extensionListAnswered(out2) {
     return l === GEMINI_NO_EXTENSIONS || l.length > 0 && !l.startsWith(" ") && l.includes(" (") && l.endsWith(")");
   });
 }
-var GEMINI_INSTALL_META = ".gemini-extension-install.json";
-function linkedExtension(row, ctx) {
-  const file = path14.join(geminiDirOf(ctx.env, ctx.home), "extensions", SERVER_KEY, GEMINI_INSTALL_META);
+function extensionRecord(id, env, home) {
+  const at = (root, meta, manifest) => {
+    const dir = path14.join(root, "extensions", SERVER_KEY);
+    return { dir, file: path14.join(dir, meta), manifest };
+  };
+  if (id === "gemini") return at(geminiDirOf(env, home), ".gemini-extension-install.json");
+  return id === "qwen" ? at(qwenUserDir(env, home), ".qwen-extension-install.json", "qwen-extension.json") : void 0;
+}
+function linksHere(rec, pkgDir) {
   let doc;
   try {
-    doc = JSON.parse(readOr(file) ?? "");
+    doc = JSON.parse(readOr(rec.file) ?? "");
   } catch {
-    doc = void 0;
+    return false;
   }
-  const linked = isObj5(doc) && doc.type === "link" && typeof doc.source === "string" && path14.resolve(doc.source) === path14.resolve(ctx.pkgDir);
-  if (!linked) return { name: "hook-registered", ok: false, detail: `${file} does not link ${ctx.pkgDir}; run: ${NATIVE_INSTALL.gemini[0]}` };
+  return isObj5(doc) && doc.type === "link" && typeof doc.source === "string" && path14.resolve(doc.source) === path14.resolve(pkgDir) && (rec.manifest === void 0 || existsSync19(path14.join(pkgDir, rec.manifest)));
+}
+function linkedExtension(row, ctx) {
+  const rec = extensionRecord(row.id, ctx.env, ctx.home);
+  if (!rec || !linksHere(rec, ctx.pkgDir)) return { name: "hook-registered", ok: false, detail: `${rec?.file ?? row.id} does not link ${ctx.pkgDir}; run: ${NATIVE_INSTALL[row.id]?.[0]}` };
   const n3 = row.nativePlugin;
   return n3 ? diskHookCheck(row, n3, ctx.pkgDir) : { name: "hook-registered", ok: true };
 }
@@ -10514,6 +10527,10 @@ function listState(row, ctx) {
     if (row.id === "pi") {
       const file = piInstalledIn(env, ctx.home, ctx.pkgDir, process.cwd());
       return { check: file ? { name: "list", ok: true, warn: true, detail: `${late}; context-mode checked the packages[] entry in ${file} on disk` } : { name: "list", ok: false, detail: `${late}, and ${piUserSettings(env, ctx.home)} does not list context-mode; run it in a terminal` }, status: void 0 };
+    }
+    const rec = row.id === "qwen" ? extensionRecord(row.id, env, ctx.home) : void 0;
+    if (rec) {
+      return linksHere(rec, ctx.pkgDir) ? { check: { name: "list", ok: true, warn: true, detail: `${late}; context-mode checked the link in ${rec.file} on disk` }, status: void 0, noList: true } : { check: { name: "list", ok: false, detail: `${late}, and ${rec.file} does not link ${ctx.pkgDir}; run it in a terminal` }, status: void 0 };
     }
     return { check: { name: "list", ok: false, detail: `${late}; run it in a terminal` }, status: void 0 };
   }
@@ -10933,14 +10950,14 @@ function diskHookCheck(row, n3, dir) {
   const name = "hook-registered";
   const file = path14.join(dir, n3.hooksVia);
   const text2 = readOr(file);
-  if (text2 === void 0) return { name, ok: false, detail: `${file} is missing; run: ${NATIVE_INSTALL.gemini[0]}` };
+  if (text2 === void 0) return { name, ok: false, detail: `${file} is missing; run: ${NATIVE_INSTALL[row.id]?.[0]}` };
   let doc;
   try {
     doc = JSON.parse(text2);
   } catch {
-    return { name, ok: false, detail: `${file} is not valid JSON; run: ${NATIVE_INSTALL.gemini[0]}` };
+    return { name, ok: false, detail: `${file} is not valid JSON; run: ${NATIVE_INSTALL[row.id]?.[0]}` };
   }
-  return holdsOwn(doc, row.id) ? { name, ok: true } : { name, ok: false, detail: `${file} holds no ${AGENT_FLAG} ${row.id} hook; run: ${NATIVE_INSTALL.gemini[0]}` };
+  return holdsOwn(doc, row.id) ? { name, ok: true } : { name, ok: false, detail: `${file} holds no ${AGENT_FLAG} ${row.id} hook; run: ${NATIVE_INSTALL[row.id]?.[0]}` };
 }
 var EXT_BUNDLE_DIR = ["plugins", "claude-code"];
 function diskRow(row, n3, dir) {
@@ -10953,7 +10970,7 @@ function diskRow(row, n3, dir) {
     ...row.hookCommand ? { hookCommand: [row.hookRunCommand[0], bundle(HOOK_BUNDLE), AGENT_FLAG, row.id] } : {}
   };
 }
-function nativeState(row, env, home) {
+function nativeState(row, env, home, pkgDir) {
   const none = { state: void 0, workspaceOff: false };
   const n3 = row.nativePlugin;
   if (!n3 || !hostBin(n3.bin, env).file) return none;
@@ -10964,6 +10981,8 @@ function nativeState(row, env, home) {
     return { ...none, stopped: `${cmd} stopped before it finished (${why}); it names ${n3.plugin}, run ${cmd} in a terminal` };
   }
   if (r2.error?.code === "ETIMEDOUT") {
+    const rec = n3.format === "extension" ? extensionRecord(row.id, env, home) : void 0;
+    if (rec && (!existsSync19(rec.dir) || linksHere(rec, pkgDir))) return none;
     return { ...none, stopped: `${[n3.bin, ...n3.args].join(" ")} did not answer in ${VERIFY_TIMEOUT_MS / 1e3} s (${r2.signal ?? "timeout"}); run it in a terminal` };
   }
   if (n3.format === "extension") {
@@ -10995,7 +11014,7 @@ function nativeRow(row, n3) {
 }
 async function nativeResult(row, ctx, apply2) {
   const n3 = row.nativePlugin;
-  const { state, workspaceOff, hookGate, stopped, disk } = nativeState(row, ctx.env, ctx.home);
+  const { state, workspaceOff, hookGate, stopped, disk } = nativeState(row, ctx.env, ctx.home, ctx.pkgDir);
   const bin = n3 ? hostBin(n3.bin, ctx.env).file : void 0;
   if (stopped) return { id: row.id, status: "FAIL", v1: [], changes: [], checks: [], bin, reason: stopped };
   if (n3?.format === "codex-json" && !bin && codexPluginHomeOf(ctx.pkgDir) !== null) return codexCacheResult(row, ctx, apply2);
@@ -11066,7 +11085,7 @@ function codexCacheEdits(row, found) {
       const res = editHostConfigText(row.id, c3.file, text2, c3.format, [[c3.key, void 0]]);
       const run = isObj5(cur) ? [cur.command, ...Array.isArray(cur.args) ? cur.args : []].filter((x2) => typeof x2 === "string").join(" ") : "";
       found.push(`${c3.file}: [${c3.key.join(".")}] runs ${run}`);
-      if (res.edits.length) edits.push({ file: c3.file, before: text2, after: res.text, changes: res.edits.map((e) => ({ file: c3.file, ...e })) });
+      if (res.edits.length) edits.push({ file: c3.file, before: text2, after: res.text, changes: res.edits.map((e) => ({ file: c3.file, ...e })), format: c3.format });
     }
   }
   const h2 = row.hookInstall;
@@ -11115,8 +11134,7 @@ async function codexCacheResult(row, ctx, apply2) {
       for (const e of edits) {
         assertWritable(row, e.file);
         const raw = readRaw(e.file);
-        apply2.run.record({ agent: row.id, file: e.file, existed: raw !== void 0 }, raw);
-        atomicWrite(e.file, raw === void 0 ? e.after : withLayout(e.after, hostLayout(raw)));
+        apply2.run.write(row.id, e.file, raw, raw === void 0 ? e.after : withLayout(e.after, hostLayout(raw)), e);
       }
     } catch (e) {
       apply2.run.rollback(row.id, ctx.env);
@@ -11140,8 +11158,7 @@ function trustPluginHooks(row, ctx, apply2, hooks) {
   if (!apply2.dryRun) {
     assertWritable(row, file);
     const raw = readRaw(file);
-    apply2.run.record({ agent: row.id, file, existed: raw !== void 0 }, raw);
-    atomicWrite(file, raw === void 0 ? edit.text : withLayout(edit.text, hostLayout(raw)));
+    apply2.run.write(row.id, file, raw, raw === void 0 ? edit.text : withLayout(edit.text, hostLayout(raw)), { format: "toml", changes: edit.edits });
   }
   return edit.edits.map((e) => ({ file, ...e }));
 }
@@ -11216,8 +11233,7 @@ async function enableCopilotHooks(row, ctx, run) {
   assertWritable(row, settings2);
   makeCopilotDirs([settings2], ctx);
   const raw = readRaw(settings2);
-  run.record({ agent: row.id, file: settings2, existed: raw !== void 0 }, raw);
-  atomicWrite(settings2, raw === void 0 ? edit.text : withLayout(edit.text, hostLayout(raw)));
+  run.write(row.id, settings2, raw, raw === void 0 ? edit.text : withLayout(edit.text, hostLayout(raw)), { format: "jsonc", changes: edit.edits });
   return edit.edits.map((e) => ({ file: settings2, ...e }));
 }
 var isObjSetup = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -11268,6 +11284,13 @@ var Run = class {
     this.manifest.entries.push(e);
     this.save();
   }
+  /** Back up `raw`, then write `text`. For a key editor edit (`format` set) the entry also keeps a digest of `text` and the
+   *  keys it set: --remove then tells a file nobody changed since setup from one the host or the user edited (D-OC2-REMOVE-1). */
+  write(agent, file, raw, text2, edit) {
+    const keys = edit.format === void 0 ? void 0 : edit.changes.map((c3) => ({ path: String(c3.path), before: c3.before, after: c3.after }));
+    this.record({ agent, file, existed: raw !== void 0, ...keys ? { wrote: digest(text2), format: edit.format, keys } : {} }, raw);
+    atomicWrite(file, text2);
+  }
   /** Returns the host undo commands that did not finish (#1476 D-1476-PI-UNDO-1). */
   rollback(agent, env) {
     if (!this.manifest) return [];
@@ -11286,10 +11309,103 @@ function undo(dir, entries, env) {
       continue;
     }
     if (!e.file) continue;
-    if (e.existed && e.backup) atomicWrite(e.file, readFileSync15(path14.join(dir, e.backup), "utf8"));
+    const base = e.existed && e.backup ? readFileSync15(path14.join(dir, e.backup), "utf8") : void 0;
+    const now = e.keys !== void 0 ? readRaw(e.file) : void 0;
+    if (now !== void 0 && digest(now) !== e.wrote) {
+      undoKeys(e, now, base);
+      continue;
+    }
+    if (base !== void 0) atomicWrite(e.file, base);
     else unlinkWithRetry(e.file);
   }
   return left;
+}
+var digest = (text2) => createHash2("sha256").update(text2).digest("hex");
+function undoKeys(e, now, base) {
+  const file = e.file, format = e.format, text2 = hostText(now);
+  let res;
+  try {
+    const doc = parseHostConfig(e.agent, file, text2, format);
+    const was = base === void 0 ? {} : parseHostConfig(e.agent, file, hostText(base), format);
+    res = editHostConfigText(e.agent, file, text2, format, keyUndos(doc, was, e.keys));
+    if (base === void 0 && isEmptyDoc(parseHostConfig(e.agent, file, res.text, format))) {
+      unlinkWithRetry(file);
+      return;
+    }
+  } catch {
+    return;
+  }
+  if (!res.edits.length) return;
+  const extra = format === "toml" ? endNewlines(res.text) - Math.max(1, endNewlines(hostText(base ?? ""))) : 0;
+  atomicWrite(file, withLayout(extra > 0 ? res.text.slice(0, -extra) : res.text, hostLayout(now)));
+}
+function endNewlines(text2) {
+  let n3 = 0;
+  while (n3 < text2.length && text2[text2.length - 1 - n3] === "\n") n3 += 1;
+  return n3;
+}
+var isEmptyDoc = (v) => isObj5(v) && Object.keys(v).length === 0;
+function undoValue(cur, k) {
+  if (same(cur, k.after)) return k.before;
+  if (isObj5(cur) && isObj5(k.after) && isObj5(k.before)) {
+    const out2 = { ...cur };
+    for (const [m3, after] of Object.entries(k.after)) {
+      if (same(k.before[m3], after) || !(m3 in out2)) continue;
+      const next = undoValue(out2[m3], { path: m3, before: k.before[m3], after });
+      if (next === void 0) delete out2[m3];
+      else out2[m3] = next;
+    }
+    return out2;
+  }
+  if (!Array.isArray(cur) || !Array.isArray(k.after)) return cur;
+  const had = Array.isArray(k.before) ? k.before : [];
+  const added = k.after.filter((x2) => !had.some((b3) => same(b3, x2)));
+  const keep = cur.filter((x2) => !added.some((a2) => same(a2, x2)));
+  return keep.length === 0 && k.before === void 0 ? void 0 : keep;
+}
+function keyUndos(doc, was, keys) {
+  const out2 = [];
+  const after = structuredClone(doc);
+  const walk = (node, at) => {
+    if (!isObj5(node)) return;
+    for (const [k, v] of Object.entries(node)) {
+      const key = [...at, k], joined = key.join(".");
+      const own3 = keys.find((x2) => x2.path === joined);
+      if (own3 === void 0) {
+        if (keys.some((x2) => x2.path.startsWith(joined + "."))) walk(v, key);
+        continue;
+      }
+      const next = undoValue(v, own3);
+      if (same(next, v)) continue;
+      out2.push([key, next]);
+      setAt(after, key, next);
+    }
+  };
+  walk(doc, []);
+  for (const [key, next] of [...out2]) {
+    if (next !== void 0) continue;
+    for (let n3 = key.length - 1; n3 > 0; n3--) {
+      const parent = key.slice(0, n3);
+      if (!isEmptyDoc(valueAt(after, parent)) || valueAt(was, parent) !== void 0) break;
+      out2.push([parent, void 0]);
+      setAt(after, parent, void 0);
+    }
+  }
+  return out2;
+}
+function valueAt(doc, key) {
+  let cur = doc;
+  for (const k of key) {
+    if (!isObj5(cur)) return void 0;
+    cur = cur[k];
+  }
+  return cur;
+}
+function setAt(doc, key, value) {
+  const parent = valueAt(doc, key.slice(0, -1));
+  if (!isObj5(parent)) return;
+  if (value === void 0) delete parent[key[key.length - 1]];
+  else parent[key[key.length - 1]] = value;
 }
 function copilotDirs(ctx) {
   const own3 = copilotDirOf(ctx.env, ctx.home);
@@ -11426,7 +11542,7 @@ async function setupRow(row, ctx, run, dryRun, list2 = () => listState(row, ctx)
     return { ...res, status: "FAIL", reason: e.message };
   }
   const configEdited = (file) => plan.edits.some((e) => e.file === file && e.changes.some((c3) => !isTrust(row, c3)));
-  res.v1 = detectV1(row.id, ctx.home, { claudeDir: claudeDirOf(ctx.env, ctx.home), codexDir: codexDirOf(ctx.env, ctx.home), geminiDir: geminiDirOf(ctx.env, ctx.home), copilotDir: copilotDirOf(ctx.env, ctx.home), kiroDir: kiroDirOf(ctx.env, ctx.home), opencodeDir: opencodeDirOf(ctx.env, ctx.home) }).filter((f2) => !(row.config && f2.file === row.config.file && !configEdited(f2.file)));
+  res.v1 = detectV1(row.id, ctx.home, { claudeDir: claudeDirOf(ctx.env, ctx.home), codexDir: codexDirOf(ctx.env, ctx.home), geminiDir: geminiDirOf(ctx.env, ctx.home), copilotDir: copilotDirOf(ctx.env, ctx.home), kiroDir: kiroDirOf(ctx.env, ctx.home), opencodeDir: opencodeDirOf(ctx.env, ctx.home), opencodeCacheDir: opencodeCacheDirOf(ctx.env, ctx.home) }).filter((f2) => !(row.config && f2.file === row.config.file && !configEdited(f2.file)));
   res.changes = [...plan.edits.flatMap((e) => e.changes), ...[...plan.cli, ...plan.refresh].map((args) => ({ command: [row.cli.bin, ...args] }))];
   if (dryRun) return res;
   try {
@@ -11434,8 +11550,7 @@ async function setupRow(row, ctx, run, dryRun, list2 = () => listState(row, ctx)
     for (const e of plan.edits) {
       assertWritable(row, e.file);
       const raw = readRaw(e.file);
-      run.record({ agent: row.id, file: e.file, existed: raw !== void 0 }, raw);
-      atomicWrite(e.file, e.plain || raw === void 0 ? e.after : withLayout(e.after, hostLayout(raw)));
+      run.write(row.id, e.file, raw, e.plain || raw === void 0 ? e.after : withLayout(e.after, hostLayout(raw)), e);
     }
     for (const args of plan.cli) {
       const r2 = runBin(row.cli.bin, args, ctx.env, row.cli.input ?? "", INSTALL_TIMEOUT_MS);
@@ -11709,7 +11824,7 @@ function redact(text2, ctx) {
 }
 function fingerprint(command, agents, ctx) {
   const key = agents.filter((a2) => a2.status === "FAIL").map((a2) => `${a2.id}:${redact(a2.reason ?? "", ctx).replace(/[0-9]+/g, "N")}`).sort().join("\n");
-  return createHash2("sha256").update(`${command}
+  return createHash3("sha256").update(`${command}
 ${key}`).digest("hex").slice(0, 12);
 }
 function buildIssueReport(command, res, ui) {

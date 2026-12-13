@@ -141,7 +141,8 @@ jobs:
       # D-OMP-CI-1: the [M7] OMP e2e cases (T44-T50) against the built release-out/omp entry, on every OS.
       - run: node --test --test-name-pattern "/omp-" e2e/cases/GP2-prompt-surface.e2e.mjs e2e/cases/GP3-hooks.e2e.mjs e2e/cases/GP11-doctor-upgrade.e2e.mjs
         name: OMP e2e cases GP2, GP3, GP11 (D-OMP-CI-1)
-      - run: node --test "tests/**/*.test.mjs"
+      # D-CI-EXITCODE-1: the exit-code reporter adds one line with the exit code and signal of a test file process that ended.
+      - run: node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./tests/_lib/exit-code-reporter.mjs --test-reporter-destination=stdout "tests/**/*.test.mjs"
         name: v2 unit tests (TECH-SPEC 6.2a, DEVIATIONS D-M1-13, same as gate layer v2-unit)
       # Keyless local live cases (ADR-0012: kind "local" runs no model). They failed on a dev machine while CI never ran
       # them. Same harness the owner runs by hand: node e2e/live/run.mjs --only <ids>. T-GS6 and T-F1 are wall-time

@@ -20,11 +20,13 @@ import { finishReserved, reserveSource } from "../src/core/store/fts.ts";
 import * as fts from "../src/core/store/fts.ts";
 import * as dispatch from "../src/core/hooks/dispatch.ts";
 import { appendEvent } from "../src/core/journal/append.ts";
+import { writeOrSpool } from "../src/core/hooks/spool.ts";
 import { listLiveOwners, removeOwnerPid, writeOwnerPid } from "../src/core/store/owners.ts";
 import { cleanupProject, sweepDeadProjects } from "../src/core/store/cleanup.ts";
 import { ctxStats } from "../src/core/tools/stats.ts";
 import { ctxSearch } from "../src/core/tools/search.ts";
 import { installExitGuard } from "../src/core/lifecycle/exit.ts";
+import { checkDb } from "../src/core/ops/doctor-db.ts";
 
 describe("ADR-0002: config dir resolution", { concurrency: CONC }, () => {
   // Unit tests for src/core/project/config-dir.ts (impl/02 §4, DEVIATIONS D-M1-6).
@@ -486,7 +488,7 @@ describe("ADR-0002: schema", { concurrency: CONC }, () => {
 
   test("SCHEMA_VERSION equals the constants.ts SCHEMA_VERSION", () => {
     assert.equal(SCHEMA_VERSION, C.SCHEMA_VERSION);
-    assert.equal(SCHEMA_VERSION, 9); // D-1440-CC-SUBAGENT-1: v9 events.call_id; D-1437-STATS-ROW-1: v8 events.subagent; D-1401-UNITS-SPAN-1: v7 per-source line unit rowid span; D-PATH-LABEL-1: v6 path labels use forward slashes; D-M5-arch-2: v2 adds the cost dedup index; D-SEARCH-3: v3 chunks title + porter; D-SEARCH-4: v4 trigram; r3-ledger: v5 line_units
+    assert.equal(SCHEMA_VERSION, 10); // D-1457-LEAN-READ-2: v10 state read index; D-1440-CC-SUBAGENT-1: v9 events.call_id; D-1437-STATS-ROW-1: v8 events.subagent; D-1401-UNITS-SPAN-1: v7 per-source line unit rowid span; D-PATH-LABEL-1: v6 path labels use forward slashes; D-M5-arch-2: v2 adds the cost dedup index; D-SEARCH-3: v3 chunks title + porter; D-SEARCH-4: v4 trigram; r3-ledger: v5 line_units
   });
 
   test("v2 (D-M5-arch-2): a fresh DB has the partial unique index events(session_id, turn) WHERE kind = 'cost'", () => {
@@ -684,6 +686,53 @@ describe("ADR-0002: schema", { concurrency: CONC }, () => {
   const UNDO_V7 = "DROP INDEX idx_sources_session; ALTER TABLE sources DROP COLUMN unit_lo; ALTER TABLE sources DROP COLUMN unit_hi;";
   const UNDO_V8 = "ALTER TABLE events DROP COLUMN subagent;";
   const UNDO_V9 = "DROP INDEX idx_events_call_id; ALTER TABLE events DROP COLUMN call_id;";
+  const UNDO_V10 = "DROP INDEX idx_events_session_seq_state;";
+
+  // D-1457-LEAN-READ-2 (#1457): a version-9 store gets the state read index; every row stays the same, D8 names the
+  // step before the open (stale v9) and passes after it, and the state read uses the index with no sort step.
+  test("v10 (D-1457-LEAN-READ-2): a version-9 DB keeps every events row and gets idx_events_session_seq_state; D8 follows", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-schema-"));
+    try {
+      const key = "a".repeat(16);
+      const project = {
+        projectKey: key, projectDir: join(root, "projects", key), dbPath: join(root, "projects", key, "context.db"),
+        worktree: root, containmentRoot: root, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR",
+      };
+      mkdirSync(project.projectDir, { recursive: true });
+      const db = new DatabaseSync(project.dbPath);
+      db.exec("PRAGMA journal_mode = WAL");
+      applyMigrations(db, 0);
+      db.exec(UNDO_V10);
+      db.exec("PRAGMA user_version = 9");
+      const ins = db.prepare("INSERT INTO events(session_id, worktree, agent, kind, tool, key, path, ok, body, turn, created_at, accessed_at) VALUES ('s','w','claude-code',?,?,?,?,?,?,?,1,1)");
+      ins.run("prompt", null, null, null, null, "fix it", 1);
+      ins.run("cmd", "Bash", "Bash: npm test", null, 0, "x".repeat(9000), 1);
+      ins.run("edit", "Edit", null, "src/a.ts", 1, "", 2);
+      ins.run("cmd", "Bash", "Bash: npm test", null, 1, "ok", 2);
+      const before = db.prepare("SELECT * FROM events ORDER BY seq").all();
+      db.close();
+      const stale = await checkDb(project);
+      assert.equal(stale.row.status, "FAIL");
+      assert.equal(stale.row.detail, "stale schema (v9, expected v10)");
+      const h = await openDb(project); // the writable open runs the v10 step
+      try {
+        assert.equal(h.raw.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
+        const idx = h.raw.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_events_session_seq_state'").get();
+        assert.ok(idx?.sql.includes("(session_id, seq, kind, ok, path, turn)"), idx?.sql);
+        assert.deepEqual(h.raw.prepare("SELECT * FROM events ORDER BY seq").all(), before);
+        const plan = h.raw.prepare("EXPLAIN QUERY PLAN SELECT seq, session_id, kind, path, ok, turn FROM events WHERE session_id = ? ORDER BY seq ASC")
+          .all("s").map((r) => r.detail).join(" | ");
+        assert.ok(plan.includes("COVERING INDEX idx_events_session_seq_state") && !plan.includes("TEMP B-TREE"), plan);
+      } finally {
+        closeDb(h);
+      }
+      const now = await checkDb(project);
+      assert.equal(now.row.status, "PASS", now.row.detail);
+      assert.equal(now.schemaStale, false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   // D-1440-CC-SUBAGENT-1 (#1440): a version-8 store gets a NULL events.call_id on every row; no row is lost or changed.
   test("v9 (D-1440-CC-SUBAGENT-1): a version-8 DB keeps every events row and reads call_id NULL", () => {
@@ -691,7 +740,7 @@ describe("ADR-0002: schema", { concurrency: CONC }, () => {
     try {
       const db = freshDb(dir);
       applyMigrations(db, 0);
-      db.exec(UNDO_V9);
+      db.exec(UNDO_V10 + UNDO_V9);
       db.exec("PRAGMA user_version = 8");
       const ins = db.prepare("INSERT INTO events(session_id, worktree, agent, kind, tool, turn, sandbox_bytes, returned_bytes, created_at, accessed_at, subagent) VALUES ('s','w','claude-code','cmd','Bash',?,?,?,1,1,?)");
       for (let i = 0; i < 3; i++) ins.run(i, 1000 + i, 10 + i, i === 1 ? "general-purpose" : null);
@@ -713,7 +762,7 @@ describe("ADR-0002: schema", { concurrency: CONC }, () => {
     try {
       const db = freshDb(dir);
       applyMigrations(db, 0);
-      db.exec(UNDO_V9 + UNDO_V8);
+      db.exec(UNDO_V10 + UNDO_V9 + UNDO_V8);
       db.exec("PRAGMA user_version = 7");
       const ins = db.prepare("INSERT INTO events(session_id, worktree, agent, kind, tool, turn, sandbox_bytes, returned_bytes, created_at, accessed_at) VALUES ('s','w','claude-code','cmd','Bash',?,?,?,1,1)");
       for (let i = 0; i < 3; i++) ins.run(i, 1000 + i, 10 + i);
@@ -736,7 +785,7 @@ describe("ADR-0002: schema", { concurrency: CONC }, () => {
     try {
       const db = freshDb(dir);
       applyMigrations(db, 0);
-      db.exec(UNDO_V9 + UNDO_V8 + UNDO_V7);
+      db.exec(UNDO_V10 + UNDO_V9 + UNDO_V8 + UNDO_V7);
       db.exec("PRAGMA user_version = 6");
       const src = db.prepare("INSERT INTO sources(session_id, worktree, agent, kind, label, bytes_total, chunk_count, created_ts, created_at, accessed_ts) VALUES (?,'w','claude-code','content',?,1,1,1,'t',1)");
       src.run("a", "a1");
@@ -772,7 +821,7 @@ describe("ADR-0002: schema", { concurrency: CONC }, () => {
     try {
       const db = freshDb(dir);
       applyMigrations(db, 0);
-      db.exec(UNDO_V9 + UNDO_V8 + UNDO_V7);
+      db.exec(UNDO_V10 + UNDO_V9 + UNDO_V8 + UNDO_V7);
       db.exec("PRAGMA user_version = 5");
       const src = db.prepare("INSERT INTO sources(session_id, worktree, agent, kind, label, bytes_total, chunk_count, created_ts, created_at, accessed_ts) VALUES ('s','w','claude-code',?,?,1,1,1,'t',1)");
       src.run("path", "data\\sqlite-fts5-docs.html");
@@ -944,6 +993,52 @@ describe("ADR-0002: source reserve", { concurrency: CONC }, () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  // D-WIN-EXIT-1 (CI run 48820781929, H5 "claude-code: hook did not finish" on windows-latest): a replace hook wrote one
+  // output as 3 transactions (source row, chunks, line units), each a sync WAL fsync; a throttled runner disk took 1-2 s
+  // per fsync, so one hook passed VERIFY_TIMEOUT_MS. One output is now one transaction within PRD §4 (INDEX_WRITE_CHUNK).
+  // Counts the COMMITs of this one handle (an own exec on the instance: the describe runs its tests at once).
+  function commitsOf(db, fn) {
+    let n = 0;
+    const exec = db.raw.exec;
+    db.raw.exec = function (sql) { if (String(sql).trim() === "COMMIT") n++; return exec.call(this, sql); };
+    try { fn(); } finally { delete db.raw.exec; }
+    return n;
+  }
+
+  test("[D-WIN-EXIT-1] writeOrSpool stores one output (source row, chunks, line units) in one COMMIT", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-one-commit-"));
+    try {
+      const db = await openDb(project(root));
+      const text = Array.from({ length: 4000 }, (_, i) => "one commit line " + i).join("\n");
+      let id = null;
+      const n = commitsOf(db, () => { id = writeOrSpool(project(root), db, { t: "src", id: null, src: src(root), text, max: 4096, units: true }); });
+      assert.equal(n, 1, "one output, one COMMIT");
+      assert.ok(db.raw.prepare("SELECT COUNT(*) AS n FROM chunks WHERE source_id = ?").get(id).n > 1);
+      assert.equal(db.raw.prepare("SELECT COUNT(*) AS n FROM line_units WHERE source_id = ?").get(id).n, 4000);
+      closeDb(db);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("[D-WIN-EXIT-1] an output over INDEX_WRITE_CHUNK keeps its batched transactions; a failed one-COMMIT write leaves no row", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-one-commit-big-"));
+    try {
+      const db = await openDb(project(root));
+      const big = Array.from({ length: Math.ceil(C.INDEX_WRITE_CHUNK / 20) }, (_, i) => "batched output " + i).join("\n");
+      const n = commitsOf(db, () => { writeOrSpool(project(root), db, { t: "src", id: null, src: src(root), text: big, max: 4096, units: true }); });
+      assert.ok(n >= 3, "PRD §4: at most INDEX_WRITE_CHUNK per transaction, got " + n + " commits");
+      const before = db.raw.prepare("SELECT COUNT(*) AS n FROM sources").get().n;
+      const bad = [{ ord: 0, text: Symbol("not bindable"), bytes: 4 }];
+      assert.throws(() => writeOrSpool(project(root), db, { t: "src", id: null, src: src(root), text: "x", max: 4096, units: false }, bad));
+      assert.equal(db.raw.isTransaction, false);
+      assert.equal(db.raw.prepare("SELECT COUNT(*) AS n FROM sources").get().n, before, "the reserved row rolled back with the chunks");
+      closeDb(db);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("ADR-0002: cost row dedup", { concurrency: CONC }, () => {
@@ -982,8 +1077,8 @@ describe("ADR-0002: cost row dedup", { concurrency: CONC }, () => {
     };
   }
 
-  test("[M5] SCHEMA_VERSION is 9 after the Usage/cost dedup migration (2), the search title + porter migration (3, D-SEARCH-3), the trigram table (4, D-SEARCH-4), line units (5, r3-ledger), path labels (6, D-PATH-LABEL-1), unit spans (7, D-1401-UNITS-SPAN-1) events.subagent (8, D-1437-STATS-ROW-1) and events.call_id (9, D-1440-CC-SUBAGENT-1)", () => {
-    assert.equal(SCHEMA_VERSION, 9);
+  test("[M5] SCHEMA_VERSION is 10 after the Usage/cost dedup migration (2), the search title + porter migration (3, D-SEARCH-3), the trigram table (4, D-SEARCH-4), line units (5, r3-ledger), path labels (6, D-PATH-LABEL-1), unit spans (7, D-1401-UNITS-SPAN-1) events.subagent (8, D-1437-STATS-ROW-1), events.call_id (9, D-1440-CC-SUBAGENT-1) and the state read index (10, D-1457-LEAN-READ-2)", () => {
+    assert.equal(SCHEMA_VERSION, 10);
   });
 
   test("[M5] cost-dedup/usage-events-idempotent-per-turn: 3 step-finish events in one turn journal once", async (t) => {
@@ -1218,7 +1313,8 @@ describe("ADR-0002: retention cleanup and dead-project sweep", { concurrency: CO
 describe("ADR-0002: close and WAL checkpoint (GP8, GP9)", () => {
   // Viet report 1 (https://github.com/mksglu/context-mode/blob/274600e2ffab843e89c1dfa09b0d649e650c962f/docs/v2/review/viet/README.md, D-CKPT-LAT-1): ctx_stats and ctx_search took ~1.45 s each on Windows, all inside
   // PRAGMA wal_checkpoint(TRUNCATE) run by closeDb on a read-only handle (now PASSIVE, D-NO-TRUNCATE-1). A read-only handle writes nothing, so it has nothing to
-  // checkpoint. The server's own writer keeps its checkpoint on close (impl/02 §6.3), so committed data still reaches the main file.
+  // checkpoint. A writer keeps its checkpoint on close (impl/02 §6.3), so committed data still reaches the main file; the server's
+  // exit path skips closeDb (D-WIN-EXIT-1), and the next open replays its durable WAL.
 
 
   function ctxFor(root, key) {

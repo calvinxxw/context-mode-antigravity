@@ -227,7 +227,7 @@ var HOOK_TIMEOUT_MS = 5e3;
 var IN_PROCESS_TIMEOUT_MS = 0;
 var MS_PER_DAY = 864e5;
 var PROJECT_KEY_HEX_LEN = 16;
-var SCHEMA_VERSION = 9;
+var SCHEMA_VERSION = 10;
 var RETENTION_SIZE_CAP_BYTES = 524288e3;
 var PROJECTS_DIR_NAME = "projects";
 var DB_FILE_NAME = "context.db";
@@ -506,7 +506,7 @@ var DECISION_ANSWERS_KEY = "answers";
 var DECISION_OPTION_KEY = "option";
 var DECISION_LABEL_JOIN = " | ";
 var RELEASE_REPO_URL = "https://github.com/mksglu/context-mode.git";
-var BUNDLE_SHA = true ? "22d3ad0e3bc9c36812af79e05afa1f63b40ce97d" : void 0;
+var BUNDLE_SHA = true ? "32e8e36b2e3e3384262e65ee8710a162f15da0bf" : void 0;
 var DOCTOR_CHECK_ORDER = Object.freeze(["D1", "D2", "D3", "D4", "D5", "D5b", "D6", "D7", "D8", "D9", "D10", "D11"]);
 var DOCTOR_LABEL = Object.freeze({
   D1: "version",
@@ -612,6 +612,10 @@ function D5_NO_FIXTURE_DETAIL(agent) {
 }
 var D5B_DETAIL = "both Claude Code hooks and VS Code chat.useClaudeHooks are active for this repo";
 var D5B_FIX = "disable chat.useClaudeHooks or the Claude Code hooks block";
+function D5B_OPENCODE_DETAIL(file2, entry) {
+  return `OpenCode loads context-mode twice: the native plugin entry and ${entry} in ${file2}, so every hook fires twice`;
+}
+var D5B_OPENCODE_FIX = "run: context-mode setup (it keeps the native entry and drops the package dir entry)";
 var VSCODE_CLAUDE_HOOKS_SETTING = "chat.useClaudeHooks";
 var VSCODE_SETTINGS_FILE = "settings.json";
 var D6_UNKNOWN_DETAIL = "no clientInfo or protocolVersion on the request";
@@ -913,6 +917,7 @@ var UPGRADE_HOST_COMMAND = Object.freeze({
   zcode: "npm i -g context-mode && context-mode setup --agents zcode",
   antigravity: "agy plugin uninstall context-mode && agy plugin install https://github.com/calvinxxw/context-mode-antigravity"
 });
+var OPENCODE1_UPDATE_COMMAND = "opencode plugin context-mode --global --force";
 var PI_GIT_PACKAGE = "git:github.com/mksglu/context-mode@release";
 var OPENCODE_GIT_SPEC = "git+https://github.com/mksglu/context-mode.git#release";
 var V1_SCRIPT_NAMES = Object.freeze([
@@ -961,6 +966,8 @@ var OMP_IMPORT_INFO = (claude, mcp) => `OMP also imports context-mode from ${cla
 var REPLACE_TRIGGER_RETIRED_INFO = (where) => `${REPLACE_TRIGGER_ENV} in ${where} is no longer read: context-mode stores every tool output over ${REPLACE_TRIGGER_BYTES} B whole and ctx_search reads it back. You can remove that line from ${where}.`;
 var PI_CURRENT_MAJOR = 2;
 var V1_OPENCODE_PLUGIN_SPEC = "context-mode";
+var OPENCODE_CACHE_PACKAGES_DIR = "packages";
+var OPENCODE_CACHE_HOME_SEGS = Object.freeze([".cache"]);
 var V1_TMP_PREFIX = "context-mode-";
 var V1_TOML_SECTION_ROOT = "mcp_servers";
 var V1_HOOKS_DIR_NAME = "hooks";
@@ -978,6 +985,7 @@ var OPENCODE_CONFIG_DIR_ENV = "OPENCODE_CONFIG_DIR";
 var APPDATA_ENV = "APPDATA";
 var VSCODE_USER_DIR_SEGMENTS = Object.freeze(["Code", "User"]);
 var XDG_CONFIG_HOME_ENV = "XDG_CONFIG_HOME";
+var XDG_CACHE_HOME_ENV = "XDG_CACHE_HOME";
 var XDG_DATA_HOME_ENV = "XDG_DATA_HOME";
 var PI_CONFIG_DIR_ENV = "PI_CONFIG_DIR";
 var OMP_APP_DIR = "omp";
@@ -4072,7 +4080,8 @@ function claudeProfileEnv(env, platform = process.platform) {
   if (dir === void 0 || dir === "" || platform === "win32") return "";
   return `${CLAUDE_CONFIG_DIR_ENV}='${dir.split("'").join(`'"'"'`)}' `;
 }
-function hostUpdateCommand(agent, env, platform = process.platform) {
+function hostUpdateCommand(agent, env, platform = process.platform, hostMajor) {
+  if (agent === "opencode" && hostMajor === 1) return OPENCODE1_UPDATE_COMMAND;
   const cmd = UPGRADE_HOST_COMMAND[agent];
   if (agent !== "claude-code") return cmd;
   const profile = claudeProfileEnv(env, platform);
@@ -4084,6 +4093,11 @@ function opencodeDirOf(env, home) {
   const xdg = env[XDG_CONFIG_HOME_ENV];
   if (xdg !== void 0 && xdg !== "") return join(xdg, AGENT_HOME_DIR.opencode[AGENT_HOME_DIR.opencode.length - 1]);
   return join(home, ...AGENT_HOME_DIR.opencode);
+}
+function opencodeCacheDirOf(env, home) {
+  const name = AGENT_HOME_DIR.opencode[AGENT_HOME_DIR.opencode.length - 1];
+  const xdg = env[XDG_CACHE_HOME_ENV];
+  return xdg !== void 0 && xdg !== "" ? join(xdg, name) : join(home, ...OPENCODE_CACHE_HOME_SEGS, name);
 }
 function piAgentDirOf(env, home) {
   const dir = env[PI_AGENT_DIR_ENV];
@@ -5774,6 +5788,9 @@ var DDL_V9 = `
 ALTER TABLE events ADD COLUMN call_id TEXT;
 CREATE INDEX IF NOT EXISTS idx_events_call_id ON events(call_id) WHERE call_id IS NOT NULL;
 `;
+var DDL_V10 = `
+CREATE INDEX IF NOT EXISTS idx_events_session_seq_state ON events(session_id, seq, kind, ok, path, turn);
+`;
 var MIGRATIONS = [
   { version: 1, sql: DDL },
   { version: 2, sql: DDL_V2 },
@@ -5783,7 +5800,8 @@ var MIGRATIONS = [
   { version: 6, sql: DDL_V6 },
   { version: 7, sql: DDL_V7 },
   { version: 8, sql: DDL_V8 },
-  { version: 9, sql: DDL_V9 }
+  { version: 9, sql: DDL_V9 },
+  { version: 10, sql: DDL_V10 }
 ];
 function applyMigrations(db, fromVersion) {
   if (fromVersion === SCHEMA_VERSION2) return;
@@ -5942,6 +5960,7 @@ async function openDb(project, opts) {
   }
 }
 function withWrite(db, fn) {
+  if (db.raw.isTransaction) return fn(db);
   db.raw.exec("BEGIN IMMEDIATE");
   try {
     const result = fn(db);
@@ -6126,10 +6145,52 @@ function readSessionEvents(db, sessionId, kind) {
 }
 function readStateRows(db, sessionId) {
   if (sessionId === "") return [];
-  const oldest = db.raw.prepare("SELECT seq FROM events WHERE session_id = ? AND kind = 'prompt' ORDER BY seq DESC LIMIT 1 OFFSET ?").get(sessionId, MAX_CANDIDATES);
-  return db.raw.prepare(
-    "SELECT seq, session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, CASE WHEN kind = 'decision' OR (kind = 'prompt' AND seq >= ?) THEN body ELSE '' END AS body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at FROM events WHERE session_id = ? ORDER BY seq ASC"
-  ).all(oldest?.seq ?? 0, sessionId);
+  const all = db.raw.prepare(
+    "SELECT seq, session_id, kind, NULL AS tool, NULL AS key, path, ok, '' AS body, turn FROM events WHERE session_id = ? ORDER BY seq ASC"
+  ).all(sessionId);
+  const newest = all.at(-1);
+  if (newest === void 0) return [];
+  const keyRow = db.raw.prepare("SELECT tool, key FROM events WHERE seq = ?");
+  const textRow = db.raw.prepare("SELECT key, body FROM events WHERE seq = ?");
+  const laterOk = db.raw.prepare(
+    "SELECT seq FROM events WHERE session_id = ? AND kind IN ('cmd', 'toolerr') AND key = ? AND seq > ? AND ok = 1 LIMIT 1"
+  );
+  const prompts = all.filter((r) => r.kind === "prompt");
+  const firstText = prompts.length > MAX_CANDIDATES ? prompts[prompts.length - 1 - MAX_CANDIDATES].seq : 0;
+  const out = [];
+  const lastFail = /* @__PURE__ */ new Map();
+  for (const r of all) {
+    const failing2 = (r.kind === "cmd" || r.kind === "toolerr") && r.ok !== 1;
+    const fetch3 = r.kind === "decision" || r.kind === "prompt" && r.seq >= firstText ? textRow : r.kind === "index" || failing2 ? keyRow : null;
+    if (fetch3 === null && r.kind !== "prompt" && r.kind !== "edit") continue;
+    if (fetch3 !== null) {
+      const got = fetch3.get(r.seq);
+      if (got === void 0) continue;
+      Object.assign(r, got);
+    }
+    if (failing2 && r.key !== null) lastFail.set(r.key, r.seq);
+    out.push(r);
+  }
+  for (const [key, seq] of lastFail) {
+    const hit = laterOk.get(sessionId, key, seq);
+    const r = hit === void 0 ? void 0 : rowAt(all, hit.seq);
+    if (r === void 0) continue;
+    r.key = key;
+    out.push(r);
+  }
+  out.sort((a, b) => a.seq - b.seq);
+  if (out.at(-1) !== newest) out.push(newest);
+  return out;
+}
+function rowAt(rows, seq) {
+  let lo = 0;
+  let hi = rows.length - 1;
+  while (lo < hi) {
+    const mid = lo + hi >> 1;
+    if (rows[mid].seq < seq) lo = mid + 1;
+    else hi = mid;
+  }
+  return rows[lo]?.seq === seq ? rows[lo] : void 0;
 }
 function readEventBySeq(db, seq) {
   const row5 = db.raw.prepare("SELECT * FROM events WHERE seq = ?").get(seq);
@@ -8435,6 +8496,7 @@ WITH p AS (
   WHERE c.source_id IN (
     SELECT id FROM sources
     WHERE label = :source
+      AND (:ids IS NULL OR id IN (SELECT value FROM json_each(:ids)))
       AND (:scope <> 'session' OR session_id = :session_id)
       AND (:scope <> 'worktree' OR worktree = :worktree))
   ORDER BY (s.session_id = :session_id) DESC, (s.worktree = :worktree) DESC, c.source_id DESC, c.ord ASC
@@ -8443,9 +8505,10 @@ WITH p AS (
 SELECT p.source_id AS source_id, p.label AS label, p.ord AS ord, c.body AS body, 0 AS score
 FROM p JOIN chunks c ON c.rowid = p.rid
 ORDER BY (p.session_id = :session_id) DESC, (p.worktree = :worktree) DESC, p.source_id DESC, p.ord ASC`;
-function ftsListSource(db, source, scope, ctx, sessionId, limit, offset) {
+function ftsListSource(db, source, scope, ctx, sessionId, limit, offset, sourceIds) {
   const rows = db.raw.prepare(LIST).all({
     source,
+    ids: sourceIds === void 0 ? null : JSON.stringify(sourceIds),
     scope,
     session_id: sessionId,
     worktree: ctx.worktree,
@@ -8482,6 +8545,7 @@ WITH s AS (
   SELECT id, label, created_ts FROM sources
   WHERE created_ts > :after${TL_SCOPE}
     AND (:source IS NULL OR label = :source)
+    AND (:ids IS NULL OR id IN (SELECT value FROM json_each(:ids)))
     AND label <> :reserved
 )
 SELECT id, label, created_ts FROM s
@@ -8492,7 +8556,7 @@ SELECT source_id, body FROM chunks WHERE ord = 0 AND source_id IN (SELECT value 
 var TL_MORE = `
 SELECT EXISTS(SELECT 1 FROM events WHERE created_at > :after${TL_SCOPE} AND (:source IS NULL OR kind = :source))
     OR EXISTS(SELECT 1 FROM sources WHERE created_ts > :after${TL_SCOPE} AND (:source IS NULL OR label = :source)
-                 AND label <> :reserved) AS more`;
+                 AND (:ids IS NULL OR id IN (SELECT value FROM json_each(:ids))) AND label <> :reserved) AS more`;
 function timelineOrder(a, b) {
   if (a.ts !== b.ts) return a.ts - b.ts;
   const ca = a.seq !== null ? 0 : a.sourceId !== null ? 1 : 2;
@@ -8504,13 +8568,14 @@ function timelineOrder(a, b) {
   const pb = b.path ?? "";
   return pa < pb ? -1 : pa > pb ? 1 : 0;
 }
-function ftsQueryTimeline(db, scope, ctx, sessionId, limit, after, source, memory) {
+function ftsQueryTimeline(db, scope, ctx, sessionId, limit, after, source, memory, sourceIds) {
   const filter2 = {
     scope,
     session_id: sessionId,
     worktree: ctx.worktree,
     source: source ?? null
   };
+  const only = { ids: sourceIds === void 0 ? null : JSON.stringify(sourceIds) };
   const from = after ?? -1;
   const reserved = DECISION_SOURCE;
   const off = limit - 1;
@@ -8526,7 +8591,7 @@ function ftsQueryTimeline(db, scope, ctx, sessionId, limit, after, source, memor
       text: e.body ?? e.key ?? e.path ?? ""
     });
   }
-  const srcRows = db.raw.prepare(TL_SOURCES).all({ ...filter2, after: from, off, reserved });
+  const srcRows = db.raw.prepare(TL_SOURCES).all({ ...filter2, ...only, after: from, off, reserved });
   if (srcRows.length > 0) {
     const bodies = /* @__PURE__ */ new Map();
     const ids = JSON.stringify(srcRows.map((r) => Number(r.id)));
@@ -8550,7 +8615,7 @@ function ftsQueryTimeline(db, scope, ctx, sessionId, limit, after, source, memor
   const rows = merged.slice(0, end);
   if (rows.length === 0) return { rows, more: false };
   if (merged.length > end) return { rows, more: true };
-  const res = db.raw.prepare(TL_MORE).get({ ...filter2, after: rows[rows.length - 1].ts, reserved });
+  const res = db.raw.prepare(TL_MORE).get({ ...filter2, ...only, after: rows[rows.length - 1].ts, reserved });
   return { rows, more: Number(res.more) === 1 };
 }
 var RANK_DDL = `CREATE VIRTUAL TABLE r USING fts5(body, ${FTS_TOKENIZE}, content='')`;
@@ -9957,11 +10022,24 @@ function runOp(db, op, chunks, cur) {
     return null;
   }
   const c = chunks ?? chunkText(op.text, "text", op.max);
+  const units = op.units ? buildUnits(op.text) : [];
+  let bytes6 = 0;
+  for (const x of c) bytes6 += x.bytes;
+  for (const u of units) bytes6 += u.body.length;
+  if (bytes6 > INDEX_WRITE_CHUNK) return storeSrc(db, op, c, units, chunks === void 0, cur);
+  try {
+    return withWrite(db, () => storeSrc(db, op, c, units, chunks === void 0, cur));
+  } catch (err) {
+    cur.op = op;
+    throw err;
+  }
+}
+function storeSrc(db, op, c, units, spooled, cur) {
   let id2 = op.id;
   if (id2 === null) {
     id2 = reserveSource(db, op.src, c);
     cur.op = { ...op, id: id2 };
-  } else if (chunks === void 0) {
+  } else if (spooled) {
     const sid = id2;
     const gone = withWrite(db, (h) => {
       if (h.raw.prepare("SELECT 1 AS x FROM sources WHERE id = ?").get(sid) === void 0) return true;
@@ -9972,7 +10050,7 @@ function runOp(db, op, chunks, cur) {
   }
   try {
     insertChunks(db, id2, op.src, c);
-    if (op.units) insertUnits(db, id2, op.src.sessionId, buildUnits(op.text));
+    if (op.units) insertUnits(db, id2, op.src.sessionId, units);
   } catch (err) {
     if (isBusy(err)) throw err;
     const sid = id2;
@@ -22568,6 +22646,9 @@ function unknownSource(db, scope, ctx, given) {
   const more = rows.length > STORED_SOURCES_SHOWN ? ", ..." : "";
   return line + "\nStored sources, newest first: " + names.join(", ") + more + ". " + callText([], scope, void 0, 'sort:"timeline"') + " lists them all.";
 }
+function handleIds(pick2) {
+  return pick2 !== null && pick2.via === "handle" && pick2.id !== null ? [pick2.id] : void 0;
+}
 function named(given, pick2) {
   if (given === void 0 || pick2 === null) return { arg: given, note: null, pick: null, lost: null };
   const arg = pick2.id !== null && isLongLabel(given) ? sourceHandle(pick2.id) : given;
@@ -22595,30 +22676,32 @@ function decisionQueries(input) {
 function pageSize(input) {
   return input.source === DECISION_SOURCE ? SEARCH_PAGE_SIZE : SEARCH_REPLY_HITS;
 }
-function page(db, q, input, scope, ctx, offset, extra = 0, h9 = { n: 0, list: true }) {
+function page(db, q, input, scope, ctx, offset, extra = 0, h9 = { n: 0, list: true }, ids) {
   const size = pageSize(input) + extra;
   if (input.source === DECISION_SOURCE && q.trim() === "") {
     return ftsListSource(db, DECISION_SOURCE, scope, ctx.project, ctx.sessionId, size, offset);
   }
-  const hits = ftsQuery(db, q, scope, ctx.project, ctx.sessionId, size, offset, input.source);
+  const hits = ftsQuery(db, q, scope, ctx.project, ctx.sessionId, size, offset, input.source, ids);
   if (hits.length > 0 || input.source === void 0) return hits;
-  const any2 = offset === 0 ? hits : ftsQuery(db, q, scope, ctx.project, ctx.sessionId, 1, 0, input.source);
+  const any2 = offset === 0 ? hits : ftsQuery(db, q, scope, ctx.project, ctx.sessionId, 1, 0, input.source, ids);
   if (any2.length > 0) return hits;
   h9.n++;
   if (!h9.list) return [];
-  return ftsListSource(db, input.source, scope, ctx.project, ctx.sessionId, size, offset);
+  return ftsListSource(db, input.source, scope, ctx.project, ctx.sessionId, size, offset, ids);
 }
 var JSON_ROWS_PAGE = 5;
 var JSON_SOURCE_MAX_BYTES = 8 * 1024 * 1024;
 var JSON_SOURCE = `
 SELECT id, bytes_total FROM sources
 WHERE label = :source
+  AND (:id IS NULL OR id = :id)
   AND (:scope <> 'session' OR session_id = :session_id)
   AND (:scope <> 'worktree' OR worktree = :worktree)
 ORDER BY id DESC LIMIT 1`;
 function jsonRowsReply(db, input, scope, ctx, nm) {
   if (input.source === void 0 || input.source === DECISION_SOURCE || input.queries.length === 0) return null;
-  const src = db.raw.prepare(JSON_SOURCE).get({ source: input.source, scope, session_id: ctx.sessionId, worktree: ctx.project.worktree });
+  const id2 = handleIds(nm.pick)?.[0] ?? null;
+  const src = db.raw.prepare(JSON_SOURCE).get({ source: input.source, id: id2, scope, session_id: ctx.sessionId, worktree: ctx.project.worktree });
   if (src === void 0 || Number(src.bytes_total) > JSON_SOURCE_MAX_BYTES) return null;
   const bodies = db.raw.prepare("SELECT body FROM chunks WHERE source_id = ? ORDER BY CAST(ord AS INTEGER)").all(Number(src.id)).map((r) => r.body);
   const parsed = jsonRows(bodies.join("")) ?? jsonRows(bodies.join("\n"));
@@ -22695,15 +22778,16 @@ function relevance(db, given, scope, ctx, nm, ms, indexed) {
   const mem = ms.named || offset === 0 ? memoryChunks(ms.rows) : [];
   const count2 = (hits, n) => ms.named ? Math.min(n, hits.length) : contentIn(hits, n);
   const h9 = { n: 0, list: false };
+  const ids = handleIds(nm.pick);
   const listed = [];
   const fetched = input.queries.map((q, qi) => {
     if (ms.named) {
       const want = offset + size + 1;
-      const content2 = indexed ? ftsQuery(db, q, scope, ctx.project, ctx.sessionId, want, 0, input.source) : [];
+      const content2 = indexed ? ftsQuery(db, q, scope, ctx.project, ctx.sessionId, want, 0, input.source, ids) : [];
       return mergeMemory(content2, memoryHits(mem, q, want)).slice(offset, want);
     }
     const before = h9.n;
-    const content = page(db, q, input, scope, ctx, offset, 1, h9);
+    const content = page(db, q, input, scope, ctx, offset, 1, h9, ids);
     if (h9.n > before) listed.push(qi);
     return mem.length === 0 ? content : mergeMemory(content, memoryHits(mem, q, MEMORY_HITS));
   });
@@ -22712,7 +22796,7 @@ function relevance(db, given, scope, ctx, nm, ms, indexed) {
     if (ordered !== null) return ordered;
   }
   for (const qi of listed) {
-    const content = ftsListSource(db, input.source, scope, ctx.project, ctx.sessionId, size + 1, offset);
+    const content = ftsListSource(db, input.source, scope, ctx.project, ctx.sessionId, size + 1, offset, ids);
     fetched[qi] = mem.length === 0 ? content : mergeMemory(content, memoryHits(mem, input.queries[qi], MEMORY_HITS));
   }
   const take = fetched.map((h) => replyHits(h, size));
@@ -22811,7 +22895,7 @@ function timelineLine(r) {
   return "[" + new Date(r.ts).toISOString() + "] " + shownLabel(r.label, r.sourceId) + seq + " " + first;
 }
 function timeline(db, input, scope, ctx, nm, ms) {
-  const page2 = ftsQueryTimeline(db, scope, ctx.project, ctx.sessionId, SEARCH_PAGE_SIZE, input.after ?? null, input.source, ms.rows);
+  const page2 = ftsQueryTimeline(db, scope, ctx.project, ctx.sessionId, SEARCH_PAGE_SIZE, input.after ?? null, input.source, ms.rows, handleIds(nm.pick));
   if (page2.rows.length === 0) return zeroHits(db, scope, ctx, input.source, ms, nm, input.queries);
   const moreLine3 = (ts) => "more: " + callText(input.queries, scope, nm.arg, 'sort:"timeline", after:' + ts);
   const reserve = bytes3(moreLine3(page2.rows[page2.rows.length - 1].ts)) + 1;
@@ -25513,18 +25597,39 @@ function nest(path8, value) {
   for (let k = path8.length - 1; k >= 0; k -= 1) out = { [path8[k]]: out };
   return out;
 }
+function dropJsonMember(text, clean, obj, m) {
+  const k = obj.members.indexOf(m);
+  if (obj.members.length === 1) return text.slice(0, obj.start + 1) + text.slice(obj.end - 1);
+  if (k === obj.members.length - 1) return text.slice(0, obj.members[k - 1].node.end) + text.slice(m.node.end);
+  let start = m.keyStart;
+  let end = m.node.end;
+  while (clean[end] !== ",") end += 1;
+  end += 1;
+  const ls = lineStartOf(text, start);
+  const le = lineEndOf(clean, end);
+  if (clean.slice(ls, start).trim() === "" && clean.slice(end, le).trim() === "") {
+    start = ls;
+    end = le;
+  } else while (clean[end] === " " || clean[end] === "	") end += 1;
+  return text.slice(0, start) + text.slice(end);
+}
 function setJsonText(text, format, path8, value) {
   const doc = scanJson(text, format);
   const unit = indentUnit(doc.root, doc.clean);
-  if (doc.root === null) return render(nest(path8, value), unit, "") + "\n";
+  if (doc.root === null) return value === void 0 ? text : render(nest(path8, value), unit, "") + "\n";
   let node = doc.root;
   let depth = 0;
+  let owner;
+  let hitMember;
   while (depth < path8.length && node.kind === "object") {
     const hit = node.members.find((m) => m.key === path8[depth]);
     if (hit === void 0) break;
+    owner = node;
+    hitMember = hit;
     node = hit.node;
     depth += 1;
   }
+  if (value === void 0) return depth === path8.length && owner !== void 0 && hitMember !== void 0 ? dropJsonMember(text, doc.clean, owner, hitMember) : text;
   if (depth === path8.length) {
     return text.slice(0, node.start) + render(value, unit, lineIndent(doc.clean, node.start)) + text.slice(node.end);
   }
@@ -25940,13 +26045,19 @@ function scanPi(piAgentDir, agentHome, out) {
   });
   dataDir(join14(agentHome, V1_DATA_DIR_NAME), V1_REASON.dataDir, out);
 }
-function scanOpencode(agentHome, out) {
+function opencodeBareLoadsV1(cacheDir) {
+  const doc = readJson(join14(cacheDir, OPENCODE_CACHE_PACKAGES_DIR, OPENCODE_NPM_LATEST, PI_NODE_MODULES_DIR, SERVER_KEY, PI_PACKAGE_JSON_FILE));
+  const major = Number.parseInt(isObj(doc) && typeof doc.version === "string" ? doc.version : "", 10);
+  return major < PI_CURRENT_MAJOR;
+}
+function scanOpencode(agentHome, cacheDir, out) {
   for (const name of OPENCODE_CONFIG_FILES) {
     const file2 = join14(agentHome, name);
     const doc = readJson(file2);
     if (!isObj(doc) || !Array.isArray(doc[OPENCODE_PLUGIN_KEY])) continue;
+    let bareV1;
     doc[OPENCODE_PLUGIN_KEY].forEach((spec, i) => {
-      if (spec === V1_OPENCODE_PLUGIN_SPEC) out.push(finding(file2, keyPath(OPENCODE_PLUGIN_KEY, i), V1_REASON.opencodePlugin));
+      if (spec === V1_OPENCODE_PLUGIN_SPEC && (bareV1 ??= opencodeBareLoadsV1(cacheDir))) out.push(finding(file2, keyPath(OPENCODE_PLUGIN_KEY, i), V1_REASON.opencodePlugin));
       if (spec === OPENCODE_GIT_SPEC) out.push(finding(file2, keyPath(OPENCODE_PLUGIN_KEY, i), V1_REASON.opencodeGit));
     });
     return;
@@ -26042,7 +26153,7 @@ function detectV1(agent, home, scope = {}) {
       break;
     // D-WIN-PIDIR-1: empty is unset
     case "opencode":
-      scanOpencode(agentHome, out);
+      scanOpencode(agentHome, scope.opencodeCacheDir ?? opencodeCacheDirOf({}, home), out);
       break;
     case "zcode":
       scanZcode(agentHome, out);
@@ -26729,15 +26840,15 @@ function nativeMcpWrong(dir, row5, mcpFileName = CODEX_PLUGIN_MCP_FILE) {
 function opencodeEntrySpec(entry) {
   return isObject4(entry) ? entry[OPENCODE_PACKAGE_FIELD] : Array.isArray(entry) ? entry[0] : entry;
 }
-function isNativeOpencodeEntry(entry, key) {
+function isNativeOpencodeEntry(entry, key, bareV1) {
   const spec = opencodeEntrySpec(entry);
   if (typeof spec !== "string") return false;
-  return spec.startsWith(OPENCODE_NPM_SPEC_PREFIX) || key === OPENCODE_PLUGINS_KEY && spec === SERVER_KEY;
+  return spec.startsWith(OPENCODE_NPM_SPEC_PREFIX) || spec === SERVER_KEY && (key === OPENCODE_PLUGINS_KEY || !bareV1);
 }
-function isOwnOpencodeEntry(entry, key, own3) {
+function isOwnOpencodeEntry(entry, key, own3, bareV1) {
   const spec = opencodeEntrySpec(entry);
   if (typeof spec !== "string") return false;
-  return spec === OPENCODE_GIT_SPEC || own3.includes(spec) || isNativeOpencodeEntry(entry, key);
+  return spec === OPENCODE_GIT_SPEC || own3.includes(spec) || isNativeOpencodeEntry(entry, key, bareV1);
 }
 function stringLiterals(src) {
   const out = [];
@@ -26853,16 +26964,16 @@ function opencodeFileValue(file2) {
   if (!existsSync11(file2)) return {};
   return parseHostConfig("opencode", file2, hostText(readFileSync14(file2, "utf8")), "jsonc");
 }
-function opencodeValueListed(value) {
+function opencodeValueListed(value, bareV1) {
   const bundle = opencodePluginFile();
   const own3 = [bundle, join18(bundle, ...OPENCODE_PLUGIN_PATH)];
-  if ([OPENCODE_PLUGIN_KEY, OPENCODE_PLUGINS_KEY].some((key) => list2(isObject4(value) ? value[key] : void 0).some((e) => isOwnOpencodeEntry(e, key, own3)))) return true;
+  if ([OPENCODE_PLUGIN_KEY, OPENCODE_PLUGINS_KEY].some((key) => list2(isObject4(value) ? value[key] : void 0).some((e) => isOwnOpencodeEntry(e, key, own3, bareV1)))) return true;
   const mcp = isObject4(value) && isObject4(value.mcp) ? value.mcp : {};
   return opencodeMcpOwn(mcp[SERVER_KEY]) || isObject4(mcp.servers) && opencodeMcpOwn(mcp.servers[SERVER_KEY]);
 }
-function opencodeListed(file2, worktree) {
+function opencodeListed(file2, worktree, bareV1) {
   const dirs = [dirname8(file2), worktree];
-  if (dirs.some((dir) => OPENCODE_CONFIG_FILES.some((name) => opencodeValueListed(opencodeFileValue(join18(dir, name)))))) return true;
+  if (dirs.some((dir) => OPENCODE_CONFIG_FILES.some((name) => opencodeValueListed(opencodeFileValue(join18(dir, name)), bareV1)))) return true;
   return opencodeDirPlugin(opencodePluginDirs(dirname8(file2), worktree)) !== void 0;
 }
 function mcpWrong(row5, home, env, worktree) {
@@ -26876,7 +26987,7 @@ function mcpWrong(row5, home, env, worktree) {
       resolvePluginRoot(row5, env, worktree);
       return false;
     }
-    if (row5.id === "opencode") return !opencodeListed(file2, worktree);
+    if (row5.id === "opencode") return !opencodeListed(file2, worktree, opencodeBareLoadsV1(opencodeCacheDirOf(env, home)));
     const cur = readHostConfig(row5.id, file2);
     return mergeOwnEntries(row5.id, cur.text, cur.format, row5, { nodePath: true, listEntries: [opencodePluginFile()] }).edits.length > 0;
   } catch {
@@ -27014,7 +27125,8 @@ function parsedOrNull(agent, file2, jsonc) {
     return null;
   }
 }
-function checkDoubleFire(agent, worktree) {
+function checkDoubleFire(agent, worktree, host) {
+  if (agent === "opencode") return host === void 0 ? pass2("D5b") : opencodeDoubleFire(worktree, host.env, host.bundleDir);
   if (agent !== "claude-code" && agent !== "vscode") return pass2("D5b");
   const claude = parsedOrNull(agent, join18(worktree, HOST_CONFIG_DIR_NAME, SETTINGS_FILE), false);
   const hooks = isObject4(claude) ? claude[HOOKS_KEY] : void 0;
@@ -27022,6 +27134,35 @@ function checkDoubleFire(agent, worktree) {
   const vscode = parsedOrNull(agent, join18(worktree, VSCODE_DIR_NAME, VSCODE_SETTINGS_FILE), true);
   const useClaudeHooks = isObject4(vscode) && vscode[VSCODE_CLAUDE_HOOKS_SETTING] === true;
   return hooksOn && useClaudeHooks ? fail3("D5b", D5B_DETAIL, D5B_FIX) : pass2("D5b");
+}
+function opencodeDoubleFire(worktree, env, bundleDir2) {
+  const home = homeDirOf(env);
+  if (home === null) return pass2("D5b");
+  const own3 = [bundleDir2, opencodePluginFile()].flatMap((d) => [d, join18(d, ...OPENCODE_PLUGIN_PATH)]);
+  let cached2;
+  const bareV1 = (spec, key) => spec === SERVER_KEY && key === OPENCODE_PLUGIN_KEY && (cached2 ??= opencodeBareLoadsV1(opencodeCacheDirOf(env, home)));
+  let native = false;
+  let ownAt;
+  for (const dir of [opencodeDirOf(env, home), worktree]) {
+    for (const name of OPENCODE_CONFIG_FILES) {
+      const file2 = join18(dir, name);
+      let value;
+      try {
+        value = opencodeFileValue(file2);
+      } catch {
+        continue;
+      }
+      for (const key of [OPENCODE_PLUGIN_KEY, OPENCODE_PLUGINS_KEY]) {
+        for (const e of list2(isObject4(value) ? value[key] : void 0)) {
+          const spec = opencodeEntrySpec(e);
+          if (typeof spec !== "string") continue;
+          if (own3.includes(spec)) ownAt ??= { file: file2, entry: spec };
+          else if (isNativeOpencodeEntry(e, key, bareV1(spec, key))) native = true;
+        }
+      }
+    }
+  }
+  return native && ownAt !== void 0 ? fail3("D5b", D5B_OPENCODE_DETAIL(ownAt.file, ownAt.entry), D5B_OPENCODE_FIX) : pass2("D5b");
 }
 function configPaths(row5, env, worktree) {
   const home = homeDirOf(env);
@@ -29349,6 +29490,7 @@ function stopTree(pid, kill) {
 }
 var CODEX_PLUGIN_ID = `${SERVER_KEY}@${SERVER_KEY}`;
 var CODEX_UNTRUSTED_FIX = "run: context-mode setup";
+var CODEX_MODIFIED_STEP = 'Codex asks to approve plugin hooks again after each plugin update: type /hooks in Codex or restart Codex and pick "Trust all and continue", or ';
 function untrustedPluginHooksDetail(hooks) {
   const bad = hooks.filter((h) => !h.trusted);
   if (!bad.length) return void 0;
@@ -29356,7 +29498,7 @@ function untrustedPluginHooksDetail(hooks) {
   for (const h of bad) counts.set(h.status, (counts.get(h.status) ?? 0) + 1);
   const words2 = [...counts].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
   const state = words2.length === 1 ? words2[0][0] : `${words2.map(([w]) => w).join(" or ")} (${words2.map(([w, n]) => `${n} ${w}`).join(", ")})`;
-  return `codex lists ${bad.length} of ${hooks.length} context-mode plugin hooks ${state}, so they do not run; ${CODEX_UNTRUSTED_FIX}`;
+  return `codex lists ${bad.length} of ${hooks.length} context-mode plugin hooks ${state}, so they do not run; ${counts.has("modified") ? CODEX_MODIFIED_STEP : ""}${CODEX_UNTRUSTED_FIX}`;
 }
 
 // src/core/ops/doctor-hook.ts
@@ -30121,8 +30263,8 @@ async function codexDb(project, adapter) {
     return null;
   }
 }
-function d1UpdateCommand(agent, env, other) {
-  return other === void 0 ? hostUpdateCommand(agent, env) : UNSUPPORTED_HOST_LINE(other.name);
+function d1UpdateCommand(agent, env, other, hostMajor) {
+  return other === void 0 ? hostUpdateCommand(agent, env, process.platform, hostMajor) : UNSUPPORTED_HOST_LINE(other.name);
 }
 function unsupportedRow(id2, h) {
   return { id: id2, label: DOCTOR_LABEL[id2], status: "WARN", detail: UNSUPPORTED_HOST_LINE(h.name) };
@@ -30168,13 +30310,13 @@ async function runDoctorChecks(ctx, adapter, host0) {
   let integrityFailed = false;
   let orphan = [];
   const checks = {
-    D1: () => checkVersion({ bundleSha: BUNDLE_SHA, version: bundleVersion(host.bundleDir), registryUrl: D1_REGISTRY_URL, timeoutMs: DOCTOR_GIT_TIMEOUT_MS, env: buildChildEnv(env), cwd: project.worktree, signal: ctx.signal, updateCommand: d1UpdateCommand(adapter.id, env, other) }),
+    D1: () => checkVersion({ bundleSha: BUNDLE_SHA, version: bundleVersion(host.bundleDir), registryUrl: D1_REGISTRY_URL, timeoutMs: DOCTOR_GIT_TIMEOUT_MS, env: buildChildEnv(env), cwd: project.worktree, signal: ctx.signal, updateCommand: d1UpdateCommand(adapter.id, env, other, ctx.hostMajor) }),
     D2: () => checkNode({ nodeVersion: process.version, bunVersion: process.versions.bun, pathNode: { cwd: process.cwd(), env: buildChildEnv(env), signal: ctx.signal, timeoutMs: DOCTOR_GIT_TIMEOUT_MS } }),
     D3: () => other !== void 0 ? unsupportedRow("D3", other) : checkHostConfig(adapter, env, project.worktree),
     // D-UNSUPPORTED-HOSTS-1
-    D4: () => checkV1Leftovers(adapter.id, requireHomeDir(env), { project: project.worktree, piAgentDir: piAgentDirOf(env, requireHomeDir(env)), claudeDir: claudeDirOf(env, requireHomeDir(env)), codexDir: codexDirOf(env, requireHomeDir(env)), geminiDir: geminiDirOf(env, requireHomeDir(env)), copilotDir: copilotDirOf(env, requireHomeDir(env)), kiroDir: kiroDirOf(env, requireHomeDir(env)), opencodeDir: opencodeDirOf(env, requireHomeDir(env)) }),
+    D4: () => checkV1Leftovers(adapter.id, requireHomeDir(env), { project: project.worktree, piAgentDir: piAgentDirOf(env, requireHomeDir(env)), claudeDir: claudeDirOf(env, requireHomeDir(env)), codexDir: codexDirOf(env, requireHomeDir(env)), geminiDir: geminiDirOf(env, requireHomeDir(env)), copilotDir: copilotDirOf(env, requireHomeDir(env)), kiroDir: kiroDirOf(env, requireHomeDir(env)), opencodeDir: opencodeDirOf(env, requireHomeDir(env)), opencodeCacheDir: opencodeCacheDirOf(env, requireHomeDir(env)) }),
     D5: () => other !== void 0 ? unsupportedRow("D5", other) : hookRow(ctx, project, adapter, host),
-    D5b: () => checkDoubleFire(adapter.id, project.worktree),
+    D5b: () => checkDoubleFire(adapter.id, project.worktree, host),
     D6: () => checkMcp(ctx, adapter),
     D7: () => checkProject({ project, adapter, piCwd: host.piCwd }),
     D8: async () => {
@@ -30208,10 +30350,10 @@ async function noProjectRows(ctx, adapter, host, missing2) {
   const other = adapter.installMode === "in-process" ? void 0 : unsupportedHostOf({ clientName: ctx.clientInfo?.name, bundleDir: host.bundleDir, env });
   const wait = (id2) => () => needsProjectRow(id2);
   const checks = {
-    D1: () => checkVersion({ bundleSha: BUNDLE_SHA, version: bundleVersion(host.bundleDir), registryUrl: D1_REGISTRY_URL, timeoutMs: DOCTOR_GIT_TIMEOUT_MS, env: buildChildEnv(env), cwd: process.cwd(), signal: ctx.signal, updateCommand: d1UpdateCommand(adapter.id, env, other) }),
+    D1: () => checkVersion({ bundleSha: BUNDLE_SHA, version: bundleVersion(host.bundleDir), registryUrl: D1_REGISTRY_URL, timeoutMs: DOCTOR_GIT_TIMEOUT_MS, env: buildChildEnv(env), cwd: process.cwd(), signal: ctx.signal, updateCommand: d1UpdateCommand(adapter.id, env, other, ctx.hostMajor) }),
     D2: () => checkNode({ nodeVersion: process.version, bunVersion: process.versions.bun, pathNode: { cwd: process.cwd(), env: buildChildEnv(env), signal: ctx.signal, timeoutMs: DOCTOR_GIT_TIMEOUT_MS } }),
     D3: other !== void 0 ? () => unsupportedRow("D3", other) : wait("D3"),
-    D4: () => checkV1Leftovers(adapter.id, requireHomeDir(env), { piAgentDir: piAgentDirOf(env, requireHomeDir(env)), claudeDir: claudeDirOf(env, requireHomeDir(env)), codexDir: codexDirOf(env, requireHomeDir(env)), geminiDir: geminiDirOf(env, requireHomeDir(env)), copilotDir: copilotDirOf(env, requireHomeDir(env)), kiroDir: kiroDirOf(env, requireHomeDir(env)), opencodeDir: opencodeDirOf(env, requireHomeDir(env)) }),
+    D4: () => checkV1Leftovers(adapter.id, requireHomeDir(env), { piAgentDir: piAgentDirOf(env, requireHomeDir(env)), claudeDir: claudeDirOf(env, requireHomeDir(env)), codexDir: codexDirOf(env, requireHomeDir(env)), geminiDir: geminiDirOf(env, requireHomeDir(env)), copilotDir: copilotDirOf(env, requireHomeDir(env)), kiroDir: kiroDirOf(env, requireHomeDir(env)), opencodeDir: opencodeDirOf(env, requireHomeDir(env)), opencodeCacheDir: opencodeCacheDirOf(env, requireHomeDir(env)) }),
     D5: other !== void 0 ? () => unsupportedRow("D5", other) : wait("D5"),
     D5b: wait("D5b"),
     D6: () => checkMcp(ctx, adapter),
@@ -31000,8 +31142,8 @@ function decodeTrieDict(input, resultLength, atomCount, dict1AtomCount, ngramCou
   const twoCharBias = dictSize * (base - 1);
   let pos = 0;
   const readSlotCode = () => {
-    const c13 = BASE91_INVERSE[input.charCodeAt(pos++)];
-    return c13 < dictSize ? c13 : c13 * base - twoCharBias + BASE91_INVERSE[input.charCodeAt(pos++)];
+    const c12 = BASE91_INVERSE[input.charCodeAt(pos++)];
+    return c12 < dictSize ? c12 : c12 * base - twoCharBias + BASE91_INVERSE[input.charCodeAt(pos++)];
   };
   const dict2AtomCount = atomCount - dict1AtomCount;
   const slotCount = atomCount + ngramCount;
@@ -31163,10 +31305,10 @@ var EntityDecoderState;
   EntityDecoderState2[EntityDecoderState2["NamedEntity"] = 4] = "NamedEntity";
 })(EntityDecoderState || (EntityDecoderState = {}));
 var DecodingMode;
-(function(DecodingMode3) {
-  DecodingMode3[DecodingMode3["Legacy"] = 0] = "Legacy";
-  DecodingMode3[DecodingMode3["Strict"] = 1] = "Strict";
-  DecodingMode3[DecodingMode3["Attribute"] = 2] = "Attribute";
+(function(DecodingMode2) {
+  DecodingMode2[DecodingMode2["Legacy"] = 0] = "Legacy";
+  DecodingMode2[DecodingMode2["Strict"] = 1] = "Strict";
+  DecodingMode2[DecodingMode2["Attribute"] = 2] = "Attribute";
 })(DecodingMode || (DecodingMode = {}));
 var EntityDecoder = class {
   decodeTree;
@@ -33600,194 +33742,72 @@ __export(dist_exports2, {
 });
 
 // node_modules/domutils/dist/querying.js
-function filter(isMatch, node, shouldRecurse = true, limit = Number.POSITIVE_INFINITY) {
-  return find(isMatch, Array.isArray(node) ? node : [node], shouldRecurse, limit);
+function filter(test, node, recurse = true, limit = Number.POSITIVE_INFINITY) {
+  return find(test, Array.isArray(node) ? node : [node], recurse, limit);
 }
-function find(isMatch, nodes, shouldRecurse, limit) {
+function find(test, nodes, recurse, limit) {
   const result = [];
-  if (limit <= 0)
-    return result;
-  if (!shouldRecurse) {
-    const searchedNodes = Array.isArray(nodes) ? nodes : [nodes];
-    for (let index = 0; index < searchedNodes.length; index++) {
-      const node = searchedNodes[index];
-      if (!isMatch(node))
-        continue;
-      result.push(node);
-      if (--limit <= 0)
-        break;
-    }
-    return result;
-  }
   const nodeStack = [Array.isArray(nodes) ? nodes : [nodes]];
   const indexStack = [0];
-  while (true) {
-    const top = nodeStack.length - 1;
-    if (indexStack[top] >= nodeStack[top].length) {
+  for (; ; ) {
+    if (indexStack[0] >= nodeStack[0].length) {
       if (indexStack.length === 1) {
         return result;
       }
-      nodeStack.pop();
-      indexStack.pop();
+      nodeStack.shift();
+      indexStack.shift();
       continue;
     }
-    const element2 = nodeStack[top][indexStack[top]++];
-    if (isMatch(element2)) {
+    const element2 = nodeStack[0][indexStack[0]++];
+    if (test(element2)) {
       result.push(element2);
       if (--limit <= 0)
         return result;
     }
-    if (hasChildren(element2) && element2.children.length > 0) {
-      indexStack.push(0);
-      nodeStack.push(element2.children);
+    if (recurse && hasChildren(element2) && element2.children.length > 0) {
+      indexStack.unshift(0);
+      nodeStack.unshift(element2.children);
     }
   }
 }
-function findOne(isMatch, nodes, shouldRecurse = true) {
+function findOne(test, nodes, recurse = true) {
   const searchedNodes = Array.isArray(nodes) ? nodes : [nodes];
   for (const node of searchedNodes) {
-    if (isTag2(node) && isMatch(node))
+    if (isTag2(node) && test(node)) {
       return node;
-    if (!(shouldRecurse && hasChildren(node)))
-      continue;
-    const { children } = node;
-    if (children.length > 0) {
-      const found = findOneNested(isMatch, children, 1);
+    }
+    if (recurse && hasChildren(node) && node.children.length > 0) {
+      const found = findOne(test, node.children, true);
       if (found)
         return found;
     }
   }
   return null;
 }
-function findOneNested(isMatch, nodes, depth) {
-  if (depth > 256) {
-    const root = nodes[Symbol.iterator]();
-    const stack2 = [{ iterator: root, next: root.next }];
-    let found = null;
-    let failure;
-    try {
-      while (stack2.length > 0) {
-        const list4 = stack2.pop();
-        const next = Reflect.apply(list4.next, list4.iterator, []);
-        if (next.done)
-          continue;
-        const node = next.value;
-        stack2.push(list4);
-        if (isTag2(node) && isMatch(node)) {
-          found = node;
-          break;
-        }
-        if (!hasChildren(node))
-          continue;
-        const { children } = node;
-        if (children.length > 0) {
-          const iterator = children[Symbol.iterator]();
-          stack2.push({ iterator, next: iterator.next });
-        }
-      }
-    } catch (error40) {
-      failure = { error: error40 };
-    }
-    while (stack2.length > 0) {
-      try {
-        stack2.pop()?.iterator.return?.();
-      } catch (error40) {
-        failure ??= { error: error40 };
-      }
-    }
-    if (failure)
-      throw failure.error;
-    return found;
-  }
-  for (const node of nodes) {
-    if (isTag2(node) && isMatch(node)) {
-      return node;
-    }
-    if (!hasChildren(node))
-      continue;
-    const { children } = node;
-    if (children.length > 0) {
-      const found = findOneNested(isMatch, children, depth + 1);
-      if (found)
-        return found;
-    }
-  }
-  return null;
+function existsOne(test, nodes) {
+  return (Array.isArray(nodes) ? nodes : [nodes]).some((node) => isTag2(node) && test(node) || hasChildren(node) && existsOne(test, node.children));
 }
-function existsOne(isMatch, nodes) {
-  return findOne(isMatch, nodes) !== null;
-}
-function findAll(isMatch, nodes) {
+function findAll(test, nodes) {
   const result = [];
   const nodeStack = [Array.isArray(nodes) ? nodes : [nodes]];
   const indexStack = [0];
-  while (true) {
-    const top = nodeStack.length - 1;
-    if (indexStack[top] >= nodeStack[top].length) {
+  for (; ; ) {
+    if (indexStack[0] >= nodeStack[0].length) {
       if (nodeStack.length === 1) {
         return result;
       }
-      nodeStack.pop();
-      indexStack.pop();
+      nodeStack.shift();
+      indexStack.shift();
       continue;
     }
-    const element2 = nodeStack[top][indexStack[top]++];
-    if (isTag2(element2) && isMatch(element2))
+    const element2 = nodeStack[0][indexStack[0]++];
+    if (isTag2(element2) && test(element2))
       result.push(element2);
     if (hasChildren(element2) && element2.children.length > 0) {
-      indexStack.push(0);
-      nodeStack.push(element2.children);
+      indexStack.unshift(0);
+      nodeStack.unshift(element2.children);
     }
   }
-}
-
-// node_modules/domutils/dist/traversal.js
-function getChildren(element2) {
-  return hasChildren(element2) ? element2.children : [];
-}
-function getParent(element2) {
-  return element2.parent || null;
-}
-function getSiblings(element2) {
-  const parent = getParent(element2);
-  if (parent != null)
-    return getChildren(parent);
-  const siblings = [element2];
-  let { prev, next } = element2;
-  while (prev != null) {
-    siblings.push(prev);
-    ({ prev } = prev);
-  }
-  if (siblings.length > 1)
-    siblings.reverse();
-  while (next != null) {
-    siblings.push(next);
-    ({ next } = next);
-  }
-  return siblings;
-}
-function getAttributeValue(element2, name) {
-  const { attribs } = element2;
-  return attribs != null && Object.hasOwn(attribs, name) ? attribs[name] : void 0;
-}
-function hasAttrib(element2, name) {
-  const { attribs } = element2;
-  return attribs != null && Object.hasOwn(attribs, name) && attribs[name] != null;
-}
-function getName(element2) {
-  return element2.name;
-}
-function nextElementSibling(element2) {
-  let { next } = element2;
-  while (next !== null && !isTag2(next))
-    ({ next } = next);
-  return next;
-}
-function prevElementSibling(element2) {
-  let { prev } = element2;
-  while (prev !== null && !isTag2(prev))
-    ({ prev } = prev);
-  return prev;
 }
 
 // node_modules/domutils/dist/legacy.js
@@ -33816,455 +33836,44 @@ var Checks = {
 };
 function getAttribCheck(attrib, value) {
   if (typeof value === "function") {
-    return (element2) => isTag2(element2) && /*
-     * Absent attributes are passed as `undefined`, although the declared parameter type is `string`.
-     * TODO(next major): Type the parameter of attribute predicates in `TestElementOpts` as `string | undefined`.
-     */
-    value(getAttributeValue(element2, attrib));
+    return (element2) => isTag2(element2) && value(element2.attribs[attrib]);
   }
-  return (element2) => isTag2(element2) && getAttributeValue(element2, attrib) === value;
+  return (element2) => isTag2(element2) && element2.attribs[attrib] === value;
 }
-function combineFuncs(isFirstMatch, isSecondMatch) {
-  return (element2) => isFirstMatch(element2) || isSecondMatch(element2);
+function combineFuncs(a, b) {
+  return (element2) => a(element2) || b(element2);
 }
 function compileTest(options) {
-  const funcs = Object.entries(options).map(([key, value]) => Object.hasOwn(Checks, key) ? Checks[key](value) : getAttribCheck(key, value));
+  const funcs = Object.keys(options).map((key) => {
+    const value = options[key];
+    return Object.hasOwn(Checks, key) ? Checks[key](value) : getAttribCheck(key, value);
+  });
   return funcs.length === 0 ? null : funcs.reduce(combineFuncs);
 }
 function testElement(options, node) {
   const test = compileTest(options);
   return test ? test(node) : true;
 }
-function getElements(options, nodes, shouldRecurse, limit = Number.POSITIVE_INFINITY) {
+function getElements(options, nodes, recurse, limit = Number.POSITIVE_INFINITY) {
   const test = compileTest(options);
-  return test ? filter(test, nodes, shouldRecurse, limit) : [];
+  return test ? filter(test, nodes, recurse, limit) : [];
 }
-function getElementById(id2, nodes, shouldRecurse = true) {
+function getElementById(id2, nodes, recurse = true) {
   if (!Array.isArray(nodes))
     nodes = [nodes];
-  return findOne(getAttribCheck("id", id2), nodes, shouldRecurse);
+  return findOne(getAttribCheck("id", id2), nodes, recurse);
 }
-function getElementsByTagName(tagName, nodes, shouldRecurse = true, limit = Number.POSITIVE_INFINITY) {
-  return filter(Checks["tag_name"](tagName), nodes, shouldRecurse, limit);
+function getElementsByTagName(tagName, nodes, recurse = true, limit = Number.POSITIVE_INFINITY) {
+  return filter(Checks["tag_name"](tagName), nodes, recurse, limit);
 }
-function getElementsByClassName(className, nodes, shouldRecurse = true, limit = Number.POSITIVE_INFINITY) {
-  return filter(getAttribCheck("class", className), nodes, shouldRecurse, limit);
+function getElementsByClassName(className, nodes, recurse = true, limit = Number.POSITIVE_INFINITY) {
+  return filter(getAttribCheck("class", className), nodes, recurse, limit);
 }
-function getElementsByTagType(type, nodes, shouldRecurse = true, limit = Number.POSITIVE_INFINITY) {
-  return filter(Checks["tag_type"](type), nodes, shouldRecurse, limit);
-}
-
-// node_modules/dom-serializer/node_modules/entities/dist/decode-codepoint.js
-var c12 = [
-  8364,
-  0,
-  8218,
-  402,
-  8222,
-  8230,
-  8224,
-  8225,
-  710,
-  8240,
-  352,
-  8249,
-  338,
-  0,
-  381,
-  0,
-  0,
-  8216,
-  8217,
-  8220,
-  8221,
-  8226,
-  8211,
-  8212,
-  732,
-  8482,
-  353,
-  8250,
-  339,
-  0,
-  382,
-  376
-];
-function isInvalidCodePoint2(codePoint) {
-  return codePoint === 0 || codePoint >= 55296 && codePoint <= 57343 || codePoint > 1114111;
-}
-function replaceCodePoint2(codePoint) {
-  if (isInvalidCodePoint2(codePoint)) {
-    return 65533;
-  }
-  if (codePoint >= 128 && codePoint <= 159) {
-    return c12[codePoint - 128] || codePoint;
-  }
-  return codePoint;
-}
-function codePointToString2(codePoint) {
-  return codePoint - 1 >>> 0 < 127 || codePoint - 160 >>> 0 < 55136 ? String.fromCharCode(codePoint) : String.fromCodePoint(replaceCodePoint2(codePoint));
+function getElementsByTagType(type, nodes, recurse = true, limit = Number.POSITIVE_INFINITY) {
+  return filter(Checks["tag_type"](type), nodes, recurse, limit);
 }
 
-// node_modules/dom-serializer/node_modules/entities/dist/generated/decode-data-html.js
-var htmlDecodeData = ["Q=\xA8`p0AEligMPacutebrevecircyfrgravelphamacrndogonpfpplyFunctionringscrsigntildeumlBackslashrvwedcyecausernoullistafropfrevescrumpeqCHcyOPYacutepitalDifferentialDyleyscaronedilirconintdotedillanterDotfrhiircleDotMinusPlusTimeslockwiseContourIntegralseCurlyDoubleQuoteQuoteolonengruentinttourIntegralpfroductunterClockwiseContourIntegralrossscrupCapDDotrahdJcyScyZcyaggerrrshvcaronyeltafriacriticalAcuteDotubleAcuteGraveTildemondfferentialDopftDotEqualubleContourIntegralDotwnArrowLeftArrowRightArrowTeeongLeftArrowRightArrowRightArrowRightArrowTeeUpArrowDownArrowVerticalBarwnArrowBarUpArrowBreveLeftRightVectorTeeVectorVectorBarRightTeeVectorVectorBarTeeArrowarrowscrtrokENGTHacutecaronircydotfrgravelementmacrptySmallSquareVerySmallSquareogonpfpsilonqualTildeilibriumscrimtaumlxistsponentialEFcyfrilledSmallSquareVerySmallSquareopfrAlluriertrfscrGJcyTammadbrevecedilircydotfrgopfreaterEqualLessFullEqualGreaterLessSlantEqualTildescrtHARDcyacektcircfrilbertSpaceopfrizontalLinescrtrokumpDownHumpEqualIEcyJligOcyacutecircydotfrgravemacrginaryIpliesntegralrsectionvisibleCommaTimesogonpftascrtildeukcymlJcircyfropfscrercyukcyKHcyJcyappacedilyfropfscrLJcyTacutembdangplacetrfrrcaronedilyeftAngleBracketrrowBarRightArrowCeilingDoubleBracketwnTeeVectorVectorBarFloorRightArrowVectorTeeArrowVectorriangleBarEqualUpDownVectorTeeVectorVectorBarVectorBararrowrightarrowssEqualGreaterFullEqualGreaterLessSlantEqualTildefrleftarrowmidotongLeftArrowRightArrowRightArrowleftarrowrightarrowrightarrowpfwerLeftArrowRightArrowscrhtroktMapcyediumSpacellintrffrinusPlusopfscruNJcyacutecaronedilyegativeMediumSpaceThickSpacenSpaceVeryThinSpacestedGreaterGreaterLessLesswLinefroBreaknBreakingSpacepftCongruentupCapDoubleVerticalBarElementqualTildexistsGreaterEqualFullEqualGreaterLessSlantEqualTildeHumpDownHumpEqualLeftTriangleBarEqualssEqualGreaterLessSlantEqualTildeNestedGreaterGreaterLessLessPrecedesEqualSlantEqualReverseElementightTriangleBarEqualSquareSubsetEqualpersetEqualubsetEqualcceedsEqualSlantEqualTildepersetEqualTildeEqualFullEqualTildeVerticalBarscrtildeuOEligacutecircydblacfrgravemacregaicronopfpenCurlyDoubleQuoteQuoterscrlashtildemesumlverBarraceketParenthesisPartialDcyfrhiilusMinusoincareplanepfrecedesEqualSlantEqualTildeimeoductportionalscriQUOTfropfscrRBarrEGacutengrrtlcaronedilyeverseElementquilibriumUpEquilibriumfrhoightAngleBracketrrowBarLeftArrowCeilingDoubleBracketwnTeeVectorVectorBarFloorTeeArrowVectorriangleBarEqualUpDownVectorTeeVectorVectorBarVectorBararrowopfundImpliesrightarrowscrhuleDelayedSHCHcycyOFTcyacutecaronedilircyfrhortDownArrowLeftArrowRightArrowUpArrowigmamallCircleopfqrtuareIntersectionSubsetEqualpersetEqualUnionscrtarubsetEqualcceedsEqualSlantEqualTildehThatmpersetEqualsetTHORNRADESHcycyabucaronedilyfrhereforetaickSpacenSpaceildeEqualFullEqualTildeopfripleDotscrtrokUacuterrocirbrcyevecircydblacfrgravemacrnderBarraceketParenthesisionPlusogonpfpArrowBarDownArrowDownArrowEquilibriumTeeArrowarrowdownarrowperLeftArrowRightArrowsilonringscrtildeumlVDashbarcydashleerbarticalBarLineSeparatorTildeyThinSpacefropfscrvdashWcircedgefropfscrXfriopfscrYAcyIcyUcyacutecircyfropfscrumlZHcyacutecaronydoteroWidthSpacetafropfscraacutebrevecEdircuteyeligfrgravelefsymphphamacrlgpndanddslopevgelemsdaabcdefghrtvbdsphtzarrogonpfpEacireidosproxeqringscrtympeqtildeumlwconintintbNotackcongepsilonprimesimeqrveewedgebrktbrkcongydquoecausemptyvpsirnoutahweenfrigcapircupodotplustimessqcuptartriangledownupuplusveewedgekarowlacklozengesquaretriangledownleftrightnkk12434ocknequivotopfttomwtiexDLRlrHDUduULRlrVHLRhlrboxdLRlrhDUduminusplustimesuLRlrvHLRhlrprimerevevbarscremiimeolbhsubulletmpEeqcacutepandbrcupcapupdotsretoncapsronedilircupssmdotedilmptyvnterdotfrhcyeckmarkiirEceqlearrowleftrightdRSastcircdashefnintmidscirlubsuitoloneqmmatpfnlementxesngdotintpfrodysrrarrossscrubepetdotudarrlreprsclarrppbrcapcapupdotorsrarrmlyeqprecsuccveewedgerenvearrowleftrightveewedwconintintylctydArrHaraggerlethrrshvbkarowlaccaronydaggerrrotseqegltamptyvfishtrharlriamondsuitsegammasinvideontimesonxjcylcornropollarpfteqdotminusplussquareublebarwedgewnarrowdownarrowsharpoonleftrightrbkarowcornropscryoltroktdotrifuarrharwanglezcyigrarreDDototacutestercaronircolonydotefDotrgravesdotlinterslsdotmacrptysetvsp134ngspogonpfparsllussilonvqcircolonsimlantgtrlessualsestivDDvparslrDotarrscrdotimtahumlroxclistpectationonentialefallingdotseqcyemalefiligligligriligjliglatligtnsnofopfrallkvpartintrac123456823534584556878slownscrgElacutemmadpbrevecircydotelqqslantsccdotollesfrggimeljcylEajnEapproxeqqsimopfravescrimeltccirdotlParquestrapproxrrdoteqlessqlesslesssimvertneqqnEhArrairsplfmiltrdcyrcirwbarcirceartsuitlliprconfrksearowwarowoarrmthtokleftarrowrightarrowpfrbarscrlashtrokybullpheniacutecircyecyxclffrgraveiiintntnfinotajligmacrgelinepartthofpedncarefintieodottcalegersrcallarhkprodocygonpftaprodquestscrinEdotsvvtildeukcymljcircyfrmathopfscrercyukcykappavcedilyfrgreenhcyjcyopfscrlAarrrrtailBarrEgHaracuteemptyvgranmbdangdlepquorrbfsfshklpplsimtltailesbarrbrkracekkeslducaronedililubydcaquorrdharusharsheftarrowtailharpoondownupleftarrowsrightarrowsharpoonssquigarrowthreetimesgqqslantsccdotorgessapproxdoteqgtrqgtrgtrsimfishtloorrgEhardulblkjcylarrcornerhardtrimidotoustachenEapproxeqqsimoangrrbrkngleftarrowrightarrowmapstorightarrowoparrowleftrightparflustimeswastbarzengefparltrarrcornerhardmtrisaquocrhimegqbuortroktccirdothreeimeslarrquestrPariefurdsharuharvertneqqnEmDDotacrletesepstodownleftuprkercommaydasheasuredanglefrhoicrodastcirdotnusbdulcpdrnplusodelspfpscrtposultimapmapnGgtvLeftarrowrightarrowltvRightarrowVDashdashablacutengpEidosproxturalsbspumpecapronedilongdotupydasheArrarhkrowdotquivsearimxistsfrgEeqqslantssimtrhArrarrparisdvjcylArrEarrdreftarrowrightarrowqqslantsssimtriemidopftinEdotvabcnivabcparallelsltolintrcueeceqrArrarrcwightarrowtriesccueerhortmidparallelimeqmidparqsubepeubEeseteqqcceqpEeseteqqtglildelgrianglelefteqrightequmerospvDashHarrapdashgetinfinlArretrierArrtriesimwArrarhkrownearoSacutestcircydashblacivotsoldeligfcirrgonravethbarmintlarrcirrossinetmacregaicrondnusopfparerplusrarrderoffmigoforslopevscrlasholtildemesasumlvbarparallelsimltcyercntiodmilptenkfrhivmmatoneitchforkvlanckhkvusacirbcirdouemnsimtwomointintpfundrEapcueecapproxcurlyeqeqnapproxeqqsimsimimesnEapsimodfalarlinesurfptosimurelscriuncspqfrintopfprimescruaternionsintesteqotrAarrrrtailBarrHaraceutedicemptyvngdelequorrapbfscfshklpplsimtlwtailionalsbarrbrkracekkeslducaronedililubydcaldharquorshealinepartsctgfishtloorrhardulovightarrowtailharpoondownupleftarrowsharpoonsrightarrowssquigarrowthreetimesngsingdotseqlarrharmmoustachenmidoangrrbrkparflustimespargtpolintrarrsaquocrhqbuorthreeimesriefltriuluharxsacutebquocEaproncueedilircnEapsimpolintsimydotbeeArrarhkrowctmiswartminusnxtfrownharpchcyyortmidparallelyigmafvmdoteqgElEneplusrarrlarrmallsetminusshpeparslidletesoftcylbarpfpadesuitrqcapsupssubeseteqpesetequareffrarrscretmnmiletarftarfraightepsilonphinsubEdotedotmultnEeplusrarrseteqqneqqimubpccapproxcurlyeqeqnapproxeqqsimsimmngp123EdotsubedothsolublarrmultnEeplusseteqqneqqimubpwArrarhkrownwarzligtargetubrkcaronedilydotelrecfrhere4foretasymvickapproxsimnspkapsimornildemesbardntoeapbotcirforksaprimeradeiangledownlefteqqrighteqdoteminusplussbtimepeziumscryhcytrokwixtoheadleftarrowrightarrowuArrHaracuterrbrcyevecircydarrblacharfishtrgraveharlrblklcornerroptrimacrlogonpfparrowdownarrowharpoonleftrightlussihlonuparrowsrcornerropingtriscrtdotilderifuarrmlwanglevArrBarvDashangrtrepsilonkappanothingphiiroptorhosigmaubsetneqqpsetneqqthetariangleleftrightcydasheebareqlliprbartfrltrinsubpopfproprtriscrubnEepnEezigzagwcircedbargeqierpfropfpreathscrxcapircupdtrifrhArrarrilArrarrmapnisodotpflustimerArrarrscrqcupuplustriveewedgeyacuteycircyenfricyopfscrucymlzacutecaronydoteetrftafrhcyigrarropfscrwjnjC(D%D($(D'%$$ED($'$'$%$'%E$/D'$F%'D(D&#,%%&&$%$)%+%%$E$F$'$&$(#'D&$(%$&4%($(E'%&%($&$)%*$%$%$+)()')($:&5-($'($%*&&&/%%&)%@$'$F$%&&#%%)$&$&$&$(%%%&$(%$$%&%$E$2.&0,.(.(&'%.$F%$&&&(%6)&+*),---&*/1---)-.&)*+,).%*,&,*'('2+,+)1&'1,)2&'&*('($F%'#&D%D($(E&%$$&$ED($)$'%1(2$'%E$)$'((&+$&%%$%D&$(%-#&$E$3)2$F%'%+$&#'D$$'($$($(%&%$$&$E$$$F$./'*,***'*-*($F$$#)$'%$$'$%$.$&%/$&%'$.'(#'$'$&D(D'%$$&$%D($$%&&*%($%&('+%/,($'%E%%$&$($'E%#(%$$E$F$F%'$'#'$&$'$(%$$E$F$F#'D$$(%'%%%+%%$(%'%$$2(',&,-'*'0).+)1&'('-,)'&*(*)(*/&/('/),))/&')-&'('-%1','*'''-'($E$$%+$($/+-'-',+-'-%E%/(-$&%$%'$$#&$%$-%*$E$+$F$&$$#'$($(%'%$$5+-.)+0%5)+%($E$)%1%%%$&,'(&4&*''+H'(&*-(-L-J-'-M-(&O*H&/2F2((%*(***G*M*(&W,K&+.H.-&1'/3F3(&O2(.I4('H,(().H.-.H(I.(&(+(+,+(&.$FD($$#(D(D'%$$($ED($'%&%($F$6,($$$FE'D(&&D&$)('+&'.#+$%$E$%$$$+$/%%$$%)+(+-+(%&%(&*-%$F%$C'$E$&$F#(D%$(%%%%'%$(%'%$$$%/+-*0$%$%$3)'-&-,(*(0*.,)2&(((&+(+))*0&0((/*,*)0&().&(($&%-$-$&%$$-#)%%$($($$%'%'%&%$$E$0(,(-(*$'$-$F$&%')/))/(+)1()($F$&$%&&)(%)+(+-+(&(%$%$&(+(&&C($'$'%%$%%$$(%'%$$E$+&%%K&)$'(((,(($F$+$F%'C)%%''$'&&D'%$$($ED($'$*)',&(.%&('$'%E$)*&*,%,%.%&((%(%,%/(-%%'&$'$F$(D&#($&$%$'($$%%'&$'*+'+,+(&-$E$F$F$(#($'$E$F$F#F$$$F$F#'$&$&D($'%$$E$F$F$&#'$($(%$$&$0%%$%$&$FC)$($$%D%$E&E&%$D'$$%DD($)&%%&$'&%E$$%&&&$&(&$%$&$&%&&)%*$*$*$*$*$*$*$&%(%*$&&'$&'$'%E$$%$%'%$%%%%%')%D'$F%$%&(%D(D&$*%&#'$*'*'('&*%%'&&)%$&''$'%$$'$()$%(%&%'%%&$&'$E$('&'%&''''(&('&&/.%&(&&&($($.()(+0'0'0(&%%&'$&%%&$E&G%%$F%$&&%'%&'$'$'$&$'$'$'$'$&%'$'$'$&$'$'$'$'$'$'$&&&%'$'$'$&$'$'$'$'$&(&'&(&%'$'$'$&$'$'$'$'$'$'$$($'E'$F%&%%'$%%'$''$&'%%%'$'$($#)%$&&&(&&'%&&&D%&&%$'&&E'%&%&(%$&D'%(E%'($E$&%&('%$$%&$&$'%'..()%*$*&*'*'&$&(&&&'$'(&$'($)$%&($&$'%'))&%%'&&&%E&&F$'%$'%&$F%%'$&$'$$'$))$%&&%%')$%$&(&&'%&&&%&D%')$&+*'(&((F&&.-(%&%&$*%&$(#'$&$(%'%%%%'$$)%&$(%$$$%(&%%(D%%&%($(%D$''$$&'&*''$%$%(%&%$F&)*&&$&$(&&$(%E%$&%(&&(&'&)%/%*'-'..($*%'&&$F&$%%%'$'%%'$$'%&$)$&%)#(%%D(%'$(%%G$%'%$$&$$$'%D$$E'%$&&$$%)%$%$&&$'%&(&($%%'%($$%%%$'%E$&'%%&%%'&'$$(&'%&&**'%'&&&%(%%)$'%&$&%&%%$%E$D&%%$&%&%,&,#0$%$($(%&&&%D$'$G$&%&%&$&$F%'&$'$$*D(($H$($($($'%($G%($($'%'%($'%&%%&$F#%%$$(%&($%$$($'%$$&$$%$%$&$&(%$&%&&)$*$&D'%$E$$%$$'$&$$%$%$%$$%%%''%$&$'$%&$F$'$&%%'$'$D$%%&%%&%'%(%*'%&&&)((&'&&$K%E#'$(%%%'%'&$'&'$$&$'$()&%'%'$E$*&($'%'%.'-%E%'$F%'%'$(%'C)$$E&%$$&E&$%%DD($$%'&%%'%&$'$'&%''''&%%%%&$$%'%&(&%'%$&&&(''&(&'$&%&%E%%$'D($F%%'$'&'$($'$$$%'$'E%#(%$$E$'$F$F%'$'#(($$(%$$E$($&$&$F$F#(%%%'$'$$%$$&$(%)%'%'%%'$'%%$E&%%'$(%'%'%'%'%'&'%%$&&&$'D$'%&%'($&%'&)$$(%'&%%%%$$&%&($%(&(%%$$%*,''..%'-'-1$,+,-'-%$%$&$&(%$&%&&)$*$&D'%&*'&'()''&'&$(%'%D$$%$$''$($%&$&$$%&%)%'%&$(%')'$%%%''%$&$'$%&$'&%%&%.+-')'-%.,(%&&D&&%(%'&&%$&'&$$&'%$'%)%&($%$%&$(%E%$%%'$'$%%&%($%'D$%%&%%&%'%'%'%(%'&$'$'$$*&'$K%E#(D&%%&$'&%$&&)')')%%'$(%$$'$/$E$%D'%$&&&&F&%&($($)$$&%%$($(%E$$$F%'$$%)%&#F%D&D$,(-%D%D&D$-$(%'$'%'%E%$&D&E&%&'%&(%*$D&%F(D$&&&%'%&(F%%%$$'$$%&%''$(%%F%'%'&E%')$$E$E%$&$'D'H&D%&%$&$$'%&%&$$%$&$%$$&$'%D%&%%%$&*(-&$'D'H&D'$%&%$&%($$&$FE$&%(D(F(%)$)$&%(%)$)$$&'('E'D%(%$&&&D'$(E$'%&(D(D%,%&($$%&&&D&D%*)+%%'$($%&%&%((%%%'D'$'F*%,D&%(E&$'D'$'F*%,D$&E'%%%.0%,(1%$$%$&&&%$(%'%E%'%E&D%(%'&D&D'F%'&G%F$'%''$(%%'#%D(%%$&G$%$$'%'%%%%%'$'$'%D$&E'%$$'%$$&$'%&&'%&%$$'%&%(&$&&$F$&%&%&$$%&%$&%(%F$F$%'%%%(%$$&E'%%D(&&)%D&$'#&F$''&&'$&$$%$(&&&&&$&'$E$%&$%'%&$$%*%$$()$'%%%'''$'&'%($'$G%'&'&$$$*%EE&$$%$%%%&%$&$')'*'%'*(&(&'&%&($%%&%&&%%&(''''&$'%%&%'$F%$$(#F$&$F$($F$-'&%&(%E%#(%%%'$'$&$F&&%&%)%%'$'$'%E&%%'%'$(%'$'%'%'%'%'&'%'$%'&%('$'%&%'($&%'&)$$(%'&%%%%$$&%(%&($%%$&'&'''$%%E$$(%'%D$''$($%$&$$,-'(./%(-,+(.(-(-%%%-$'%&%$$()'$'$'&%%&%&&D&&%($&'%%)$'$(%E%$%%&%($$(%'%%'$'$''$)$$#)$'$$%$%%&&%&%$&&%&%%&%&&%)%&%$$&'$'$$'%''$(%E%%%%'%)'$%%$E&&$'%'&$%)(+E$$'($($%$&&&$'$&$'$&$'$&%&'&'$'$/&&%)%%&%%$&$'D$(%$&$'%%E$()&&$$'(D&%(D%&($(&+%'$($(&+%%$&&($&$$'$F%'%'%'$&'$%0+&&%$%&$&&&$'&&'&%'$&'&'&&)%+$)&,$'%'%($%%')'*'%'*(&(&'&%$%%%$F$F$F$&$&&'&&$'&&'(%&'&'&%'$&'&&)%+$)&,$'%'%($$'%''$(%%'D'#)%$$&$(%'%$$&$($E$(('&%(&($%,(&&&%&&&E&$'E&($)%($%%$&%$&&&&&D'&%%$($'%)+'+'/%+$+(0%&&&$&(&'&%&'%)$F&$%&%'$'%1*-#'$&D(%%$'&&D'%$$'%'%&$(%DD($''$%&$()%&&%&$'E$$'%E$)%,%.,(%&%%'$'&%+$()%&&%&%&$F$'%'%%'$$'E%$)#'$&'$$'$(%+&(&*&&'$'(&$'%&('K/D(J/D&('..($%$'$%&&&%%'%'&$$E$'$G'D$F$'$'$F%G(D&F(D$)#($(&%($%'$E$F$$$$%'$F#'%&%%$'$E$'%&$$$'%&$&$&$'%E&&%'$'%&$F%'$(%&$&$(C)&$$'%$D%$E$&$F$F$&E%#)$(%$$&$(%%$E$&$)$F$F$%%%0@0000H8H40H000047P00P@001000@0B0HP@:H9T8P000LB8d@800@I0<110000QQ8400P10030005940@410020000Q02000@0200000@P0101@8000440400000000808000000000@00000000P`0000000040400@0004<000000000008000030000000000P020T400020@0@00000000000000000000000000P0000000400400000400220080000100000000000000000P000000000000P000000@00402000000000@00000000000000000000040000000000000", '\xC6&\xC1\u0102\xC2\u0410\u{1D504}\xC0\u0391\u0100\u2A53\u0104\u{1D538}\u2061\xC5\u{1D49C}\u2254\xC3\xC4\u2216\u2AE7\u2306\u0411\u2235\u212C\u0392\u{1D505}\u{1D539}\u02D8\u212C\u224E\u0427\xA9\u0106\u22D2\u2145\u212D\u010C\xC7\u0108\u2230\u010A\xB8\xB7\u212D\u03A7\u2299\u2296\u2295\u2297\u2232\u201D\u2019\u2237\u2A74\u2261\u222F\u222E\u2102\u2210\u2233\u2A2F\u{1D49E}\u22D3\u224D\u2145\u2911\u0402\u0405\u040F\u2021\u21A1\u2AE4\u010E\u0414\u2207\u0394\u{1D507}\xB4\u02D9\u02DD`\u02DC\u22C4\u2146\u{1D53B}\xA8\u20DC\u2250\u222F\xA8\u21D3\u21D0\u21D4\u2AE4\u27F8\u27FA\u27F9\u21D2\u22A8\u21D1\u21D5\u2225\u2193\u2913\u21F5\u0311\u2950\u295E\u21BD\u2956\u295F\u21C1\u2957\u22A4\u21A7\u21D3\u{1D49F}\u0110\u014A\xD0\xC9\u011A\xCA\u042D\u0116\u{1D508}\xC8\u2208\u0112\u25FB\u25AB\u0118\u{1D53C}\u0395\u2A75\u2242\u21CC\u2130\u2A73\u0397\xCB\u2203\u2147\u0424\u{1D509}\u25FC\u25AA\u{1D53D}\u2200\u2131\u2131\u0403>\u0393\u03DC\u011E\u0122\u011C\u0413\u0120\u{1D50A}\u22D9\u{1D53E}\u2265\u22DB\u2267\u2AA2\u2277\u2A7E\u2273\u{1D4A2}\u226B\u042A\u02C7^\u0124\u210C\u210B\u210D\u2500\u210B\u0126\u224E\u224F\u0415\u0132\u0401\xCD\xCE\u0418\u0130\u2111\xCC\u2111\u012A\u2148\u21D2\u222C\u222B\u22C2\u2063\u2062\u012E\u{1D540}\u0399\u2110\u0128\u0406\xCF\u0134\u0419\u{1D50D}\u{1D541}\u{1D4A5}\u0408\u0404\u0425\u040C\u039A\u0136\u041A\u{1D50E}\u{1D542}\u{1D4A6}\u0409<\u0139\u039B\u27EA\u2112\u219E\u013D\u013B\u041B\u27E8\u2190\u21E4\u21C6\u2308\u27E6\u2961\u21C3\u2959\u230A\u2194\u294E\u22A3\u21A4\u295A\u22B2\u29CF\u22B4\u2951\u2960\u21BF\u2958\u21BC\u2952\u21D0\u21D4\u22DA\u2266\u2276\u2AA1\u2A7D\u2272\u{1D50F}\u22D8\u21DA\u013F\u27F5\u27F7\u27F6\u27F8\u27FA\u27F9\u{1D543}\u2199\u2198\u2112\u21B0\u0141\u226A\u2905\u041C\u205F\u2133\u{1D510}\u2213\u{1D544}\u2133\u039C\u040A\u0143\u0147\u0145\u041D\u200B\u200B\u200B\u200B\u226B\u226A\n\u{1D511}\u2060\xA0\u2115\u2AEC\u2262\u226D\u2226\u2209\u2260\u2242\u0338\u2204\u226F\u2271\u2267\u0338\u226B\u0338\u2279\u2A7E\u0338\u2275\u224E\u0338\u224F\u0338\u22EA\u29CF\u0338\u22EC\u226E\u2270\u2278\u226A\u0338\u2A7D\u0338\u2274\u2AA2\u0338\u2AA1\u0338\u2280\u2AAF\u0338\u22E0\u220C\u22EB\u29D0\u0338\u22ED\u228F\u0338\u22E2\u2290\u0338\u22E3\u2282\u20D2\u2288\u2281\u2AB0\u0338\u22E1\u227F\u0338\u2283\u20D2\u2289\u2241\u2244\u2247\u2249\u2224\u{1D4A9}\xD1\u039D\u0152\xD3\xD4\u041E\u0150\u{1D512}\xD2\u014C\u03A9\u039F\u{1D546}\u201C\u2018\u2A54\u{1D4AA}\xD8\xD5\u2A37\xD6\u203E\u23DE\u23B4\u23DC\u2202\u041F\u{1D513}\u03A6\u03A0\xB1\u210C\u2119\u2ABB\u227A\u2AAF\u227C\u227E\u2033\u220F\u2237\u221D\u{1D4AB}\u03A8"\u{1D514}\u211A\u{1D4AC}\u2910\xAE\u0154\u27EB\u21A0\u2916\u0158\u0156\u0420\u211C\u220B\u21CB\u296F\u211C\u03A1\u27E9\u2192\u21E5\u21C4\u2309\u27E7\u295D\u21C2\u2955\u230B\u22A2\u21A6\u295B\u22B3\u29D0\u22B5\u294F\u295C\u21BE\u2954\u21C0\u2953\u21D2\u211D\u2970\u21DB\u211B\u21B1\u29F4\u0429\u0428\u042C\u015A\u2ABC\u0160\u015E\u015C\u0421\u{1D516}\u2193\u2190\u2192\u2191\u03A3\u2218\u{1D54A}\u221A\u25A1\u2293\u228F\u2291\u2290\u2292\u2294\u{1D4AE}\u22C6\u22D0\u22D0\u2286\u227B\u2AB0\u227D\u227F\u220B\u2211\u22D1\u2283\u2287\u22D1\xDE\u2122\u040B\u0426	\u03A4\u0164\u0162\u0422\u{1D517}\u2234\u0398\u205F\u200A\u2009\u223C\u2243\u2245\u2248\u{1D54B}\u20DB\u{1D4AF}\u0166\xDA\u219F\u2949\u040E\u016C\xDB\u0423\u0170\u{1D518}\xD9\u016A_\u23DF\u23B5\u23DD\u22C3\u228E\u0172\u{1D54C}\u2191\u2912\u21C5\u2195\u296E\u22A5\u21A5\u21D1\u21D5\u2196\u2197\u03D2\u03A5\u016E\u{1D4B0}\u0168\xDC\u22AB\u2AEB\u0412\u22A9\u2AE6\u22C1\u2016\u2016\u2223|\u2758\u2240\u200A\u{1D519}\u{1D54D}\u{1D4B1}\u22AA\u0174\u22C0\u{1D51A}\u{1D54E}\u{1D4B2}\u{1D51B}\u039E\u{1D54F}\u{1D4B3}\u042F\u0407\u042E\xDD\u0176\u042B\u{1D51C}\u{1D550}\u{1D4B4}\u0178\u0416\u0179\u017D\u0417\u017B\u200B\u0396\u2128\u2124\u{1D4B5}\xE1\u0103\u223E\u223E\u0333\u223F\xE2\xB4\u0430\xE6\u2061\u{1D51E}\xE0\u2135\u2135\u03B1\u0101\u2A3F&\u2227\u2A55\u2A5C\u2A58\u2A5A\u2220\u29A4\u2220\u2221\u29A8\u29A9\u29AA\u29AB\u29AC\u29AD\u29AE\u29AF\u221F\u22BE\u299D\u2222\xC5\u237C\u0105\u{1D552}\u2248\u2A70\u2A6F\u224A\u224B\'\u2248\u224A\xE5\u{1D4B6}*\u2248\u224D\xE3\xE4\u2233\u2A11\u2AED\u224C\u03F6\u2035\u223D\u22CD\u22BD\u2305\u2305\u23B5\u23B6\u224C\u0431\u201E\u2235\u2235\u29B0\u03F6\u212C\u03B2\u2136\u226C\u{1D51F}\u22C2\u25EF\u22C3\u2A00\u2A01\u2A02\u2A06\u2605\u25BD\u25B3\u2A04\u22C1\u22C0\u290D\u29EB\u25AA\u25B4\u25BE\u25C2\u25B8\u2423\u2592\u2591\u2593\u2588=\u20E5\u2261\u20E5\u2310\u{1D553}\u22A5\u22A5\u22C8\u2557\u2554\u2556\u2553\u2550\u2566\u2569\u2564\u2567\u255D\u255A\u255C\u2559\u2551\u256C\u2563\u2560\u256B\u2562\u255F\u29C9\u2555\u2552\u2510\u250C\u2500\u2565\u2568\u252C\u2534\u229F\u229E\u22A0\u255B\u2558\u2518\u2514\u2502\u256A\u2561\u255E\u253C\u2524\u251C\u2035\u02D8\xA6\u{1D4B7}\u204F\u223D\u22CD\\\u29C5\u27C8\u2022\u2022\u224E\u2AAE\u224F\u224F\u0107\u2229\u2A44\u2A49\u2A4B\u2A47\u2A40\u2229\uFE00\u2041\u02C7\u2A4D\u010D\xE7\u0109\u2A4C\u2A50\u010B\xB8\u29B2\xA2\xB7\u{1D520}\u0447\u2713\u2713\u03C7\u25CB\u29C3\u02C6\u2257\u21BA\u21BB\xAE\u24C8\u229B\u229A\u229D\u2257\u2A10\u2AEF\u29C2\u2663\u2663:\u2254\u2254,@\u2201\u2218\u2201\u2102\u2245\u2A6D\u222E\u{1D554}\u2210\xA9\u2117\u21B5\u2717\u{1D4B8}\u2ACF\u2AD1\u2AD0\u2AD2\u22EF\u2938\u2935\u22DE\u22DF\u21B6\u293D\u222A\u2A48\u2A46\u2A4A\u228D\u2A45\u222A\uFE00\u21B7\u293C\u22DE\u22DF\u22CE\u22CF\xA4\u21B6\u21B7\u22CE\u22CF\u2232\u2231\u232D\u21D3\u2965\u2020\u2138\u2193\u2010\u22A3\u290F\u02DD\u010F\u0434\u2146\u2021\u21CA\u2A77\xB0\u03B4\u29B1\u297F\u{1D521}\u21C3\u21C2\u22C4\u22C4\u2666\u2666\xA8\u03DD\u22F2\xF7\xF7\u22C7\u22C7\u0452\u231E\u230D$\u{1D555}\u02D9\u2250\u2251\u2238\u2214\u22A1\u2306\u2193\u21CA\u21C3\u21C2\u2910\u231F\u230C\u{1D4B9}\u0455\u29F6\u0111\u22F1\u25BF\u25BE\u21F5\u296F\u29A6\u045F\u27FF\u2A77\u2251\xE9\u2A6E\u011B\u2256\xEA\u2255\u044D\u0117\u2147\u2252\u{1D522}\u2A9A\xE8\u2A96\u2A98\u2A99\u23E7\u2113\u2A95\u2A97\u0113\u2205\u2205\u2205\u2003\u2004\u2005\u014B\u2002\u0119\u{1D556}\u22D5\u29E3\u2A71\u03B5\u03B5\u03F5\u2256\u2255\u2242\u2A96\u2A95=\u225F\u2261\u2A78\u29E5\u2253\u2971\u212F\u2250\u2242\u03B7\xF0\xEB\u20AC!\u2203\u2130\u2147\u2252\u0444\u2640\uFB03\uFB00\uFB04\u{1D523}\uFB01fj\u266D\uFB02\u25B1\u0192\u{1D557}\u2200\u22D4\u2AD9\u2A0D\xBD\u2153\xBC\u2155\u2159\u215B\u2154\u2156\xBE\u2157\u215C\u2158\u215A\u215D\u215E\u2044\u2322\u{1D4BB}\u2267\u2A8C\u01F5\u03B3\u03DD\u2A86\u011F\u011D\u0433\u0121\u2265\u22DB\u2265\u2267\u2A7E\u2A7E\u2AA9\u2A80\u2A82\u2A84\u22DB\uFE00\u2A94\u{1D524}\u226B\u22D9\u2137\u0453\u2277\u2A92\u2AA5\u2AA4\u2269\u2A8A\u2A8A\u2A88\u2A88\u2269\u22E7\u{1D558}`\u210A\u2273\u2A8E\u2A90>\u2AA7\u2A7A\u22D7\u2995\u2A7C\u2A86\u2978\u22D7\u22DB\u2A8C\u2277\u2273\u2269\uFE00\u2269\uFE00\u21D4\u200A\xBD\u210B\u044A\u2194\u2948\u21AD\u210F\u0125\u2665\u2665\u2026\u22B9\u{1D525}\u2925\u2926\u21FF\u223B\u21A9\u21AA\u{1D559}\u2015\u{1D4BD}\u210F\u0127\u2043\u2010\xED\u2063\xEE\u0438\u0435\xA1\u21D4\u{1D526}\xEC\u2148\u2A0C\u222D\u29DC\u2129\u0133\u012B\u2111\u2110\u2111\u0131\u22B7\u01B5\u2208\u2105\u221E\u29DD\u0131\u222B\u22BA\u2124\u22BA\u2A17\u2A3C\u0451\u012F\u{1D55A}\u03B9\u2A3C\xBF\u{1D4BE}\u2208\u22F9\u22F5\u22F4\u22F3\u2208\u2062\u0129\u0456\xEF\u0135\u0439\u{1D527}\u0237\u{1D55B}\u{1D4BF}\u0458\u0454\u03BA\u03F0\u0137\u043A\u{1D528}\u0138\u0445\u045C\u{1D55C}\u{1D4C0}\u21DA\u21D0\u291B\u290E\u2266\u2A8B\u2962\u013A\u29B4\u2112\u03BB\u27E8\u2991\u27E8\u2A85\xAB\u2190\u21E4\u291F\u291D\u21A9\u21AB\u2939\u2973\u21A2\u2AAB\u2919\u2AAD\u2AAD\uFE00\u290C\u2772{[\u298B\u298F\u298D\u013E\u013C\u2308{\u043B\u2936\u201C\u201E\u2967\u294B\u21B2\u2264\u2190\u21A2\u21BD\u21BC\u21C7\u2194\u21C6\u21CB\u21AD\u22CB\u22DA\u2264\u2266\u2A7D\u2A7D\u2AA8\u2A7F\u2A81\u2A83\u22DA\uFE00\u2A93\u2A85\u22D6\u22DA\u2A8B\u2276\u2272\u297C\u230A\u{1D529}\u2276\u2A91\u21BD\u21BC\u296A\u2584\u0459\u226A\u21C7\u231E\u296B\u25FA\u0140\u23B0\u23B0\u2268\u2A89\u2A89\u2A87\u2A87\u2268\u22E6\u27EC\u21FD\u27E6\u27F5\u27F7\u27FC\u27F6\u21AB\u21AC\u2985\u{1D55D}\u2A2D\u2A34\u2217_\u25CA\u25CA\u29EB(\u2993\u21C6\u231F\u21CB\u296D\u200E\u22BF\u2039\u{1D4C1}\u21B0\u2272\u2A8D\u2A8F[\u2018\u201A\u0142<\u2AA6\u2A79\u22D6\u22CB\u22C9\u2976\u2A7B\u2996\u25C3\u22B4\u25C2\u294A\u2966\u2268\uFE00\u2268\uFE00\u223A\xAF\u2642\u2720\u2720\u21A6\u21A6\u21A7\u21A4\u21A5\u25AE\u2A29\u043C\u2014\u2221\u{1D52A}\u2127\xB5\u2223*\u2AF0\xB7\u2212\u229F\u2238\u2A2A\u2ADB\u2026\u2213\u22A7\u{1D55E}\u2213\u{1D4C2}\u223E\u03BC\u22B8\u22B8\u22D9\u0338\u226B\u20D2\u226B\u0338\u21CD\u21CE\u22D8\u0338\u226A\u20D2\u226A\u0338\u21CF\u22AF\u22AE\u2207\u0144\u2220\u20D2\u2249\u2A70\u0338\u224B\u0338\u0149\u2249\u266E\u266E\u2115\xA0\u224E\u0338\u224F\u0338\u2A43\u0148\u0146\u2247\u2A6D\u0338\u2A42\u043D\u2013\u2260\u21D7\u2924\u2197\u2197\u2250\u0338\u2262\u2928\u2242\u0338\u2204\u2204\u{1D52B}\u2267\u0338\u2271\u2271\u2267\u0338\u2A7E\u0338\u2A7E\u0338\u2275\u226F\u226F\u21CE\u21AE\u2AF2\u220B\u22FC\u22FA\u220B\u045A\u21CD\u2266\u0338\u219A\u2025\u2270\u219A\u21AE\u2270\u2266\u0338\u2A7D\u0338\u2A7D\u0338\u226E\u2274\u226E\u22EA\u22EC\u2224\u{1D55F}\xAC\u2209\u22F9\u0338\u22F5\u0338\u2209\u22F7\u22F6\u220C\u220C\u22FE\u22FD\u2226\u2226\u2AFD\u20E5\u2202\u0338\u2A14\u2280\u22E0\u2AAF\u0338\u2280\u2AAF\u0338\u21CF\u219B\u2933\u0338\u219D\u0338\u219B\u22EB\u22ED\u2281\u22E1\u2AB0\u0338\u{1D4C3}\u2224\u2226\u2241\u2244\u2244\u2224\u2226\u22E2\u22E3\u2284\u2AC5\u0338\u2288\u2282\u20D2\u2288\u2AC5\u0338\u2281\u2AB0\u0338\u2285\u2AC6\u0338\u2289\u2283\u20D2\u2289\u2AC6\u0338\u2279\xF1\u2278\u22EA\u22EC\u22EB\u22ED\u03BD#\u2116\u2007\u22AD\u2904\u224D\u20D2\u22AC\u2265\u20D2>\u20D2\u29DE\u2902\u2264\u20D2<\u20D2\u22B4\u20D2\u2903\u22B5\u20D2\u223C\u20D2\u21D6\u2923\u2196\u2196\u2927\u24C8\xF3\u229B\u229A\xF4\u043E\u229D\u0151\u2A38\u2299\u29BC\u0153\u29BF\u{1D52C}\u02DB\xF2\u29C1\u29B5\u03A9\u222E\u21BA\u29BE\u29BB\u203E\u29C0\u014D\u03C9\u03BF\u29B6\u2296\u{1D560}\u29B7\u29B9\u2295\u2228\u21BB\u2A5D\u2134\u2134\xAA\xBA\u22B6\u2A56\u2A57\u2A5B\u2134\xF8\u2298\xF5\u2297\u2A36\xF6\u233D\u2225\xB6\u2225\u2AF3\u2AFD\u2202\u043F%.\u2030\u22A5\u2031\u{1D52D}\u03C6\u03D5\u2133\u260E\u03C0\u22D4\u03D6\u210F\u210E\u210F+\u2A23\u229E\u2A22\u2214\u2A25\u2A72\xB1\u2A26\u2A27\xB1\u2A15\u{1D561}\xA3\u227A\u2AB3\u2AB7\u227C\u2AAF\u227A\u2AB7\u227C\u2AAF\u2AB9\u2AB5\u22E8\u227E\u2032\u2119\u2AB5\u2AB9\u22E8\u220F\u232E\u2312\u2313\u221D\u221D\u227E\u22B0\u{1D4C5}\u03C8\u2008\u{1D52E}\u2A0C\u{1D562}\u2057\u{1D4C6}\u210D\u2A16?\u225F"\u21DB\u21D2\u291C\u290F\u2964\u223D\u0331\u0155\u221A\u29B3\u27E9\u2992\u29A5\u27E9\xBB\u2192\u2975\u21E5\u2920\u2933\u291E\u21AA\u21AC\u2945\u2974\u21A3\u219D\u291A\u2236\u211A\u290D\u2773}]\u298C\u298E\u2990\u0159\u0157\u2309}\u0440\u2937\u2969\u201D\u201D\u21B3\u211C\u211B\u211C\u211D\u25AD\xAE\u297D\u230B\u{1D52F}\u21C1\u21C0\u296C\u03C1\u03F1\u2192\u21A3\u21C1\u21C0\u21C4\u21CC\u21C9\u219D\u22CC\u02DA\u2253\u21C4\u21CC\u200F\u23B1\u23B1\u2AEE\u27ED\u21FE\u27E7\u2986\u{1D563}\u2A2E\u2A35)\u2994\u2A12\u21C9\u203A\u{1D4C7}\u21B1]\u2019\u2019\u22CC\u22CA\u25B9\u22B5\u25B8\u29CE\u2968\u211E\u015B\u201A\u227B\u2AB4\u2AB8\u0161\u227D\u2AB0\u015F\u015D\u2AB6\u2ABA\u22E9\u2A13\u227F\u0441\u22C5\u22A1\u2A66\u21D8\u2925\u2198\u2198\xA7;\u2929\u2216\u2216\u2736\u{1D530}\u2322\u266F\u0449\u0448\u2223\u2225\xAD\u03C3\u03C2\u03C2\u223C\u2A6A\u2243\u2243\u2A9E\u2AA0\u2A9D\u2A9F\u2246\u2A24\u2972\u2190\u2216\u2A33\u29E4\u2223\u2323\u2AAA\u2AAC\u2AAC\uFE00\u044C/\u29C4\u233F\u{1D564}\u2660\u2660\u2225\u2293\u2293\uFE00\u2294\u2294\uFE00\u228F\u2291\u228F\u2291\u2290\u2292\u2290\u2292\u25A1\u25A1\u25AA\u25AA\u2192\u{1D4C8}\u2216\u2323\u22C6\u2606\u2605\u03F5\u03D5\xAF\u2282\u2AC5\u2ABD\u2286\u2AC3\u2AC1\u2ACB\u228A\u2ABF\u2979\u2282\u2286\u2AC5\u228A\u2ACB\u2AC7\u2AD5\u2AD3\u227B\u2AB8\u227D\u2AB0\u2ABA\u2AB6\u22E9\u227F\u2211\u266A\u2283\xB9\xB2\xB3\u2AC6\u2ABE\u2AD8\u2287\u2AC4\u27C9\u2AD7\u297B\u2AC2\u2ACC\u228B\u2AC0\u2283\u2287\u2AC6\u228B\u2ACC\u2AC8\u2AD4\u2AD6\u21D9\u2926\u2199\u2199\u292A\xDF\u2316\u03C4\u23B4\u0165\u0163\u0442\u20DB\u2315\u{1D531}\u2234\u2234\u03B8\u03D1\u03D1\u2248\u223C\u2009\u2248\u223C\xFE\u02DC\xD7\u22A0\u2A31\u2A30\u222D\u2928\u22A4\u2336\u2AF1\u{1D565}\u2ADA\u2929\u2034\u2122\u25B5\u25BF\u25C3\u22B4\u225C\u25B9\u22B5\u25EC\u225C\u2A3A\u2A39\u29CD\u2A3B\u23E2\u{1D4C9}\u0446\u045B\u0167\u226C\u219E\u21A0\u21D1\u2963\xFA\u2191\u045E\u016D\xFB\u0443\u21C5\u0171\u296E\u297E\u{1D532}\xF9\u21BF\u21BE\u2580\u231C\u231C\u230F\u25F8\u016B\xA8\u0173\u{1D566}\u2191\u2195\u21BF\u21BE\u228E\u03C5\u03D2\u03C5\u21C8\u231D\u231D\u230E\u016F\u25F9\u{1D4CA}\u22F0\u0169\u25B5\u25B4\u21C8\xFC\u29A7\u21D5\u2AE8\u2AE9\u22A8\u299C\u03F5\u03F0\u2205\u03D5\u03D6\u221D\u2195\u03F1\u03C2\u228A\uFE00\u2ACB\uFE00\u228B\uFE00\u2ACC\uFE00\u03D1\u22B2\u22B3\u0432\u22A2\u2228\u22BB\u225A\u22EE||\u{1D533}\u22B2\u2282\u20D2\u2283\u20D2\u{1D567}\u221D\u22B3\u{1D4CB}\u2ACB\uFE00\u228A\uFE00\u2ACC\uFE00\u228B\uFE00\u299A\u0175\u2A5F\u2227\u2259\u2118\u{1D534}\u{1D568}\u2118\u2240\u2240\u{1D4CC}\u22C2\u25EF\u22C3\u25BD\u{1D535}\u27FA\u27F7\u03BE\u27F8\u27F5\u27FC\u22FB\u2A00\u{1D569}\u2A01\u2A02\u27F9\u27F6\u{1D4CD}\u2A06\u2A04\u25B3\u22C1\u22C0\xFD\u044F\u0177\u044B\xA5\u{1D536}\u0457\u{1D56A}\u{1D4CE}\u044E\xFF\u017A\u017E\u0437\u017C\u2128\u03B6\u{1D537}\u0436\u21DD\u{1D56B}\u{1D4CF}\u200D\u200C'];
-
-// node_modules/dom-serializer/node_modules/entities/dist/internal/decode-data-format.js
-var META_BIAS = 35;
-var HEADER_BIAS = 48;
-var HEADER_LENGTH = 6;
-var CHOICE_BITS_PER_CHAR = 6;
-var BUCKET_HASH_1 = 2654435761;
-var BUCKET_HASH_2 = 2246822507;
-var PAIR_TABLE_SIZE = 1024;
-var CHAR_REMAP = (() => {
-  const remap = new Uint8Array(128);
-  for (let code = 48; code <= 57; code++)
-    remap[code] = code - 47;
-  for (let code = 65; code <= 90; code++)
-    remap[code] = code - 54;
-  for (let code = 97; code <= 122; code++)
-    remap[code] = code - 60;
-  return remap;
-})();
-function exactKey(text, nameStart, length) {
-  return text.charCodeAt(nameStart) << 25 | text.charCodeAt(nameStart + 1) << 18 | text.charCodeAt(nameStart + length - 2) << 11 | CHAR_REMAP[text.charCodeAt(nameStart + length - 1)] << 5 | length;
-}
-function pairIndex(c0, c13) {
-  return (c0 * 3 << 3 ^ c13) & PAIR_TABLE_SIZE - 1;
-}
-function bucketOne(key, buckets) {
-  return (Math.imul(key, BUCKET_HASH_1) >>> 16) * buckets >>> 16;
-}
-function bucketTwo(key, buckets) {
-  return (Math.imul(key, BUCKET_HASH_2) >>> 16) * buckets >>> 16;
-}
-function initDecodeData(packed) {
-  const [data, values] = packed;
-  const nameCount = data.charCodeAt(0) - HEADER_BIAS << 6 | data.charCodeAt(1) - HEADER_BIAS;
-  const suffixesLength = data.charCodeAt(2) - HEADER_BIAS << 6 | data.charCodeAt(3) - HEADER_BIAS;
-  const buckets = data.charCodeAt(4) - HEADER_BIAS << 6 | data.charCodeAt(5) - HEADER_BIAS;
-  const metaStart = HEADER_LENGTH + suffixesLength;
-  const choicesStart = metaStart + 2 * nameCount;
-  const slotCount = 2 * buckets;
-  const keys = new Int32Array(slotCount);
-  const slotMidOff = new Uint16Array(slotCount);
-  const slotValue = new Uint16Array(slotCount);
-  const lengthBits = new Uint32Array(PAIR_TABLE_SIZE);
-  const middleOffsets = /* @__PURE__ */ new Map();
-  const middles = [];
-  let name = "";
-  let suffixOffset = HEADER_LENGTH;
-  let valueOffset = 0;
-  for (let index = 0; index < nameCount; index++) {
-    const meta0 = data.charCodeAt(metaStart + 2 * index) - META_BIAS;
-    const meta1 = data.charCodeAt(metaStart + 2 * index + 1) - META_BIAS;
-    const prefixLength = meta0 & 31;
-    const length = prefixLength + (meta1 & 31);
-    const valueLength = (meta1 >> 5) + 1;
-    name = name.slice(0, prefixLength) + data.slice(suffixOffset, suffixOffset + length - prefixLength);
-    suffixOffset += length - prefixLength;
-    const key = exactKey(name, 0, length);
-    const choice = data.charCodeAt(choicesStart + Math.floor(index / CHOICE_BITS_PER_CHAR)) - HEADER_BIAS & 1 << index % CHOICE_BITS_PER_CHAR;
-    let slot = 2 * (choice === 0 ? bucketOne : bucketTwo)(key, buckets);
-    if (keys[slot] !== 0)
-      slot += 1;
-    keys[slot] = key;
-    if (length > 4) {
-      const middle = name.slice(2, length - 2);
-      const existing = middleOffsets.get(middle);
-      if (existing === void 0) {
-        middleOffsets.set(middle, middles.length);
-        slotMidOff[slot] = middles.length;
-        for (let middleIndex = 0; middleIndex < middle.length; middleIndex += 2) {
-          middles.push(middle.charCodeAt(middleIndex) | middle.charCodeAt(middleIndex + 1) << 16);
-        }
-      } else {
-        slotMidOff[slot] = existing;
-      }
-    }
-    const pair = pairIndex(name.charCodeAt(0), name.charCodeAt(1));
-    lengthBits[pair] |= length <= 16 ? 1 << length - 2 : 32768;
-    if ((meta0 & 32) !== 0) {
-      lengthBits[pair] |= 1 << length - 2 + 16;
-    }
-    slotValue[slot] = valueOffset << 2 | valueLength - 1 | (meta0 & 32) >> 4;
-    valueOffset += valueLength;
-  }
-  return {
-    keys,
-    buckets,
-    slotMidOff,
-    slotValue,
-    values,
-    lengthBits,
-    middles: new Uint32Array(middles)
-  };
-}
-
-// node_modules/dom-serializer/node_modules/entities/dist/decode.js
-var CHAR_AMP = 38;
-var CHAR_NUM = 35;
-var CHAR_SEMI = 59;
-var CHAR_EQUALS = 61;
-var CHAR_ZERO = 48;
-var CHAR_LOWER_A = 97;
-var CHAR_LOWER_X = 120;
-var CHAR_UPPER_A = 65;
-var TO_LOWER_BIT2 = 32;
-function isNumber3(code) {
-  return code - CHAR_ZERO >>> 0 <= 9;
-}
-function isAlphaNumeric(code) {
-  return isNumber3(code) || (code | TO_LOWER_BIT2) - CHAR_LOWER_A >>> 0 <= 25;
-}
-function isEntityInAttributeInvalidEnd2(code) {
-  return code === CHAR_EQUALS || isAlphaNumeric(code);
-}
-var DecodingMode2;
-(function(DecodingMode3) {
-  DecodingMode3[DecodingMode3["Legacy"] = 0] = "Legacy";
-  DecodingMode3[DecodingMode3["Strict"] = 1] = "Strict";
-  DecodingMode3[DecodingMode3["Attribute"] = 2] = "Attribute";
-})(DecodingMode2 || (DecodingMode2 = {}));
-var htmlDecode = /* @__PURE__ */ initDecodeData(htmlDecodeData);
-var htmlKeys = /* @__PURE__ */ (() => htmlDecode.keys)();
-var htmlBuckets = /* @__PURE__ */ (() => htmlDecode.buckets)();
-var htmlSlotMidOff = /* @__PURE__ */ (() => htmlDecode.slotMidOff)();
-var htmlLengthBits = /* @__PURE__ */ (() => htmlDecode.lengthBits)();
-var htmlMiddles = /* @__PURE__ */ (() => htmlDecode.middles)();
-var htmlSlotValue = /* @__PURE__ */ (() => htmlDecode.slotValue)();
-var htmlValues = /* @__PURE__ */ (() => htmlDecode.values)();
-function emitHtmlValue(packed) {
-  const off = packed >> 2;
-  return (packed & 1) === 0 ? htmlValues.charAt(off) : htmlValues.slice(off, off + (packed & 1) + 1);
-}
-function findSlotHtml(text, start, length) {
-  const c0 = text.charCodeAt(start);
-  const c13 = text.charCodeAt(start + 1);
-  const c2 = text.charCodeAt(start + length - 2);
-  const c3 = text.charCodeAt(start + length - 1);
-  if ((c0 | c13 | c2 | c3) > 127)
-    return -1;
-  const key = c0 << 25 | c13 << 18 | c2 << 11 | CHAR_REMAP[c3] << 5 | length;
-  let slot = 2 * ((Math.imul(key, BUCKET_HASH_1) >>> 16) * htmlBuckets >>> 16);
-  for (let attempt = 0; ; attempt++) {
-    if (htmlKeys[slot] === key && (length <= 4 || isMidMatchHtml(slot, text, start, length))) {
-      return slot;
-    }
-    if (htmlKeys[slot + 1] === key && (length <= 4 || isMidMatchHtml(slot + 1, text, start, length))) {
-      return slot + 1;
-    }
-    if (attempt === 1)
-      return -1;
-    slot = 2 * ((Math.imul(key, BUCKET_HASH_2) >>> 16) * htmlBuckets >>> 16);
-  }
-}
-function isMidMatchHtml(slot, text, start, length) {
-  let wordIndex = htmlSlotMidOff[slot];
-  let index = start + 2;
-  const end = start + length - 2;
-  while (index + 1 < end) {
-    if ((text.charCodeAt(index) | text.charCodeAt(index + 1) << 16) !== htmlMiddles[wordIndex++])
-      return false;
-    index += 2;
-  }
-  return index === end || text.charCodeAt(index) === (htmlMiddles[wordIndex] & 65535);
-}
-var NUMERIC_CONSUMED_SHIFT = 21;
-var NUMERIC_CODE_POINT_MASK = 2097151;
-var NUMERIC_CONSUMED_OVERFLOW = 2047;
-var longNumericConsumed = 0;
-function unpackConsumed(packed) {
-  const consumed = packed >>> NUMERIC_CONSUMED_SHIFT;
-  return consumed === NUMERIC_CONSUMED_OVERFLOW ? longNumericConsumed : consumed;
-}
-var numericDigits = /* @__PURE__ */ (() => {
-  const digits2 = new Uint8Array(128).fill(255);
-  for (let digit2 = 0; digit2 < 10; digit2++) {
-    digits2[CHAR_ZERO + digit2] = digit2;
-  }
-  for (let digit2 = 0; digit2 < 6; digit2++) {
-    digits2[CHAR_UPPER_A + digit2] = digit2 + 10;
-    digits2[CHAR_LOWER_A + digit2] = digit2 + 10;
-  }
-  return digits2;
-})();
-function parseNumericEntity(input, offset, isStrict) {
-  const inputLength = input.length;
-  let index = offset;
-  let codePoint = 0;
-  let digitsStart;
-  if ((input.charCodeAt(index) | TO_LOWER_BIT2) === CHAR_LOWER_X) {
-    index += 1;
-    digitsStart = index;
-    while (index < inputLength) {
-      const char = input.charCodeAt(index);
-      if (char >= 128)
-        break;
-      const digit2 = numericDigits[char];
-      if (digit2 <= 15) {
-        codePoint = codePoint * 16 + digit2;
-        index++;
-      } else {
-        break;
-      }
-    }
-  } else {
-    digitsStart = index;
-    while (index < inputLength) {
-      const char = input.charCodeAt(index);
-      if (char >= 128)
-        break;
-      const digit2 = numericDigits[char];
-      if (digit2 <= 9) {
-        codePoint = codePoint * 10 + digit2;
-        index++;
-      } else {
-        break;
-      }
-    }
-  }
-  if (index === digitsStart)
-    return 0;
-  if (codePoint > 1114111)
-    codePoint = 1114112;
-  let consumed = index - offset + 2;
-  if (index < inputLength && input.charCodeAt(index) === CHAR_SEMI) {
-    consumed += 1;
-  } else if (isStrict) {
-    return 0;
-  }
-  if (consumed >= NUMERIC_CONSUMED_OVERFLOW) {
-    longNumericConsumed = consumed;
-    consumed = NUMERIC_CONSUMED_OVERFLOW;
-  }
-  return consumed << NUMERIC_CONSUMED_SHIFT | codePoint;
-}
-function findLegacySlot(input, start, maxLength) {
-  let legacy = htmlLengthBits[pairIndex(input.charCodeAt(start), input.charCodeAt(start + 1))] >>> 16 & 31;
-  while (legacy !== 0) {
-    const top = 31 - Math.clz32(legacy);
-    legacy ^= 1 << top;
-    if (top + 2 > maxLength)
-      continue;
-    const slot = findSlotHtml(input, start, top + 2);
-    if (slot >= 0 && (htmlSlotValue[slot] & 2) !== 0) {
-      return slot << 3 | top + 2;
-    }
-  }
-  return -1;
-}
-function findLongClassMatch(input, start, mode) {
-  const length = input.slice(start, start + 32).indexOf(";");
-  if (length - 2 >>> 0 <= 29) {
-    const slot = findSlotHtml(input, start, length);
-    if (slot >= 0)
-      return slot << 6 | length + 1;
-  }
-  if (mode !== DecodingMode2.Strict) {
-    const packed = findLegacySlot(input, start, Math.min(31, input.length - start));
-    if (packed >= 0) {
-      const length2 = packed & 7;
-      if (mode !== DecodingMode2.Attribute || start + length2 >= input.length || !isEntityInAttributeInvalidEnd2(input.charCodeAt(start + length2)))
-        return packed >> 3 << 6 | length2;
-    }
-  }
-  return -1;
-}
-function nextOffset(input, last2) {
-  if (last2 >= input.length)
-    return -1;
-  return input.charCodeAt(last2) === CHAR_AMP ? last2 : input.indexOf("&", last2);
-}
-function decodeHtmlText(input, mode) {
-  const isLegacyAllowed = mode !== DecodingMode2.Strict;
-  let offset = input.indexOf("&");
-  if (offset < 0)
-    return input;
-  const inputLength = input.length;
-  let result = "";
-  let last2 = 0;
-  do {
-    const start = offset + 1;
-    if (start + 1 >= inputLength)
-      break;
-    const c0 = input.charCodeAt(start);
-    if (c0 === CHAR_AMP) {
-      offset = start;
-      continue;
-    }
-    if (c0 === CHAR_NUM) {
-      const packed = parseNumericEntity(input, start + 1, !isLegacyAllowed);
-      const consumed = unpackConsumed(packed);
-      if (consumed === 0) {
-        offset = input.indexOf("&", start);
-      } else {
-        if (last2 !== offset) {
-          result += input.slice(last2, offset);
-        }
-        result += codePointToString2(packed & NUMERIC_CODE_POINT_MASK);
-        last2 = offset + consumed;
-        offset = nextOffset(input, last2);
-      }
-      continue;
-    }
-    const bits = htmlLengthBits[pairIndex(c0, input.charCodeAt(start + 1))];
-    if ((bits & 32768) !== 0) {
-      const packed = findLongClassMatch(input, start, mode);
-      if (packed >= 0) {
-        if (last2 !== offset)
-          result += input.slice(last2, offset);
-        result += emitHtmlValue(htmlSlotValue[packed >> 6]);
-        last2 = start + (packed & 63);
-        offset = nextOffset(input, last2);
-      } else {
-        offset = input.indexOf("&", start);
-      }
-      continue;
-    }
-    let probed = bits & 32767;
-    let matched = -1;
-    while (probed !== 0) {
-      const low = probed & -probed;
-      probed ^= low;
-      const length = 33 - Math.clz32(low);
-      const end = start + length;
-      if (end > inputLength)
-        break;
-      const isTerminated = end < inputLength && input.charCodeAt(end) === CHAR_SEMI;
-      if (!(isTerminated || isLegacyAllowed && (bits >>> length + 14 & 1) !== 0))
-        continue;
-      const slot = findSlotHtml(input, start, length);
-      if (slot < 0)
-        continue;
-      if (isTerminated) {
-        matched = slot << 6 | 32 | length + 1;
-        break;
-      }
-      if ((htmlSlotValue[slot] & 2) !== 0) {
-        matched = slot << 6 | length;
-      }
-    }
-    if (matched >= 0) {
-      const length = matched & 31;
-      if ((matched & 32) !== 0 || mode !== DecodingMode2.Attribute || start + length >= inputLength || !isEntityInAttributeInvalidEnd2(input.charCodeAt(start + length))) {
-        if (last2 !== offset)
-          result += input.slice(last2, offset);
-        result += emitHtmlValue(htmlSlotValue[matched >> 6]);
-        last2 = start + length;
-        offset = nextOffset(input, last2);
-        continue;
-      }
-    }
-    offset = input.indexOf("&", start + 1);
-  } while (offset >= 0);
-  return result + input.slice(last2);
-}
-function decodeHTMLAttribute(htmlAttribute) {
-  return decodeHtmlText(htmlAttribute, DecodingMode2.Attribute);
-}
-
-// node_modules/dom-serializer/node_modules/entities/dist/escape.js
+// node_modules/entities/dist/escape.js
 function getEscape(char) {
   return char === 34 ? "&quot;" : char === 38 ? "&amp;" : char === 39 ? "&apos;" : char === 60 ? "&lt;" : char === 62 ? "&gt;" : "&nbsp;";
 }
@@ -34308,7 +33917,7 @@ function encodeXML(input) {
       continue;
     }
     const cp = input.codePointAt(index);
-    out += `&#${cp};`;
+    out += `&#x${cp.toString(16)};`;
     if (cp !== char)
       index++;
     last2 = index += 1;
@@ -34335,7 +33944,7 @@ function escapeWithRegex(re, data) {
   } while (re.test(data));
   return out + data.substring(last2);
 }
-var attributeEscapeRegex = /["&<>\u{A0}]/gu;
+var attributeEscapeRegex = /["&\u{A0}]/gu;
 function escapeAttribute(data) {
   return escapeWithRegex(attributeEscapeRegex, data);
 }
@@ -34344,7 +33953,7 @@ function escapeText(data) {
   return escapeWithRegex(textEscapeRegex, data);
 }
 
-// node_modules/dom-serializer/node_modules/entities/dist/index.js
+// node_modules/entities/dist/index.js
 var EntityLevel;
 (function(EntityLevel2) {
   EntityLevel2[EntityLevel2["XML"] = 0] = "XML";
@@ -34364,133 +33973,32 @@ var elementNames = new Map("altGlyph altGlyphDef altGlyphItem animateColor anima
 var attributeNames = new Map("definitionURL attributeName attributeType baseFrequency baseProfile calcMode clipPathUnits diffuseConstant edgeMode filterUnits glyphRef gradientTransform gradientUnits kernelMatrix kernelUnitLength keyPoints keySplines keyTimes lengthAdjust limitingConeAngle markerHeight markerUnits markerWidth maskContentUnits maskUnits numOctaves pathLength patternContentUnits patternTransform patternUnits pointsAtX pointsAtY pointsAtZ preserveAlpha preserveAspectRatio primitiveUnits refX refY repeatCount repeatDur requiredExtensions requiredFeatures specularConstant specularExponent spreadMethod startOffset stdDeviation stitchTiles surfaceScale systemLanguage tableValues targetX targetY textLength viewBox viewTarget xChannelSelector yChannelSelector zoomAndPan".split(" ").map((name) => [name.toLowerCase(), name]));
 
 // node_modules/dom-serializer/dist/index.js
-var unencodedElements = new Set("style script xmp iframe noembed noframes plaintext".split(" "));
+var unencodedElements = new Set("style script xmp iframe noembed noframes plaintext noscript".split(" "));
 var voidElements2 = new Set("area base basefont br col command embed frame hr img input isindex keygen link meta param source track wbr".split(" "));
 var foreignElements = /* @__PURE__ */ new Set(["svg", "math"]);
 var foreignModeIntegrationPoints = new Set("mi mo mn ms mtext annotation-xml foreignObject desc title".split(" "));
-var mathIntegrationPoints = /* @__PURE__ */ new Set(["mi", "mo", "mn", "ms", "mtext"]);
-var reHtmlEncoding = /^(?:text\/html|application\/xhtml\+xml)$/i;
 function render2(node, options = {}) {
-  let nodes = "length" in node ? node : [node];
-  const first = nodes.length === 1 ? nodes[0] : void 0;
-  if (first?.type === Root) {
-    nodes = first.children;
-  }
-  if (nodes.length === 0)
-    return "";
+  const nodes = "length" in node ? node : [node];
   const xmlMode = options.xmlMode ?? false;
-  return renderChildren(nodes, options, xmlMode);
+  let output = "";
+  for (let index = 0; index < nodes.length; index++) {
+    output += renderNode(nodes[index], options, xmlMode);
+  }
+  return output;
 }
 var dist_default = render2;
-function renderChildren(nodes, options, mode) {
+function renderChildren(children, options, xmlMode) {
   let output = "";
-  let index = 0;
-  let close = "";
-  let stack2;
-  let htmlAnnotations;
-  while (true) {
-    siblings: while (index < nodes.length) {
-      const node = nodes[index++];
-      switch (node.type) {
-        case Tag:
-        case Script:
-        case Style: {
-          const element2 = node;
-          let xmlMode = mode;
-          if (typeof xmlMode === "string") {
-            if (xmlMode === "foreign") {
-              element2.name = elementNames.get(element2.name) ?? element2.name;
-            }
-            const parent = element2.parent;
-            if (parent) {
-              if (options.xmlMode === "foreign") {
-                if (foreignModeIntegrationPoints.has(parent.name)) {
-                  xmlMode = false;
-                }
-              } else if (xmlMode === "foreign") {
-                switch (parent.name) {
-                  case "foreignObject":
-                  case "desc":
-                  case "title": {
-                    xmlMode = false;
-                  }
-                }
-              } else if (mathIntegrationPoints.has(parent.name) && // `mglyph` and `malignmark` stay MathML there
-              element2.name !== "mglyph" && element2.name !== "malignmark") {
-                xmlMode = false;
-              } else if (parent.name === "annotation-xml") {
-                if (element2.name === "svg") {
-                  xmlMode = "foreign";
-                } else {
-                  let isHtml = htmlAnnotations?.get(parent);
-                  if (isHtml === void 0) {
-                    isHtml = hasHtmlEncoding(parent.attribs, options);
-                    if (parent.children.length > 1) {
-                      htmlAnnotations ??= /* @__PURE__ */ new Map();
-                      htmlAnnotations.set(parent, isHtml);
-                    }
-                  }
-                  if (isHtml)
-                    xmlMode = false;
-                }
-              }
-            }
-          }
-          if (!xmlMode && foreignElements.has(element2.name)) {
-            xmlMode = element2.name === "math" && options.xmlMode !== "foreign" ? "math" : "foreign";
-          }
-          const { name, children } = element2;
-          const isVoid = !xmlMode && voidElements2.has(name);
-          let tag2 = `<${name}${formatAttributes(element2.attribs, options, xmlMode)}`;
-          if (children.length === 0 && (xmlMode ? options.selfClosingTags !== false || // `</br>` would be parsed as another `<br>`, also in foreign content
-          xmlMode !== true && name === "br" : options.selfClosingTags && isVoid)) {
-            tag2 += xmlMode ? "/>" : " />";
-          } else {
-            tag2 += ">";
-            if (children.length === 1 && children[0].type === Text) {
-              tag2 += renderText(children[0], options, xmlMode);
-              if (!isVoid)
-                tag2 += `</${name}>`;
-            } else if (children.length > 0) {
-              const end = isVoid ? "" : `</${name}>`;
-              if (index < nodes.length) {
-                stack2 = { nodes, index, mode, close, parent: stack2 };
-                close = end;
-              } else {
-                close = end + close;
-              }
-              nodes = children;
-              index = 0;
-              mode = xmlMode;
-            } else if (!isVoid) {
-              tag2 += `</${name}>`;
-            }
-          }
-          output += tag2;
-          continue siblings;
-        }
-        case Root: {
-          if (index < nodes.length) {
-            stack2 = { nodes, index, mode, close, parent: stack2 };
-            close = "";
-          }
-          nodes = node.children;
-          index = 0;
-          continue siblings;
-        }
-        default: {
-          output += renderNode(node, options, mode);
-        }
-      }
-    }
-    output += close;
-    if (!stack2)
-      return output;
-    ({ nodes, index, mode, close, parent: stack2 } = stack2);
+  for (let index = 0; index < children.length; index++) {
+    output += renderNode(children[index], options, xmlMode);
   }
+  return output;
 }
 function renderNode(node, options, xmlMode) {
   switch (node.type) {
+    case Root: {
+      return renderChildren(node.children, options, xmlMode);
+    }
     case Directive: {
       return `<${node.data}>`;
     }
@@ -34500,47 +34008,63 @@ function renderNode(node, options, xmlMode) {
     case CDATA: {
       return `<![CDATA[${node.children[0].data}]]>`;
     }
+    case Script:
+    case Style:
+    case Tag: {
+      return renderTag(node, options, xmlMode);
+    }
     case Text: {
-      return renderText(node, options, xmlMode);
+      const element2 = node;
+      const data = element2.data || "";
+      if ((options.encodeEntities ?? options.decodeEntities) !== false && !(!xmlMode && element2.parent && unencodedElements.has(element2.parent.name))) {
+        return xmlMode || options.encodeEntities !== "utf8" ? encodeXML(data) : escapeText(data);
+      }
+      return data;
     }
   }
 }
-function renderText(element2, options, xmlMode) {
-  const data = element2.data || "";
-  if ((options.encodeEntities ?? options.decodeEntities) !== false && !(!xmlMode && element2.parent && unencodedElements.has(element2.parent.name))) {
-    return (xmlMode || options.encodeEntities !== "utf8" ? encodeXML : escapeText)(data);
+function renderTag(element2, options, xmlMode) {
+  if (xmlMode === "foreign") {
+    element2.name = elementNames.get(element2.name) ?? element2.name;
+    if (element2.parent && foreignModeIntegrationPoints.has(element2.parent.name)) {
+      xmlMode = false;
+    }
   }
-  return data;
+  if (!xmlMode && foreignElements.has(element2.name)) {
+    xmlMode = "foreign";
+  }
+  const { name, children } = element2;
+  const isVoid = !xmlMode && voidElements2.has(name);
+  let tag2 = `<${name}${formatAttributes(element2.attribs, options, xmlMode)}`;
+  if (children.length === 0 && (xmlMode ? options.selfClosingTags !== false : options.selfClosingTags && isVoid)) {
+    tag2 += xmlMode ? "/>" : " />";
+  } else {
+    tag2 += ">";
+    if (children.length > 0) {
+      tag2 += renderChildren(children, options, xmlMode);
+    }
+    if (!isVoid) {
+      tag2 += `</${name}>`;
+    }
+  }
+  return tag2;
 }
 function replaceQuotes(value) {
   return value.replaceAll('"', "&quot;");
-}
-function hasHtmlEncoding(attributes, options) {
-  for (const key in attributes) {
-    if (!Object.hasOwn(attributes, key) || key.toLowerCase() !== "encoding") {
-      continue;
-    }
-    let value = String(attributes[key]);
-    if ((options.encodeEntities ?? options.decodeEntities) === false) {
-      value = decodeHTMLAttribute(value);
-    }
-    return value === "text/html" || value === "application/xhtml+xml" || reHtmlEncoding.test(value);
-  }
-  return false;
 }
 function formatAttributes(attributes, options, xmlMode) {
   if (!attributes)
     return "";
   const encode12 = (options.encodeEntities ?? options.decodeEntities) === false ? replaceQuotes : xmlMode || options.encodeEntities !== "utf8" ? encodeXML : escapeAttribute;
-  const isForeign = typeof xmlMode === "string";
-  const isShowEmpty = !!(options.emptyAttrs ?? xmlMode);
+  const isForeign = xmlMode === "foreign";
+  const showEmpty = !!(options.emptyAttrs ?? xmlMode);
   let result = "";
   for (const key in attributes) {
     if (!Object.hasOwn(attributes, key))
       continue;
     const value = attributes[key];
     const k = isForeign ? attributeNames.get(key) ?? key : key;
-    result += !isShowEmpty && (value == null || value === "") ? ` ${k}` : ` ${k}="${encode12(value == null ? "" : String(value))}"`;
+    result += !showEmpty && (value == null || value === "") ? ` ${k}` : ` ${k}="${encode12(value == null ? "" : String(value))}"`;
   }
   return result;
 }
@@ -34553,116 +34077,52 @@ function getInnerHTML(node, options) {
   return hasChildren(node) ? node.children.map((node2) => getOuterHTML(node2, options)).join("") : "";
 }
 function getText(node) {
-  return collectText(node, "getText");
+  if (Array.isArray(node))
+    return node.map(getText).join("");
+  if (isTag2(node))
+    return node.name === "br" ? "\n" : getText(node.children);
+  if (isCDATA(node))
+    return getText(node.children);
+  if (isText(node))
+    return node.data;
+  return "";
 }
 function textContent(node) {
-  return collectText(node, "textContent");
+  if (Array.isArray(node))
+    return node.map(textContent).join("");
+  if (hasChildren(node) && !isComment(node)) {
+    return textContent(node.children);
+  }
+  if (isText(node))
+    return node.data;
+  return "";
 }
 function innerText(node) {
   if (Array.isArray(node))
     return node.map(innerText).join("");
-  return collectText(node.type === ElementType.Root ? node.children : node, "innerText");
-}
-function collectText(node, rule) {
-  let nodes = Array.isArray(node) ? node : readNode(node, rule);
-  if (typeof nodes === "string")
-    return nodes;
-  let end = nodes.length;
-  if (end === 0)
-    return "";
-  let text = "";
-  let parts = end > 1024 ? [] : void 0;
-  const parents = [];
-  const indices = [];
-  const ends = [];
-  let depth = 0;
-  let index = 0;
-  while (true) {
-    if (index >= end) {
-      if (depth === 0)
-        return parts ? parts.join("") : text;
-      nodes = parents[--depth];
-      index = indices[depth];
-      end = ends[depth];
-      continue;
-    }
-    const current = nodes[index++];
-    if (current === void 0)
-      continue;
-    const result = readNode(current, rule);
-    if (typeof result === "string") {
-      if (parts) {
-        if (result.length > 0)
-          parts.push(result);
-      } else
-        text += result;
-    } else if (result.length > 0) {
-      if (index < end) {
-        parents[depth] = nodes;
-        indices[depth] = index;
-        ends[depth++] = end;
-      }
-      nodes = result;
-      end = nodes.length;
-      index = 0;
-      if (!parts && end > 1024)
-        parts = [text];
-    }
+  if (hasChildren(node) && (node.type === ElementType.Tag || isCDATA(node))) {
+    return innerText(node.children);
   }
-}
-function readNode(node, rule) {
   if (isText(node))
     return node.data;
-  if (rule === "getText") {
-    if (isTag2(node))
-      return node.name === "br" ? "\n" : node.children;
-    return isCDATA(node) ? node.children : "";
-  }
-  if (rule === "textContent") {
-    return !isComment(node) && hasChildren(node) ? node.children : "";
-  }
-  return (node.type === ElementType.Tag || isCDATA(node)) && hasChildren(node) ? node.children : "";
+  return "";
 }
 
 // node_modules/domutils/dist/feeds.js
 function getFeed(document) {
   const feedRoot = getOneElement(isValidFeed, document);
-  if (!feedRoot)
-    return null;
-  const isAtom = feedRoot.name === "feed";
-  const itemName = isAtom ? "entry" : "item";
-  const items = [];
-  const lists = [feedRoot.children];
-  const indices = [0];
-  while (lists.length > 0) {
-    const top = lists.length - 1;
-    if (indices[top] >= lists[top].length) {
-      lists.pop();
-      indices.pop();
-      continue;
-    }
-    const node = lists[top][indices[top]++];
-    if (isTag2(node) && node.name === itemName) {
-      items.push(node);
-    } else if (hasChildren(node)) {
-      lists.push(node.children);
-      indices.push(0);
-    }
-  }
-  if (isAtom)
-    return getAtomFeed(feedRoot, items);
-  return getRssFeed(feedRoot, items);
+  return feedRoot ? feedRoot.name === "feed" ? getAtomFeed(feedRoot) : getRssFeed(feedRoot) : null;
 }
-function getAtomFeed(feedRoot, items) {
+function getAtomFeed(feedRoot) {
   const childs = feedRoot.children;
   const feed = {
     type: "atom",
-    items: items.map((item) => {
+    items: getElementsByTagName("entry", childs).map((item) => {
       const { children } = item;
       const entry = { media: getMediaElements(children) };
       addConditionally(entry, "id", "id", children);
       addConditionally(entry, "title", "title", children);
-      const href2 = getAtomLink(children);
+      const href2 = getOneElement("link", children)?.attribs["href"];
       if (href2) {
         entry.link = href2;
       }
@@ -34670,7 +34130,7 @@ function getAtomFeed(feedRoot, items) {
       if (description) {
         entry.description = description;
       }
-      const pubDate = fetch2("published", children) || fetch2("updated", children);
+      const pubDate = fetch2("updated", children);
       if (pubDate) {
         entry.pubDate = new Date(pubDate);
       }
@@ -34679,7 +34139,7 @@ function getAtomFeed(feedRoot, items) {
   };
   addConditionally(feed, "id", "id", childs);
   addConditionally(feed, "title", "title", childs);
-  const href = getAtomLink(childs);
+  const href = getOneElement("link", childs)?.attribs["href"];
   if (href) {
     feed.link = href;
   }
@@ -34688,85 +34148,15 @@ function getAtomFeed(feedRoot, items) {
   if (updated) {
     feed.updated = new Date(updated);
   }
-  const author = getAtomFeedAuthorEmail(childs);
-  if (author) {
-    feed.author = author;
-  }
+  addConditionally(feed, "author", "email", childs, true);
   return feed;
 }
-function getAtomFeedAuthorEmail(nodes) {
-  for (const node of nodes) {
-    if (!isTag2(node) || node.name !== "author")
-      continue;
-    const email3 = getAuthorEmail(node);
-    if (email3)
-      return email3;
-  }
-  const stack2 = [];
-  let children = nodes;
-  let index = 0;
-  while (true) {
-    if (index === children.length) {
-      const frame = stack2.pop();
-      if (!frame)
-        return void 0;
-      ({ children, index } = frame);
-      continue;
-    }
-    const node = children[index++];
-    if (isTag2(node)) {
-      const { name } = node;
-      if (name === "entry" || name === "feed")
-        continue;
-      if (name === "author") {
-        if (children !== nodes) {
-          const email3 = getAuthorEmail(node);
-          if (email3)
-            return email3;
-        }
-        continue;
-      }
-    } else if (!hasChildren(node)) {
-      continue;
-    }
-    const descendants = node.children;
-    if (descendants.length === 0)
-      continue;
-    if (index < children.length)
-      stack2.push({ children, index });
-    children = descendants;
-    index = 0;
-  }
-}
-function getAuthorEmail(author) {
-  const stack2 = [author];
-  let isInEmail = false;
-  let text = "";
-  for (let node = stack2.pop(); node; node = stack2.pop()) {
-    if (isInEmail) {
-      if (isText(node))
-        text += node.data;
-    } else if (isTag2(node) && node.name === "email") {
-      isInEmail = true;
-      stack2.length = 0;
-    }
-    if (!hasChildren(node))
-      continue;
-    const { children } = node;
-    for (let index = children.length - 1; index >= 0; index--) {
-      const child = children[index];
-      if (!isTag2(child) || child.name !== "author")
-        stack2.push(child);
-    }
-  }
-  return trimCopy(text);
-}
-function getRssFeed(feedRoot, items) {
+function getRssFeed(feedRoot) {
   const childs = getOneElement("channel", feedRoot.children)?.children ?? [];
   const feed = {
     type: feedRoot.name.substr(0, 3),
     id: "",
-    items: items.map((item) => {
+    items: getElementsByTagName("item", feedRoot.children).map((item) => {
       const { children } = item;
       const entry = { media: getMediaElements(children) };
       addConditionally(entry, "id", "guid", children);
@@ -34790,15 +34180,15 @@ function getRssFeed(feedRoot, items) {
   return feed;
 }
 var MEDIA_KEYS_STRING = ["url", "type", "lang"];
-var MEDIA_NUMBERS = [
-  ["fileSize", Number.parseInt],
-  ["bitrate", Number.parseFloat],
-  ["framerate", Number.parseFloat],
-  ["samplingrate", Number.parseFloat],
-  ["channels", Number.parseInt],
-  ["duration", Number.parseFloat],
-  ["height", Number.parseInt],
-  ["width", Number.parseInt]
+var MEDIA_KEYS_INT = [
+  "fileSize",
+  "bitrate",
+  "framerate",
+  "samplingrate",
+  "channels",
+  "duration",
+  "height",
+  "width"
 ];
 function getMediaElements(where) {
   return getElementsByTagName("media:content", where).map((element2) => {
@@ -34808,14 +34198,14 @@ function getMediaElements(where) {
       isDefault: !!attribs["isDefault"]
     };
     for (const attrib of MEDIA_KEYS_STRING) {
-      const value = attribs[attrib];
-      if (value)
-        media[attrib] = value;
+      if (attribs[attrib]) {
+        media[attrib] = attribs[attrib];
+      }
     }
-    for (const [attrib, parse4] of MEDIA_NUMBERS) {
-      const value = attribs[attrib];
-      if (value)
-        media[attrib] = parse4(value, 10);
+    for (const attrib of MEDIA_KEYS_INT) {
+      if (attribs[attrib]) {
+        media[attrib] = Number.parseInt(attribs[attrib], 10);
+      }
     }
     if (attribs["expression"]) {
       media.expression = attribs["expression"];
@@ -34826,60 +34216,34 @@ function getMediaElements(where) {
 function getOneElement(tagName, node) {
   return getElementsByTagName(tagName, node, true, 1)[0];
 }
-var ATOM_ALTERNATE = "http://www.iana.org/assignments/relation/alternate";
-function getAtomLink(nodes) {
-  let first;
-  for (const node of nodes) {
-    if (!isTag2(node) || node.name !== "link")
-      continue;
-    const { rel: relation } = node.attribs;
-    if (!relation || relation === "alternate" || relation === ATOM_ALTERNATE) {
-      return node.attribs["href"];
-    }
-    first ??= node;
-  }
-  return first?.attribs["href"];
+function fetch2(tagName, where, recurse = false) {
+  return textContent(getElementsByTagName(tagName, where, recurse, 1)).trim();
 }
-function fetch2(tagName, where, shouldRecurse = false) {
-  return trimCopy(textContent(getElementsByTagName(tagName, where, shouldRecurse, 1)));
-}
-function trimCopy(text) {
-  const trimmed = text.trim();
-  return trimmed.length === text.length ? trimmed : ` ${trimmed}`.slice(1);
-}
-function addConditionally(object2, property, tagName, where, shouldRecurse = false) {
-  const value = fetch2(tagName, where, shouldRecurse);
+function addConditionally(object2, property, tagName, where, recurse = false) {
+  const value = fetch2(tagName, where, recurse);
   if (value)
     object2[property] = value;
 }
 function isValidFeed(value) {
-  return ["rss", "feed", "rdf:RDF"].includes(value);
+  return value === "rss" || value === "feed" || value === "rdf:RDF";
 }
 
 // node_modules/domutils/dist/helpers.js
 function removeSubsets(nodes) {
-  if (nodes.length < 2)
-    return nodes;
-  const members = new Set(nodes);
-  const known = /* @__PURE__ */ new Map();
-  let kept = 0;
-  for (const node of members) {
-    let ancestor = node.parent;
-    while (ancestor && !members.has(ancestor) && !known.has(ancestor)) {
-      ancestor = ancestor.parent;
+  let index = nodes.length;
+  while (--index >= 0) {
+    const node = nodes[index];
+    if (index > 0 && nodes.lastIndexOf(node, index - 1) >= 0) {
+      nodes.splice(index, 1);
+      continue;
     }
-    const isContained = ancestor !== null && (members.has(ancestor) || known.get(ancestor) === true);
-    for (let walked = node.parent; walked && walked !== ancestor; walked = walked.parent) {
-      known.set(walked, isContained);
-    }
-    if (!isContained) {
-      if (nodes[kept] !== node)
-        nodes[kept] = node;
-      kept++;
+    for (let ancestor = node.parent; ancestor; ancestor = ancestor.parent) {
+      if (nodes.includes(ancestor)) {
+        nodes.splice(index, 1);
+        break;
+      }
     }
   }
-  if (kept !== nodes.length)
-    nodes.length = kept;
   return nodes;
 }
 var DocumentPosition;
@@ -34891,34 +34255,33 @@ var DocumentPosition;
   DocumentPosition2[DocumentPosition2["CONTAINED_BY"] = 16] = "CONTAINED_BY";
 })(DocumentPosition || (DocumentPosition = {}));
 function compareDocumentPosition(nodeA, nodeB) {
+  const aParents = [];
+  const bParents = [];
   if (nodeA === nodeB) {
     return 0;
   }
-  const aParents = [];
-  const bParents = [];
   let current = hasChildren(nodeA) ? nodeA : nodeA.parent;
   while (current) {
-    aParents.push(current);
+    aParents.unshift(current);
     current = current.parent;
   }
   current = hasChildren(nodeB) ? nodeB : nodeB.parent;
   while (current) {
-    bParents.push(current);
+    bParents.unshift(current);
     current = current.parent;
   }
-  let a = aParents.length - 1;
-  let b = bParents.length - 1;
-  while (a >= 0 && b >= 0 && aParents[a] === bParents[b]) {
-    a--;
-    b--;
+  const maxIndex = Math.min(aParents.length, bParents.length);
+  let index = 0;
+  while (index < maxIndex && aParents[index] === bParents[index]) {
+    index++;
   }
-  if (a === aParents.length - 1) {
+  if (index === 0) {
     return DocumentPosition.DISCONNECTED;
   }
-  const sharedParent = aParents[a + 1];
+  const sharedParent = aParents[index - 1];
   const siblings = sharedParent.children;
-  const aSibling = a >= 0 ? aParents[a] : nodeA;
-  const bSibling = b >= 0 ? bParents[b] : nodeB;
+  const aSibling = aParents[index];
+  const bSibling = bParents[index];
   if (siblings.indexOf(aSibling) > siblings.indexOf(bSibling)) {
     if (sharedParent === nodeB) {
       return DocumentPosition.FOLLOWING | DocumentPosition.CONTAINED_BY;
@@ -34931,99 +34294,7 @@ function compareDocumentPosition(nodeA, nodeB) {
   return DocumentPosition.PRECEDING;
 }
 function uniqueSort(nodes) {
-  const lastIndex = /* @__PURE__ */ new Map();
-  for (let index = 0; index < nodes.length; index++) {
-    if (index in nodes)
-      lastIndex.set(nodes[index], index);
-  }
-  nodes = nodes.filter((node, index) => lastIndex.get(node) === index);
-  if (nodes.length >= 32) {
-    const roots = [];
-    climb: for (const node of nodes) {
-      let child = node;
-      while (true) {
-        const { parent } = child;
-        if (parent === null) {
-          roots.push(child);
-          continue climb;
-        }
-        const known = lastIndex.get(parent);
-        if (known !== void 0) {
-          if (typeof known === "number") {
-            lastIndex.set(parent, known < 0 ? known - 1 : parent);
-          } else if (known !== parent)
-            lastIndex.set(parent, -2);
-          continue climb;
-        }
-        lastIndex.set(parent, child);
-        child = parent;
-      }
-    }
-    const sorted = [];
-    const rootOf = /* @__PURE__ */ new Map();
-    const stack2 = [];
-    const links = [];
-    walk: for (const root of roots) {
-      let node = root;
-      let next = lastIndex.get(root);
-      while (true) {
-        while (typeof next === "object" && next !== null && next !== node) {
-          node = next;
-          next = lastIndex.get(node);
-        }
-        if (next === void 0 || next === null)
-          break walk;
-        let count2 = Number.POSITIVE_INFINITY;
-        if (typeof next === "number" && next < 0) {
-          count2 = -next;
-        } else {
-          if (roots.length > 1) {
-            rootOf.set(node, root);
-            lastIndex.set(node, sorted.length);
-          }
-          sorted.push(node);
-          if (next !== node)
-            count2 = 0;
-        }
-        if (count2 > 0 && hasChildren(node)) {
-          const { children } = node;
-          const start = stack2.length;
-          for (let index = 0; count2 > 0 && index < children.length; index++) {
-            const child = children[index];
-            const link = lastIndex.get(child);
-            if (link !== void 0) {
-              if (link === null || child.parent !== node) {
-                break walk;
-              }
-              lastIndex.set(child, null);
-              stack2.push(child);
-              links.push(link);
-              count2--;
-            }
-          }
-          for (let a = start, b = stack2.length - 1; a < b; a++, b--) {
-            const child = stack2[a];
-            stack2[a] = stack2[b];
-            stack2[b] = child;
-            const link = links[a];
-            links[a] = links[b];
-            links[b] = link;
-          }
-        }
-        const found = stack2.pop();
-        if (found === void 0)
-          continue walk;
-        node = found;
-        next = links.pop();
-      }
-    }
-    if (sorted.length === nodes.length) {
-      if (roots.length === 1)
-        return sorted;
-      nodes.sort((a, b) => rootOf.get(a) === rootOf.get(b) ? lastIndex.get(a) - lastIndex.get(b) : 0);
-      return nodes;
-    }
-  }
+  nodes = nodes.filter((node, index, array2) => !array2.includes(node, index + 1));
   nodes.sort((a, b) => {
     const relative7 = compareDocumentPosition(a, b);
     if (relative7 & DocumentPosition.PRECEDING) {
@@ -35054,39 +34325,7 @@ function removeElement(element2) {
   element2.prev = null;
   element2.parent = null;
 }
-function isInclusiveAncestor(node, target) {
-  if (!("children" in node))
-    return node === target;
-  let list4 = node.children;
-  let index = 0;
-  let pending;
-  for (let current = target; current !== null && current !== node.parent; current = current.parent) {
-    if (current === node)
-      return true;
-    if (index === list4.length) {
-      const next = pending?.pop();
-      if (next === void 0)
-        return false;
-      list4 = next;
-      index = 0;
-    }
-    const descendant = list4[index++];
-    if ("children" in descendant && descendant.children.length > 0) {
-      if (index === list4.length) {
-        list4 = descendant.children;
-        index = 0;
-      } else {
-        pending ??= [];
-        pending.push(descendant.children);
-      }
-    }
-  }
-  return false;
-}
 function replaceElement(element2, replacement) {
-  if (isInclusiveAncestor(replacement, element2))
-    return;
-  removeElement(replacement);
   replacement.prev = element2.prev;
   if (replacement.prev) {
     replacement.prev.next = replacement;
@@ -35105,17 +34344,12 @@ function replaceElement(element2, replacement) {
     children[elementIndex] = replacement;
     element2.parent = null;
   }
-  element2.prev = null;
-  element2.next = null;
 }
 function appendChild(parent, child) {
-  if (isInclusiveAncestor(child, parent))
-    return;
   removeElement(child);
   child.next = null;
   child.parent = parent;
-  parent.children.push(child);
-  if (parent.children.length > 1) {
+  if (parent.children.push(child) > 1) {
     const sibling = parent.children[parent.children.length - 2];
     sibling.next = child;
     child.prev = sibling;
@@ -35124,8 +34358,6 @@ function appendChild(parent, child) {
   }
 }
 function append2(element2, next) {
-  if (isInclusiveAncestor(next, element2))
-    return;
   removeElement(next);
   const { parent } = element2;
   const currentNext = element2.next;
@@ -35144,23 +34376,18 @@ function append2(element2, next) {
   }
 }
 function prependChild(parent, child) {
-  if (isInclusiveAncestor(child, parent))
-    return;
   removeElement(child);
   child.parent = parent;
   child.prev = null;
-  parent.children.unshift(child);
-  if (parent.children.length === 1) {
+  if (parent.children.unshift(child) === 1) {
     child.next = null;
   } else {
-    const [, sibling] = parent.children;
+    const sibling = parent.children[1];
     sibling.prev = child;
     child.next = sibling;
   }
 }
 function prepend(element2, previous) {
-  if (isInclusiveAncestor(previous, element2))
-    return;
   removeElement(previous);
   const { parent } = element2;
   if (parent) {
@@ -35174,6 +34401,53 @@ function prepend(element2, previous) {
   previous.prev = element2.prev;
   previous.next = element2;
   element2.prev = previous;
+}
+
+// node_modules/domutils/dist/traversal.js
+function getChildren(element2) {
+  return hasChildren(element2) ? element2.children : [];
+}
+function getParent(element2) {
+  return element2.parent || null;
+}
+function getSiblings(element2) {
+  const parent = getParent(element2);
+  if (parent != null)
+    return getChildren(parent);
+  const siblings = [element2];
+  let { prev, next } = element2;
+  while (prev != null) {
+    siblings.unshift(prev);
+    ({ prev } = prev);
+  }
+  while (next != null) {
+    siblings.push(next);
+    ({ next } = next);
+  }
+  return siblings;
+}
+function getAttributeValue(element2, name) {
+  const { attribs } = element2;
+  return attribs?.[name];
+}
+function hasAttrib(element2, name) {
+  const { attribs } = element2;
+  return attribs != null && Object.hasOwn(attribs, name) && attribs[name] != null;
+}
+function getName(element2) {
+  return element2.name;
+}
+function nextElementSibling(element2) {
+  let { next } = element2;
+  while (next !== null && !isTag2(next))
+    ({ next } = next);
+  return next;
+}
+function prevElementSibling(element2) {
+  let { prev } = element2;
+  while (prev !== null && !isTag2(prev))
+    ({ prev } = prev);
+  return prev;
 }
 
 // node_modules/htmlparser2/dist/index.js
@@ -35764,7 +35038,11 @@ function purgeScope(db, scope, input) {
   const raw = db.raw;
   if (scope === "session") return changes(raw, "DELETE FROM events WHERE session_id = ?", input.session);
   if (scope === "source") {
-    const label2 = pickSource(db, input.source, false).label;
+    const pick2 = pickSource(db, input.source, false);
+    if (pick2.via === "handle" && pick2.id !== null) {
+      return deleteChunkRows(raw, { sourceId: pick2.id }) + changes(raw, "DELETE FROM sources WHERE id = ?", pick2.id);
+    }
+    const label2 = pick2.label;
     return deleteChunkRows(raw, { label: label2 }) + changes(raw, "DELETE FROM sources WHERE label = ?", label2);
   }
   const chunks = deleteChunkRows(raw, "all");
@@ -36575,16 +35853,16 @@ function pluginRootRow(adapter, env) {
   }
   return root === own3 ? [] : [row4(UPGRADE_PLUGIN_ROOT_AREA, root, own3)];
 }
-function hostRow(adapter, env) {
-  return row4(UPGRADE_HOST_AREA, "", hostUpdateCommand(adapter.id, env));
+function hostRow(adapter, env, hostMajor) {
+  return row4(UPGRADE_HOST_AREA, "", hostUpdateCommand(adapter.id, env, process.platform, hostMajor));
 }
 function upgrade(adapter, deps, home) {
   let removal = null;
   try {
     const step5 = regenerateHostConfig(adapter, home, { env: deps.env, write: deps.write });
-    const findings = detectV1(adapter.id, home, { project: deps.project.worktree, piAgentDir: piAgentDirOf(deps.env, home), claudeDir: claudeDirOf(deps.env, home), geminiDir: geminiDirOf(deps.env, home), copilotDir: copilotDirOf(deps.env, home), kiroDir: kiroDirOf(deps.env, home), opencodeDir: opencodeDirOf(deps.env, home) });
+    const findings = detectV1(adapter.id, home, { project: deps.project.worktree, piAgentDir: piAgentDirOf(deps.env, home), claudeDir: claudeDirOf(deps.env, home), geminiDir: geminiDirOf(deps.env, home), copilotDir: copilotDirOf(deps.env, home), kiroDir: kiroDirOf(deps.env, home), opencodeDir: opencodeDirOf(deps.env, home), opencodeCacheDir: opencodeCacheDirOf(deps.env, home) });
     removal = removeV1(adapter.id, findings, deps.project.worktree);
-    const rows = [hostRow(adapter, deps.env), ...step5, ...removal.rows];
+    const rows = [hostRow(adapter, deps.env, deps.hostMajor), ...step5, ...removal.rows];
     removal.commit();
     return rows;
   } catch (err) {
@@ -36613,7 +35891,7 @@ async function runUpgrade(input, deps) {
   return { text: renderTable(rows) + "\n\n" + UPGRADE_RESTART_LINE, isError: false, sandboxBytes: 0 };
 }
 async function handler8(input, ctx) {
-  return runUpgrade(input, { project: ctx.project, env: process.env, signal: ctx.signal });
+  return runUpgrade(input, { project: ctx.project, env: process.env, signal: ctx.signal, hostMajor: ctx.hostMajor });
 }
 var ctxUpgrade = Object.freeze({
   name: "ctx_upgrade",
@@ -36829,6 +36107,7 @@ async function setupLegacy(app) {
           signal: toolCtx.abort ?? new AbortController().signal,
           protocolVersion: ""
         };
+        if (app.hostMajor !== void 0) ctx.hostMajor = app.hostMajor;
         const permission = app.permission ?? (typeof toolCtx.ask === "function" ? "wired" : void 0);
         if (permission !== void 0) ctx.hostPermission = permission;
         if (permission === "wired") {
@@ -36964,6 +36243,7 @@ async function setup(ctx) {
   const assert2 = ctx.permission?.assert;
   const hooks = await setupLegacy({
     directory: ctx.location.directory,
+    hostMajor: 2,
     // D-1331-OC-PERM-1: ctx.permission.assert is the 2.x plugin check (anomalyco/opencode#50652); "missing" feeds D10.
     permission: typeof assert2 === "function" ? "wired" : "missing",
     assert: async (req, t) => {
@@ -37045,6 +36325,7 @@ async function server(input, _options) {
   const hooks = await setupLegacy({
     directory: input.directory,
     client: input.client,
+    hostMajor: 1,
     tool(name, def) {
       const shape = def.args.shape;
       tool[name] = { ...def, args: shape ?? {} };

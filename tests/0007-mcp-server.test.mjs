@@ -5,7 +5,7 @@ import { describe, test, before, after } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
 import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, realpathSync, readdirSync, existsSync, chmodSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, realpathSync, readdirSync, existsSync, chmodSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { writeFileSync } from "node:fs";
@@ -641,6 +641,66 @@ describe("ADR-0007 call shape on every host", () => {
     await client.close();
   });
 
+  // #1491: Claude Code 2.1.337 and later (2.1.346 in the report) can put the scratchpad at
+  // <CLAUDE_CODE_TMPDIR or /tmp>/claude-<uid>/s/<12 digits>/scratchpad instead. The 12 digits come from the session id;
+  // Claude Code 2.1.337 cli: b8t(sid) = String(sha256(sid.toLowerCase()).readBigUInt64BE() % 10n**12n).padStart(12, "0").
+  // The ids below are that host function's output for these session ids (known-good literals, not recomputed here).
+  // As in the report, the session's <slug>/<sid>/ folder exists (started/, tasks/) with no scratchpad in it.
+  const SHORT_ID = { "sess-1491-a": "682865243779", "sess-1491-b": "818571057489", "sess-1491-c": "008529332270" };
+  const ccShortScratch = (t, sid, file, text) => {
+    const tmpRoot = realpathSync.native(mkdtempSync(join(tmpdir(), "cm-1491-")));
+    t.after(() => rmSync(tmpRoot, { recursive: true, force: true }));
+    const userDir = join(tmpRoot, `claude-${process.getuid()}`);
+    const slug = [...repo].map((c) => ("0" <= c && c <= "9") || ("A" <= c && c <= "Z") || ("a" <= c && c <= "z") ? c : "-").join("");
+    for (const d of ["started", "tasks"]) mkdirSync(join(userDir, slug, sid, d), { recursive: true, mode: 0o700 });
+    const pad = (id) => {
+      const d = join(userDir, "s", id, "scratchpad");
+      mkdirSync(d, { recursive: true, mode: 0o700 });
+      writeFileSync(join(d, file), text);
+      return d;
+    };
+    return { tmpRoot, userDir, pad: pad(SHORT_ID[sid]), env: { CLAUDE_CODE_TMPDIR: tmpRoot, CLAUDE_CODE_SESSION_ID: sid } };
+  };
+
+  test("#1491 claude-code: ctx_execute(file=) reads a file in the session scratchpad at s/<12 digits>/scratchpad in one round", posixOnly, async (t) => {
+    const s = ccShortScratch(t, "sess-1491-a", "agent_issue.md", Array.from({ length: 257 }, (_, i) => "line " + i).join("\n") + "\n");
+    const client = await ccClient(t, s.env);
+    const code = "console.log('r1491 lines ' + require('fs').readFileSync(process.env.CTX_FILE, 'utf8').split('\\n').length)";
+    const { r, round } = await ccCall(client, "ctx_execute", { language: "javascript", code, file: join(s.pad, "agent_issue.md") }, [repo]);
+    assert.notEqual(r.isError, true, r.content[0].text);
+    assert.ok(r.content[0].text.includes("r1491 lines 258"), r.content[0].text);
+    assert.equal(round, 1, "the session scratchpad must not need a roots round trip");
+    await client.close();
+  });
+
+  test("#1491 claude-code: ctx_index indexes a file in the s/<12 digits>/scratchpad of a session whose id starts with zeros", posixOnly, async (t) => {
+    const s = ccShortScratch(t, "sess-1491-c", "log.md", "# Log\n\nr1491 short scratchpad\n");
+    assert.ok(s.pad.includes(join("s", "008529332270", "scratchpad")), s.pad);
+    const client = await ccClient(t, s.env);
+    const { r, round } = await ccCall(client, "ctx_index", { path: join(s.pad, "log.md") }, [repo]);
+    assert.notEqual(r.isError, true, r.content[0].text);
+    assert.ok(r.content[0].text.startsWith("Indexed "), r.content[0].text);
+    assert.equal(round, 1, "the session scratchpad must not need a roots round trip");
+    await client.close();
+  });
+
+  test("#1491 claude-code: another session's s/<12 digits>/scratchpad and a linked one stay outside", posixOnly, async (t) => {
+    const s = ccShortScratch(t, "sess-1491-b", "log.md", "# Log\n");
+    const other = join(s.userDir, "s", SHORT_ID["sess-1491-a"], "scratchpad");
+    mkdirSync(other, { recursive: true, mode: 0o700 });
+    writeFileSync(join(other, "log.md"), "# other session\n");
+    const linked = outsideDir(t, "log.md", "# linked\n");
+    rmSync(s.pad, { recursive: true, force: true });
+    symlinkSync(linked, s.pad);
+    const client = await ccClient(t, s.env);
+    for (const p of [join(other, "log.md"), join(s.pad, "log.md")]) {
+      const { r } = await ccCall(client, "ctx_index", { path: p }, [repo]);
+      assert.equal(r.isError, true, p + ": " + r.content[0].text);
+      assert.ok(oneLine(r.content[0].text), r.content[0].text);
+    }
+    await client.close();
+  });
+
   test("#1398 codex: ctx_index indexes a folder from --add-dir / writable_roots (sandbox-state-meta write entry)", async (t) => {
     const added = outsideDir(t, "guide.md", "# Guide\n\nr1398 codex added folder\n");
     const client = codexClient(repo);
@@ -722,6 +782,46 @@ describe("ADR-0007 call shape on every host", () => {
     assert.notEqual(r.isError, true, r.content[0].text);
     assert.ok(r.content[0].text.includes("zed-1458-ok"), r.content[0].text);
     await client.close();
+  });
+
+  // D-WIN-EXIT-1 (CI runs 48820781929, 48527793063: "bundle did not exit in 2000ms" on windows-latest). The trace of all 31
+  // red probe runs: stdin EOF, then shutdown's closeDb ran PRAGMA wal_checkpoint(PASSIVE) and the last-connection close,
+  // each a sync fsync on the main thread; a throttled runner disk took 0.38-4.9 s, past GP9 "exit < 2 s"
+  // (EXIT_SIGTERM_MS). The preload stands in for that disk on every OS: after stdin EOF each node:sqlite call sleeps
+  // 3 s. A FULL-synced WAL is durable, so the exit path does no SQLite work and the next open replays the WAL.
+  test("[D-WIN-EXIT-1] GP9: after stdin EOF the server does no SQLite work, so a 3 s disk still exits in 2 s; the next open reads the row", { timeout: 60000 }, async (t) => {
+    const work = join(root, "win-exit");
+    mkdirSync(work);
+    execFileSync("git", ["init", "-q", work]);
+    const preload = join(root, "slow-disk-after-eof.mjs");
+    writeFileSync(preload, [
+      "import { DatabaseSync, StatementSync } from 'node:sqlite';",
+      "let eof = false;",
+      "process.stdin.prependOnceListener('end', () => { eof = true; });",
+      "const nap = new Int32Array(new SharedArrayBuffer(4));",
+      "const slow = (fn) => function (...a) { if (eof) Atomics.wait(nap, 0, 0, 3000); return fn.apply(this, a); };",
+      "for (const k of ['exec', 'close', 'prepare']) DatabaseSync.prototype[k] = slow(DatabaseSync.prototype[k]);",
+      "for (const k of ['run', 'get', 'all']) StatementSync.prototype[k] = slow(StatementSync.prototype[k]);",
+    ].join("\n"));
+    const env = { HOME: root, USERPROFILE: root, NODE_OPTIONS: "--import=" + pathToFileURL(preload).href };
+    const projects = join(root, ".context-mode", "projects");
+    const had = existsSync(projects) ? readdirSync(projects) : [];
+    const client = spawnBundle(join(bundleDir, "server.mjs"), env, ["--agent", "opencode"], { cwd: work });
+    t.after(() => client.kill());
+    await client.request("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "win-exit", version: "0" } });
+    const r = await client.request("tools/call", { name: "ctx_index", arguments: { content: "WIN_EXIT_CANARY value=1457", source: "win-exit" } });
+    assert.notEqual(r.isError, true, r.content[0].text);
+    await client.close(); // throws "bundle did not exit in 2000ms" when the exit path waits on the disk
+    const key = readdirSync(projects).filter((d) => !had.includes(d));
+    assert.equal(key.length, 1, key.join(","));
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(join(projects, key[0], "context.db"));
+    try {
+      const row = db.prepare("SELECT count(*) AS n FROM events WHERE tool = 'ctx_index'").get();
+      assert.equal(row.n, 1, "the journal row of the call survives the exit (WAL replay)");
+    } finally {
+      db.close();
+    }
   });
 
   // D-ORPHAN-WAL-1 (tester, published next.34): "With the main DB deliberately removed and WAL left, doctor just repeats

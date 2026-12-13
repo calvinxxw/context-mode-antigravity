@@ -297,18 +297,40 @@ function nest(path: KeyPath, value: unknown): unknown {
   return out;
 }
 
+// D-OC2-REMOVE-1: cut one member of an object with its comma; the line it stood alone on goes too. Every other byte,
+// comments included, stays. `clean` is the text with comments and trailing commas blanked (same offsets).
+function dropJsonMember(text: string, clean: string, obj: Extract<Node, { kind: "object" }>, m: Member): string {
+  const k = obj.members.indexOf(m);
+  if (obj.members.length === 1) return text.slice(0, obj.start + 1) + text.slice(obj.end - 1);
+  if (k === obj.members.length - 1) return text.slice(0, obj.members[k - 1].node.end) + text.slice(m.node.end);
+  let start = m.keyStart;
+  let end = m.node.end;
+  while (clean[end] !== ",") end += 1;
+  end += 1;
+  const ls = lineStartOf(text, start);
+  const le = lineEndOf(clean, end);
+  if (clean.slice(ls, start).trim() === "" && clean.slice(end, le).trim() === "") { start = ls; end = le; }
+  else while (clean[end] === " " || clean[end] === "\t") end += 1;
+  return text.slice(0, start) + text.slice(end);
+}
+
 function setJsonText(text: string, format: HostConfigFormat, path: KeyPath, value: unknown): string {
   const doc = scanJson(text, format);
   const unit = indentUnit(doc.root, doc.clean);
-  if (doc.root === null) return render(nest(path, value), unit, "") + "\n";
+  if (doc.root === null) return value === undefined ? text : render(nest(path, value), unit, "") + "\n";
   let node: Node = doc.root;
   let depth = 0;
+  let owner: Extract<Node, { kind: "object" }> | undefined;
+  let hitMember: Member | undefined;
   while (depth < path.length && node.kind === "object") {
     const hit: Member | undefined = node.members.find((m) => m.key === path[depth]);
     if (hit === undefined) break;
+    owner = node;
+    hitMember = hit;
     node = hit.node;
     depth += 1;
   }
+  if (value === undefined) return depth === path.length && owner !== undefined && hitMember !== undefined ? dropJsonMember(text, doc.clean, owner, hitMember) : text;
   if (depth === path.length) {
     return text.slice(0, node.start) + render(value, unit, lineIndent(doc.clean, node.start)) + text.slice(node.end);
   }

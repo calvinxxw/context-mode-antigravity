@@ -1,7 +1,7 @@
 // impl/11 §5, impl/00 §5.1. MCP server entry; build/build.mjs bundles it as server.mjs with the prompt
 // inlined (src/prompt/_generated.ts, impl/13 §2.2 step 3). M1 wires the store (DEVIATIONS D-M1-10,
 // D-M1-11, D-M1-T10-1); adapters (M3) and the tool modules (M2-M5) come with their own milestones.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -162,6 +162,9 @@ function grantedFromInput(responses: Record<string, unknown> | undefined): strin
 // 2.1.331 makes it as <CLAUDE_CODE_TMPDIR or /tmp>/claude-<uid>/<project slug>/<session id>/scratchpad (mode 0700). The
 // current session's scratchpad is a folder the host granted, by default with no setting; it is found by that structure
 // (one entry under claude-<uid> that holds <session id>/scratchpad, a real folder this uid owns), never by a pattern.
+// D-1491-CC-SHORT-SCRATCHPAD-1 (#1491): Claude Code 2.1.337 and later can make it as claude-<uid>/s/<12 digits>/scratchpad
+// instead; the 12 digits are the host's own function of the session id (shortScratchpadId). The host keeps the long folder
+// when it exists, so the long one is looked up first, then the short one, with the same real-folder and owner checks.
 // Another session's scratchpad and the rest of the tmp root stay OUTSIDE_ROOT. A found folder is kept per process.
 const CC_AGENT: AgentId = "claude-code";
 const CC_SESSION_META = "claudecode/sessionId";
@@ -171,6 +174,9 @@ const CC_TMP_ENV = "CLAUDE_CODE_TMPDIR";
 const CC_TMP_DEFAULT = "/tmp";
 const CC_USER_DIR_PREFIX = "claude-";
 const CC_SCRATCHPAD_DIR = "scratchpad";
+const CC_SHORT_DIR = "s";
+const CC_SHORT_ID_MOD = 10n ** 12n;
+const CC_SHORT_ID_DIGITS = 12;
 const scratchpads = new Map<string, string>();
 
 function scratchpadOf(meta: Record<string, unknown> | undefined, env: NodeJS.ProcessEnv): string | undefined {
@@ -190,7 +196,19 @@ function scratchpadOf(meta: Record<string, unknown> | undefined, env: NodeJS.Pro
     scratchpads.set(key, dir);
     return dir;
   }
-  return undefined;
+  const shortDir = join(userDir, CC_SHORT_DIR);
+  const idDir = join(shortDir, shortScratchpadId(sid));
+  const dir = join(idDir, CC_SCRATCHPAD_DIR);
+  if (!ownDir(dir, uid) || !ownDir(idDir, uid) || !ownDir(shortDir, uid)) return undefined;
+  scratchpads.set(key, dir);
+  return dir;
+}
+
+// Claude Code's own id for the short folder: sha256 of the lowercased session id, first 8 bytes as an unsigned big-endian
+// integer, mod 10^12, padded with zeros to 12 digits.
+function shortScratchpadId(sid: string): string {
+  const n = createHash("sha256").update(sid.toLowerCase()).digest().readBigUInt64BE() % CC_SHORT_ID_MOD;
+  return String(n).padStart(CC_SHORT_ID_DIGITS, "0");
 }
 
 // A real folder (not a link) that this uid owns: no step of the scratchpad path can lead elsewhere.
@@ -475,8 +493,11 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
 
   // §5 step 9, then step 10 (stdio last). No other timer (§5 step 9c).
   let handle: StdioServerHandle | undefined;
-  // §5 step 9a, impl/02 §7.2: removeOwnerPid, then closeDb, each best-effort (never blocks shutdown).
+  // §5 step 9a, impl/02 §7.2: removeOwnerPid, best-effort (never blocks shutdown).
   // D-M5-R1-1: the server also removes its own stop marker, so owners/ holds no file of a dead server.
+  // D-WIN-EXIT-1: no closeDb here. Its checkpoint and the last-connection close are sync fsyncs on the main thread, and a
+  // slow disk took 0.38-4.9 s there, past GP9 "exit < 2 s". Every commit is FULL-synced into the WAL, so the SIGTERM
+  // that follows loses nothing: the next open replays the WAL, and the next writer's close or auto-checkpoint merges it.
   function shutdown(): void {
     for (const db of held) {
       try {
@@ -486,7 +507,6 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
       } catch (err) {
         console.error(err);
       }
-      closeDb(db); // never throws (impl/02 §6.3)
     }
     handle?.close().catch((err: unknown) => console.error(err));
   }
