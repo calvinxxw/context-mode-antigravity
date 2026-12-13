@@ -153,8 +153,22 @@ export const EXEC_TIMEOUT_MS = 600000; // S-TIMEOUT, Q8: default and max
 // Antigravity host drops MCP tool calls at 180s; cap ctx_execute at 150s so partial stdout returns cleanly before drop.
 export const ANTIGRAVITY_EXEC_TIMEOUT_MS = 150000;
 // Antigravity's native read_file caps at 46,080 B / 800 lines with 0 cloud review (aligned with agy-fast).
-// Raise only Antigravity's unranged Read threshold so 16-46 KB files pass without colliding with agy-fast rules.
+// Raise only Antigravity's unranged code-file Read threshold so 16-46 KB code files pass without colliding with agy-fast rules.
 export const ANTIGRAVITY_READ_CAP = 46080;
+// Non-code reference docs/data on Antigravity (manuals, specs, logs, JSON/CSV): lower cap + slice-span guard
+// so large docs route to ctx_index / ctx_execute(file) instead of flooding chat at the 46 KB code ceiling.
+export const ANTIGRAVITY_DOC_READ_CAP = 20480;
+export const ANTIGRAVITY_DOC_RANGE_MAX_LINES = 250;
+export const ANTIGRAVITY_TRANSCRIPT_RANGE_MAX_LINES = 50;
+export const ANTIGRAVITY_DOC_EXTS: readonly string[] = Object.freeze([
+  ".md", ".markdown", ".txt", ".log", ".json", ".jsonl", ".csv", ".tsv", ".xml", ".ndjson",
+]);
+export const ANTIGRAVITY_PROSE_DOC_EXTS: readonly string[] = Object.freeze([
+  ".md", ".markdown", ".txt",
+]);
+export const ANTIGRAVITY_TRANSCRIPT_FILES: readonly string[] = Object.freeze([
+  "transcript.jsonl", "transcript_full.jsonl",
+]);
 export const KILL_GRACE_MS = 1000; // GP4
 // D-1337-EXIT-SETTLE-1 (#1337): after the child exits, runProcess waits this long for the pipes to end; each data chunk restarts it.
 export const PIPE_EOF_GRACE_MS = 250;

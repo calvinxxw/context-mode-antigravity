@@ -4,9 +4,11 @@
 // Never returns "replace" (PostToolUse only). Subagent case B/C is applied by hooks/dispatch.ts (D-M3-E4-1).
 // D-CI-PERF-3: node:fs through getBuiltinModule; a static ESM import of node:fs also loads fs/promises, readline and streams.
 const { statSync } = process.getBuiltinModule("node:fs") as typeof import("node:fs");
-import { resolve } from "node:path";
+import { basename, extname, resolve } from "node:path";
 import {
-  ANTIGRAVITY_READ_CAP, BUILD_COMMANDS, CURL_COMMANDS, CURL_DUMP_HEADER_FLAG, CURL_SILENT_FLAGS, CURL_VERBOSE_FLAGS,
+  ANTIGRAVITY_DOC_EXTS, ANTIGRAVITY_DOC_RANGE_MAX_LINES, ANTIGRAVITY_DOC_READ_CAP, ANTIGRAVITY_READ_CAP,
+  ANTIGRAVITY_TRANSCRIPT_FILES, ANTIGRAVITY_TRANSCRIPT_RANGE_MAX_LINES,
+  BUILD_COMMANDS, CURL_COMMANDS, CURL_DUMP_HEADER_FLAG, CURL_SILENT_FLAGS, CURL_VERBOSE_FLAGS,
   DENY_EXEC_TOOL, DENY_INTENT_DEFAULT, DENY_PREFIX, DENY_RUN_HERE_LINE, DENY_TOOL_LABEL, DENY_WEBFETCH_JOIN,
   DENY_WEBFETCH_TOOLS, DENY_WHAT, DENY_WHAT_SUFFIX, DUMP_COUNT_COMMANDS, DUMP_COUNT_FLAGS, FETCH_CALL, FETCH_QUOTES,
   HTTP_SCHEME, INLINE_HTTP_CALLS, JQ_COMMAND, JQ_WHITELIST, LOOPBACK_HOSTS, NEVER_DENY_HOSTS,
@@ -21,7 +23,10 @@ import { psDumpFiles } from "./powershell.ts";
 import { isScriptCall, isSubagentCall } from "./subagent.ts";
 import { unwrap } from "./unwrap.ts";
 import { codeTextHit, denyPatternFromAny, matchesAnyDenyPattern } from "./user-deny.ts";
-import { ANTIGRAVITY_READ_DENY_MESSAGE, ANTIGRAVITY_READ_DENY_RANGE_MESSAGE, READ_DENY_MESSAGE, READ_DENY_RANGE_MESSAGE } from "./read-deny.ts";
+import {
+  ANTIGRAVITY_DOC_DENY_MESSAGE, ANTIGRAVITY_READ_DENY_MESSAGE, ANTIGRAVITY_READ_DENY_RANGE_MESSAGE,
+  ANTIGRAVITY_TRANSCRIPT_DENY_MESSAGE, READ_DENY_MESSAGE, READ_DENY_RANGE_MESSAGE,
+} from "./read-deny.ts";
 import { isOwnFile } from "./own-file.ts";
 import { isInsideAny } from "../project/contain.ts";
 import { isMediaRead } from "./read-media.ts";
@@ -351,6 +356,26 @@ function readCapFor(agent: CanonicalHookEvent["agent"]): number {
   return agent === "antigravity" ? ANTIGRAVITY_READ_CAP : OUTPUT_CAP;
 }
 
+function isAntigravityDoc(abs: string): boolean {
+  return ANTIGRAVITY_DOC_EXTS.includes(extname(abs).toLowerCase());
+}
+
+function isAntigravityTranscript(abs: string): boolean {
+  return ANTIGRAVITY_TRANSCRIPT_FILES.includes(basename(abs).toLowerCase());
+}
+
+/** Compute inclusive line span for Antigravity ranged read_file (offset=StartLine, limit=EndLine). Returns null when unranged. */
+function antigravityRangeSpan(input: Record<string, unknown>): number | null {
+  const hasStart = present(input.offset);
+  const hasEnd = present(input.limit);
+  if (!hasStart && !hasEnd) return null;
+  const start = typeof input.offset === "number" && Number.isFinite(input.offset) ? input.offset : undefined;
+  const end = typeof input.limit === "number" && Number.isFinite(input.limit) ? input.limit : undefined;
+  if (start !== undefined && end !== undefined) return end >= start ? end - start + 1 : 1;
+  if (end !== undefined) return end > 0 ? end : 1;
+  return Number.POSITIVE_INFINITY; // StartLine without EndLine reads up to 800 lines
+}
+
 /** D-R48-OWN-FILE-1 (#1326): the agent's own skill and rule files pass whole. D-R48-DENY-ROUTE-1 (#1326): the deny names
  *  ctx_execute(file=) only for a path ctx_execute can open (inside `root`); any other path gets the ranged-read route. */
 function bigDeny(ev: CanonicalHookEvent, row: AdapterRow, cwd: string, p: string, size: number, root: DenyRoot, cap = OUTPUT_CAP): Decision | null {
@@ -382,7 +407,36 @@ function executeCanOpen(root: DenyRoot, abs: string): boolean {
 
 function read(ev: CanonicalHookEvent, row: AdapterRow, input: Record<string, unknown>, root: DenyRoot): Decision {
   // D-1471-SCRIPT-CALL-2 (#1418, #1471): a Code Mode script's Read returns to the script, so its size costs no model context.
-  if (!present(input.offset) && !present(input.limit) && !isScriptCall(ev)) {
+  if (isScriptCall(ev)) return ALLOW;
+
+  if (ev.agent === "antigravity") {
+    const span = antigravityRangeSpan(input);
+    for (const p of readPaths(input)) {
+      const abs = resolve(ev.cwd, p);
+      const size = fileSize(abs);
+      if (size <= 0) continue;
+      // Guard raw conversation transcript dumps (even outside workspace or broad ranges) -> ctx_resume / ctx_search
+      if (isAntigravityTranscript(abs) && size > OUTPUT_CAP) {
+        if (span === null || span > ANTIGRAVITY_TRANSCRIPT_RANGE_MAX_LINES) {
+          return deny(ANTIGRAVITY_TRANSCRIPT_DENY_MESSAGE(abs, size, row.toolNamePrefix));
+        }
+        continue;
+      }
+      // Guard in-workspace non-code docs/data (>20 KB unranged or >250-line slice) -> ctx_index / ctx_execute(file)
+      if (
+        isAntigravityDoc(abs)
+        && size > ANTIGRAVITY_DOC_READ_CAP
+        && !isOwnFile(ev.agent, ev.cwd, p)
+        && !isMediaRead(ev.agent, abs)
+        && executeCanOpen(root, abs)
+        && (span === null || span > ANTIGRAVITY_DOC_RANGE_MAX_LINES)
+      ) {
+        return deny(ANTIGRAVITY_DOC_DENY_MESSAGE(abs, size, row.toolNamePrefix));
+      }
+    }
+  }
+
+  if (!present(input.offset) && !present(input.limit)) {
     const cap = readCapFor(ev.agent);
     for (const p of readPaths(input)) {
       const abs = resolve(ev.cwd, p);
@@ -394,7 +448,7 @@ function read(ev: CanonicalHookEvent, row: AdapterRow, input: Record<string, unk
       }
     }
   }
-  return ALLOW; // ranged Read is never denied; no Read hint (D-M7-RR-2)
+  return ALLOW; // ranged code Read is never denied; no Read hint (D-M7-RR-2)
 }
 
 /** 6a: null = not a dump, ALLOW = bounded dump, deny = unbounded dump over the cap. Skipped only on a row with a

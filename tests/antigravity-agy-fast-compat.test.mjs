@@ -6,7 +6,7 @@ import path from "node:path";
 import { buildMatcher } from "../build/manifests.ts";
 import { decode, POST_CHECK_TOOL_NAMES, POST_EDIT_TOOL_NAMES, PRE_CONTEXT_TOOL_NAMES } from "../src/adapters/antigravity.ts";
 import { getAdapter } from "../src/adapters/table.ts";
-import { ANTIGRAVITY_EXEC_TIMEOUT_MS, ANTIGRAVITY_READ_CAP, OUTPUT_CAP } from "../src/core/contracts/constants.ts";
+import { ANTIGRAVITY_DOC_RANGE_MAX_LINES, ANTIGRAVITY_DOC_READ_CAP, ANTIGRAVITY_EXEC_TIMEOUT_MS, ANTIGRAVITY_READ_CAP, ANTIGRAVITY_TRANSCRIPT_RANGE_MAX_LINES, OUTPUT_CAP } from "../src/core/contracts/constants.ts";
 import { handleHook } from "../src/core/hooks/dispatch.ts";
 import { readSessionEvents } from "../src/core/journal/read.ts";
 import { composeMatcher } from "../src/core/ops/doctor-config.ts";
@@ -615,5 +615,175 @@ describe("Antigravity × agy-fast compatibility patches", () => {
       cwd: work,
     }, env);
     assert.equal(secondSub.stdout, "{}");
+  });
+
+  test("Patch H: Antigravity enforces 20 KB cap + >250-line slice guard on in-workspace docs/data with no StartLine/EndLine escape", (t) => {
+    assert.equal(ANTIGRAVITY_DOC_READ_CAP, 20480);
+    assert.equal(ANTIGRAVITY_DOC_RANGE_MAX_LINES, 250);
+    const work = tmp(t);
+    const outside = tmp(t);
+    const agyRow = getAdapter("antigravity");
+
+    const smallDoc = path.join(work, "handoff.md");
+    writeFileSync(smallDoc, "x".repeat(15_000));
+    const bigManual = path.join(work, "9900SetupManual.md");
+    writeFileSync(bigManual, "manual line\n".repeat(3000)); // ~36 KB
+    const bigJson = path.join(work, "dump.json");
+    writeFileSync(bigJson, "y".repeat(25_000));
+    const outDoc = path.join(outside, "spill.txt");
+    writeFileSync(outDoc, "z".repeat(30_000));
+
+    // Small in-workspace doc <=20 KB passes whole
+    assert.equal(decide(decode({
+      hookEventName: "PreToolUse",
+      conversationId: "c-doc",
+      cwd: work,
+      toolCall: { name: "read_file", args: { Path: smallDoc } },
+    }), agyRow, [], work).kind, "allow");
+
+    // Big in-workspace Markdown >20 KB denied unranged -> ctx_index + ctx_search, NO StartLine/EndLine escape
+    const docDeny = decide(decode({
+      hookEventName: "PreToolUse",
+      conversationId: "c-doc",
+      cwd: work,
+      toolCall: { name: "read_file", args: { Path: bigManual } },
+    }), agyRow, [], work);
+    assert.equal(docDeny.kind, "deny");
+    assert.ok(docDeny.reason.includes("ctx_index("), docDeny.reason);
+    assert.ok(docDeny.reason.includes("ctx_search"), docDeny.reason);
+    assert.ok(!docDeny.reason.includes("StartLine/EndLine"), docDeny.reason);
+
+    // Bulk slice-read (1-800 or StartLine without EndLine) on >20 KB doc is also denied
+    assert.equal(decide(decode({
+      hookEventName: "PreToolUse",
+      conversationId: "c-doc",
+      cwd: work,
+      toolCall: { name: "read_file", args: { Path: bigManual, StartLine: 1, EndLine: 800 } },
+    }), agyRow, [], work).kind, "deny");
+    assert.equal(decide(decode({
+      hookEventName: "PreToolUse",
+      conversationId: "c-doc",
+      cwd: work,
+      toolCall: { name: "read_file", args: { Path: bigManual, StartLine: 100 } },
+    }), agyRow, [], work).kind, "deny");
+
+    // Pinpoint ranged read (<=250 lines) on >20 KB doc stays allowed for targeted editing
+    assert.equal(decide(decode({
+      hookEventName: "PreToolUse",
+      conversationId: "c-doc",
+      cwd: work,
+      toolCall: { name: "read_file", args: { Path: bigManual, StartLine: 100, EndLine: 300 } },
+    }), agyRow, [], work).kind, "allow");
+
+    // Big in-workspace JSON >20 KB denied -> ctx_execute(file=...), NO StartLine/EndLine escape
+    const jsonDeny = decide(decode({
+      hookEventName: "PreToolUse",
+      conversationId: "c-doc",
+      cwd: work,
+      toolCall: { name: "read_file", args: { Path: bigJson } },
+    }), agyRow, [], work);
+    assert.equal(jsonDeny.kind, "deny");
+    assert.ok(jsonDeny.reason.includes("ctx_execute("), jsonDeny.reason);
+    assert.ok(!jsonDeny.reason.includes("StartLine/EndLine"), jsonDeny.reason);
+
+    // Out-of-workspace spill/doc file (outside containmentRoot) is NOT blocked by in-workspace doc guard
+    assert.equal(decide(decode({
+      hookEventName: "PreToolUse",
+      conversationId: "c-doc",
+      cwd: work,
+      toolCall: { name: "read_file", args: { Path: outDoc, StartLine: 1, EndLine: 400 } },
+    }), agyRow, [], work).kind, "allow");
+  });
+
+  test("Patch I: Antigravity blocks broad reads of transcript.jsonl/transcript_full.jsonl while allowing <=50-line pinpoint lookups", (t) => {
+    assert.equal(ANTIGRAVITY_TRANSCRIPT_RANGE_MAX_LINES, 50);
+    const work = tmp(t);
+    const logsDir = tmp(t);
+    const agyRow = getAdapter("antigravity");
+
+    const transcript = path.join(logsDir, "transcript.jsonl");
+    writeFileSync(transcript, '{"line":1}\n'.repeat(2500)); // ~27.5 KB
+
+    const broadDeny = decide(decode({
+      hookEventName: "PreToolUse",
+      conversationId: "c-tr",
+      cwd: work,
+      toolCall: { name: "read_file", args: { Path: transcript, StartLine: 1, EndLine: 800 } },
+    }), agyRow, [], work);
+    assert.equal(broadDeny.kind, "deny");
+    assert.ok(broadDeny.reason.includes("ctx_resume"), broadDeny.reason);
+    assert.ok(broadDeny.reason.includes("ctx_search"), broadDeny.reason);
+
+    // Unranged read also denied
+    assert.equal(decide(decode({
+      hookEventName: "PreToolUse",
+      conversationId: "c-tr",
+      cwd: work,
+      toolCall: { name: "read_file", args: { Path: transcript } },
+    }), agyRow, [], work).kind, "deny");
+
+    // Pinpoint single-line or <=50-line lookup stays allowed
+    assert.equal(decide(decode({
+      hookEventName: "PreToolUse",
+      conversationId: "c-tr",
+      cwd: work,
+      toolCall: { name: "read_file", args: { Path: transcript, StartLine: 35, EndLine: 35 } },
+    }), agyRow, [], work).kind, "allow");
+  });
+
+  test("Patch J: Antigravity /compact PreInvocation arms state delivery for next turn without polluting prompt journal", async (t) => {
+    const work = tmp(t);
+    const dataDir = tmp(t);
+    const env = { ...process.env, CONTEXT_MODE_DATA_DIR: dataDir };
+    const sessionId = "agy-compact-session";
+
+    // 1. Real user turn before compact
+    const first = await handleHook("antigravity", {
+      hookEventName: "PreInvocation",
+      conversationId: sessionId,
+      cwd: work,
+      lastUserInput: "fix 9900 barcode scanner timeout",
+    }, env);
+    assert.equal(first.stdout, "{}");
+
+    // 2. User runs /compact (fires PreInvocation) -> silent, arms pending_compact, does NOT overwrite prompt journal
+    const onCompact = await handleHook("antigravity", {
+      hookEventName: "PreInvocation",
+      conversationId: sessionId,
+      cwd: work,
+      lastUserInput: "/compact",
+    }, env);
+    assert.equal(onCompact.stdout, "{}");
+
+    // 3. First real prompt after /compact receives <context_mode_state> once via injectSteps
+    const afterCompact = await handleHook("antigravity", {
+      hookEventName: "PreInvocation",
+      conversationId: sessionId,
+      cwd: work,
+      lastUserInput: "proceed with the 5 hardware changes",
+    }, env);
+    assert.ok(afterCompact.stdout.includes("<context_mode_state "), afterCompact.stdout);
+    assert.ok(afterCompact.stdout.includes("injectSteps"), afterCompact.stdout);
+
+    // 4. Mid-turn repeated PreInvocation with the same prompt must NOT re-inject state block
+    const midTurn = await handleHook("antigravity", {
+      hookEventName: "PreInvocation",
+      conversationId: sessionId,
+      cwd: work,
+      lastUserInput: "proceed with the 5 hardware changes",
+    }, env);
+    assert.ok(!midTurn.stdout.includes("<context_mode_state "), midTurn.stdout);
+
+    // 5. Verify "/compact" was NOT stored as a prompt row in events
+    const project = resolveProject("antigravity", { env, cwd: work, argv: [] });
+    const db = await openDb(project);
+    try {
+      const prompts = readSessionEvents(db, sessionId).filter((e) => e.kind === "prompt").map((e) => e.body);
+      assert.ok(!prompts.includes("/compact"), `unexpected /compact in prompts: ${JSON.stringify(prompts)}`);
+      assert.ok(prompts.includes("fix 9900 barcode scanner timeout"));
+      assert.ok(prompts.includes("proceed with the 5 hardware changes"));
+    } finally {
+      closeDb(db);
+    }
   });
 });

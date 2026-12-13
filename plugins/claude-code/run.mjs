@@ -1,7 +1,7 @@
 import{createRequire as __cmRequire}from"node:module";if(typeof process.getBuiltinModule!=="function")process.getBuiltinModule=(id)=>__cmRequire(import.meta.url)(id);
 
 // src/entries/run.ts
-import { basename as basename3 } from "node:path";
+import { basename as basename4 } from "node:path";
 
 // src/core/contracts/constants.ts
 var SERVER_KEY = "context-mode";
@@ -158,6 +158,30 @@ var DECAY_X1000 = Object.freeze([
 var SOURCE_HANDLE_MAX_DIGITS = 10;
 var EXEC_TIMEOUT_MS = 6e5;
 var ANTIGRAVITY_READ_CAP = 46080;
+var ANTIGRAVITY_DOC_READ_CAP = 20480;
+var ANTIGRAVITY_DOC_RANGE_MAX_LINES = 250;
+var ANTIGRAVITY_TRANSCRIPT_RANGE_MAX_LINES = 50;
+var ANTIGRAVITY_DOC_EXTS = Object.freeze([
+  ".md",
+  ".markdown",
+  ".txt",
+  ".log",
+  ".json",
+  ".jsonl",
+  ".csv",
+  ".tsv",
+  ".xml",
+  ".ndjson"
+]);
+var ANTIGRAVITY_PROSE_DOC_EXTS = Object.freeze([
+  ".md",
+  ".markdown",
+  ".txt"
+]);
+var ANTIGRAVITY_TRANSCRIPT_FILES = Object.freeze([
+  "transcript.jsonl",
+  "transcript_full.jsonl"
+]);
 var KILL_GRACE_MS = 1e3;
 var PIPE_EOF_GRACE_MS = 250;
 var PIPE_DRAIN_MAX_MS = 2e3;
@@ -4325,7 +4349,7 @@ function pageEnd(buf, start, cap, head2, more) {
 }
 
 // src/core/policy/decide.ts
-import { resolve as resolve6 } from "node:path";
+import { basename as basename2, extname as extname4, resolve as resolve6 } from "node:path";
 
 // src/core/policy/lexer.ts
 var OPS = ["&&", "||", ";;", "|&", ";", "|", "&", "(", ")"];
@@ -6030,6 +6054,9 @@ function matchesAnyDenyPattern(text, patterns, subject = BASH_SUBJECT) {
   return null;
 }
 
+// src/core/policy/read-deny.ts
+import { extname } from "node:path";
+
 // src/prompt/_generated.ts
 var TOOL_DESCRIPTIONS = Object.freeze({
   ctx_execute: 'Example: `ctx_execute({language:"shell",code:"git log --oneline -5"})`. Required: language, code.\nWrite code that prints only the answer, not the raw data. Runs code in a sandboxed subprocess in the project directory (shell, powershell, javascript, typescript, python, or another runtime on PATH); only what the code prints comes back. For a large file, set `file` to its local path: the code gets it in the CTX_FILE environment variable. Set `intent` when output may be large: the matching sections come back and the full output is indexed for ctx_search. `timeoutMs` defaults to and caps at 600000; then the whole process tree is killed.',
@@ -6060,9 +6087,19 @@ function ANTIGRAVITY_READ_DENY_MESSAGE(path3, size, prefix = "") {
 function ANTIGRAVITY_READ_DENY_RANGE_MESSAGE(path3, size) {
   return `context-mode: ${size}-byte file, over the one-read limit. Read "${path3}" in ranges with StartLine/EndLine (use quick_outline with cwd set to its directory first for code).`;
 }
+function ANTIGRAVITY_DOC_DENY_MESSAGE(path3, size, prefix = "") {
+  const ext = extname(path3).toLowerCase();
+  if (ANTIGRAVITY_PROSE_DOC_EXTS.includes(ext)) {
+    return `context-mode: ${size}-byte doc, over the 20 KB one-read limit. Index it with ${prefix}ctx_index(path="${path3}") then query via ${prefix}ctx_search, or summarize with ${prefix}ctx_execute(language, code, file="${path3}").`;
+  }
+  return READ_DENY_MESSAGE(path3, size, prefix);
+}
+function ANTIGRAVITY_TRANSCRIPT_DENY_MESSAGE(path3, size, prefix = "") {
+  return `context-mode: ${size}-byte transcript ("${path3}"). Use ${prefix}ctx_resume and ${prefix}ctx_search(scope="session", sort="timeline") instead of reading raw transcripts into context (pinpoint <=50-line reads stay allowed).`;
+}
 
 // src/core/policy/own-file.ts
-import { extname, join as join5, resolve as resolve5 } from "node:path";
+import { extname as extname2, join as join5, resolve as resolve5 } from "node:path";
 
 // src/core/project/contain.ts
 import { dirname as dirname2, isAbsolute as isAbsolute3, join as join4, relative as relative2, resolve as resolve4, sep as sep2 } from "node:path";
@@ -6151,14 +6188,14 @@ function ownDirsOf(agent, env) {
   return [...own3, shared];
 }
 function isOwnFile(agent, cwd, p, env = process.env) {
-  if (extname(p).toLowerCase() !== AGENT_FILE_EXT) return false;
+  if (extname2(p).toLowerCase() !== AGENT_FILE_EXT) return false;
   const dirs = ownDirsOf(agent, env);
   const abs = resolve5(cwd, p);
   return !hasParentStep(cwd, p) && isLexicallyInsideAny(dirs, abs) || isInsideAny(dirs, abs);
 }
 
 // src/core/policy/read-media.ts
-import { extname as extname2 } from "node:path";
+import { extname as extname3 } from "node:path";
 var { closeSync, openSync, readSync } = process.getBuiltinModule("node:fs");
 function head(abs) {
   let fd = null;
@@ -6176,7 +6213,7 @@ function head(abs) {
 function isMediaRead(agent, abs) {
   const types = READ_MEDIA_BY_AGENT[agent] ?? [];
   if (types.length === 0) return false;
-  const ext = extname2(abs).toLowerCase();
+  const ext = extname3(abs).toLowerCase();
   const named = types.filter((t) => READ_MEDIA_TYPES[t].exts.includes(ext));
   if (named.length === 0) return false;
   const bytes3 = head(abs);
@@ -6443,6 +6480,22 @@ function fileSize(abs) {
 function readCapFor(agent) {
   return agent === "antigravity" ? ANTIGRAVITY_READ_CAP : OUTPUT_CAP;
 }
+function isAntigravityDoc(abs) {
+  return ANTIGRAVITY_DOC_EXTS.includes(extname4(abs).toLowerCase());
+}
+function isAntigravityTranscript(abs) {
+  return ANTIGRAVITY_TRANSCRIPT_FILES.includes(basename2(abs).toLowerCase());
+}
+function antigravityRangeSpan(input) {
+  const hasStart = present(input.offset);
+  const hasEnd = present(input.limit);
+  if (!hasStart && !hasEnd) return null;
+  const start = typeof input.offset === "number" && Number.isFinite(input.offset) ? input.offset : void 0;
+  const end = typeof input.limit === "number" && Number.isFinite(input.limit) ? input.limit : void 0;
+  if (start !== void 0 && end !== void 0) return end >= start ? end - start + 1 : 1;
+  if (end !== void 0) return end > 0 ? end : 1;
+  return Number.POSITIVE_INFINITY;
+}
 function bigDeny(ev, row, cwd, p, size, root, cap = OUTPUT_CAP) {
   const abs = resolve6(cwd, p);
   if (size <= cap || isOwnFile(ev.agent, cwd, p)) return null;
@@ -6463,7 +6516,25 @@ function executeCanOpen(root, abs) {
   }
 }
 function read(ev, row, input, root) {
-  if (!present(input.offset) && !present(input.limit) && !isScriptCall(ev)) {
+  if (isScriptCall(ev)) return ALLOW;
+  if (ev.agent === "antigravity") {
+    const span = antigravityRangeSpan(input);
+    for (const p of readPaths(input)) {
+      const abs = resolve6(ev.cwd, p);
+      const size = fileSize(abs);
+      if (size <= 0) continue;
+      if (isAntigravityTranscript(abs) && size > OUTPUT_CAP) {
+        if (span === null || span > ANTIGRAVITY_TRANSCRIPT_RANGE_MAX_LINES) {
+          return deny(ANTIGRAVITY_TRANSCRIPT_DENY_MESSAGE(abs, size, row.toolNamePrefix));
+        }
+        continue;
+      }
+      if (isAntigravityDoc(abs) && size > ANTIGRAVITY_DOC_READ_CAP && !isOwnFile(ev.agent, ev.cwd, p) && !isMediaRead(ev.agent, abs) && executeCanOpen(root, abs) && (span === null || span > ANTIGRAVITY_DOC_RANGE_MAX_LINES)) {
+        return deny(ANTIGRAVITY_DOC_DENY_MESSAGE(abs, size, row.toolNamePrefix));
+      }
+    }
+  }
+  if (!present(input.offset) && !present(input.limit)) {
     const cap = readCapFor(ev.agent);
     for (const p of readPaths(input)) {
       const abs = resolve6(ev.cwd, p);
@@ -6562,7 +6633,7 @@ function dumpTarget(name, args) {
 }
 
 // src/core/project/resolve.ts
-import { basename as basename2, dirname as dirname3, isAbsolute as isAbsolute4, join as join6, resolve as resolve7 } from "node:path";
+import { basename as basename3, dirname as dirname3, isAbsolute as isAbsolute4, join as join6, resolve as resolve7 } from "node:path";
 
 // src/core/project/sha256.ts
 var K = new Uint32Array([
@@ -6776,7 +6847,7 @@ function git(dir, args) {
   return r.stdout.split("\n").filter((l) => l !== "");
 }
 function containmentRootOf(dir, commonDir) {
-  const repoDir = basename2(commonDir) === GIT_DIR_NAME ? dirname3(commonDir) : commonDir;
+  const repoDir = basename3(commonDir) === GIT_DIR_NAME ? dirname3(commonDir) : commonDir;
   const worktrees = git(dir, ["worktree", "list", "--porcelain"]).filter((l) => l.startsWith(GIT_WORKTREE_LINE_PREFIX)).map((l) => l.slice(GIT_WORKTREE_LINE_PREFIX.length));
   return commonRoot([dirname3(repoDir), ...worktrees]);
 }
@@ -7631,5 +7702,5 @@ function orderedPage(db, id, offset, moreOf) {
 }
 
 // src/entries/run.ts
-var main = basename3(process.argv[1] ?? "") === SEARCH_WRAPPER_FILE ? searchWrapperMain : runWrapperMain;
+var main = basename4(process.argv[1] ?? "") === SEARCH_WRAPPER_FILE ? searchWrapperMain : runWrapperMain;
 void main(process.argv, process.env);

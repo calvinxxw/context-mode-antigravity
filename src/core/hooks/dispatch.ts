@@ -221,8 +221,28 @@ async function sessionStart(ev: CanonicalHookEvent, row: AdapterRow, project: Pr
 
 // ---------- §4.4 UserPromptSubmit ----------
 
+/** True when Antigravity PreInvocation carries the slash command `/compact` (with optional focus instructions). */
+function isAntigravityCompactCommand(body: string): boolean {
+  const trimmed = body.trim().toLowerCase();
+  return trimmed === "/compact" || trimmed.startsWith("/compact ");
+}
+
 async function userPromptSubmit(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectContext): Promise<Decision> {
   const body = ev.prompt ?? "";
+  // Antigravity has no PreCompact hook; `/compact` arrives as PreInvocation with lastUserInput="/compact".
+  // Arm the pending-compact marker without polluting the prompt journal, so the first real post-compact turn
+  // receives the `<context_mode_state>` block once and recall activates for subsequent turns.
+  if (ev.agent === "antigravity" && isAntigravityCompactCommand(body)) {
+    if (ev.sessionId !== "") {
+      const db = await hookDb(project);
+      if (hasSessionRows(db, ev.sessionId) && metaGet(db, PENDING_COMPACT_META_PREFIX + ev.sessionId) === null) {
+        metaSet(db, PENDING_COMPACT_META_PREFIX + ev.sessionId, PENDING_COMPACT_FLAG);
+        if (hasRecall(row)) markCompacted(db, ev.sessionId);
+        endLostBets(db, ev.sessionId);
+      }
+    }
+    return ALLOW;
+  }
   // D-FU-GCH-2: decided before this turn's own prompt row is queued, so that row never counts as "something to resume".
   const resume = await firstTurnResume(ev, row, project);
   // Antigravity fires PreInvocation before every model step inside a single user turn with the same lastUserInput.
@@ -251,7 +271,7 @@ async function userPromptSubmit(ev: CanonicalHookEvent, row: AdapterRow, project
     });
     echoDetached(ev, project, body);
   }
-  if (row.compactDelivery === "pending-flag") {
+  if (row.compactDelivery === "pending-flag" || (ev.agent === "antigravity" && ev.sessionId !== "")) {
     const db = await hookDb(project);
     // §4.4 step 2.2: DELETE ... RETURNING inside BEGIN IMMEDIATE, so the delivery fires once.
     if (metaTake(db, PENDING_COMPACT_META_PREFIX + ev.sessionId) !== null) {
