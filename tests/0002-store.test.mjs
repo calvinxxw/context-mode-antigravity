@@ -3,7 +3,8 @@
 import { describe, test } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import { dataRootOf, resolveConfigDir } from "../src/core/project/config-dir.ts";
@@ -20,6 +21,7 @@ import { finishReserved, reserveSource } from "../src/core/store/fts.ts";
 import * as fts from "../src/core/store/fts.ts";
 import * as dispatch from "../src/core/hooks/dispatch.ts";
 import { appendEvent } from "../src/core/journal/append.ts";
+import { ownJournal } from "../src/core/journal/own-call.ts";
 import { writeOrSpool } from "../src/core/hooks/spool.ts";
 import { listLiveOwners, removeOwnerPid, writeOwnerPid } from "../src/core/store/owners.ts";
 import { cleanupProject, sweepDeadProjects } from "../src/core/store/cleanup.ts";
@@ -488,7 +490,7 @@ describe("ADR-0002: schema", { concurrency: CONC }, () => {
 
   test("SCHEMA_VERSION equals the constants.ts SCHEMA_VERSION", () => {
     assert.equal(SCHEMA_VERSION, C.SCHEMA_VERSION);
-    assert.equal(SCHEMA_VERSION, 10); // D-1457-LEAN-READ-2: v10 state read index; D-1440-CC-SUBAGENT-1: v9 events.call_id; D-1437-STATS-ROW-1: v8 events.subagent; D-1401-UNITS-SPAN-1: v7 per-source line unit rowid span; D-PATH-LABEL-1: v6 path labels use forward slashes; D-M5-arch-2: v2 adds the cost dedup index; D-SEARCH-3: v3 chunks title + porter; D-SEARCH-4: v4 trigram; r3-ledger: v5 line_units
+    assert.equal(SCHEMA_VERSION, 11); // D-1505-RECALL-READ-1: v11 recall read index; D-1457-LEAN-READ-2: v10 state read index; D-1440-CC-SUBAGENT-1: v9 events.call_id; D-1437-STATS-ROW-1: v8 events.subagent; D-1401-UNITS-SPAN-1: v7 per-source line unit rowid span; D-PATH-LABEL-1: v6 path labels use forward slashes; D-M5-arch-2: v2 adds the cost dedup index; D-SEARCH-3: v3 chunks title + porter; D-SEARCH-4: v4 trigram; r3-ledger: v5 line_units
   });
 
   test("v2 (D-M5-arch-2): a fresh DB has the partial unique index events(session_id, turn) WHERE kind = 'cost'", () => {
@@ -686,7 +688,7 @@ describe("ADR-0002: schema", { concurrency: CONC }, () => {
   const UNDO_V7 = "DROP INDEX idx_sources_session; ALTER TABLE sources DROP COLUMN unit_lo; ALTER TABLE sources DROP COLUMN unit_hi;";
   const UNDO_V8 = "ALTER TABLE events DROP COLUMN subagent;";
   const UNDO_V9 = "DROP INDEX idx_events_call_id; ALTER TABLE events DROP COLUMN call_id;";
-  const UNDO_V10 = "DROP INDEX idx_events_session_seq_state;";
+  const UNDO_V10 = "DROP INDEX idx_events_worktree_seq; DROP INDEX idx_events_session_seq_state;"; // with the v11 index: the true shape of a version-9 store
 
   // D-1457-LEAN-READ-2 (#1457): a version-9 store gets the state read index; every row stays the same, D8 names the
   // step before the open (stale v9) and passes after it, and the state read uses the index with no sort step.
@@ -711,9 +713,11 @@ describe("ADR-0002: schema", { concurrency: CONC }, () => {
       ins.run("cmd", "Bash", "Bash: npm test", null, 1, "ok", 2);
       const before = db.prepare("SELECT * FROM events ORDER BY seq").all();
       db.close();
+      // D-1457-AFTER-REPLY-1: only the index step is pending on v9, so D8 names it as pending (a v8 store stays FAIL stale).
       const stale = await checkDb(project);
-      assert.equal(stale.row.status, "FAIL");
-      assert.equal(stale.row.detail, "stale schema (v9, expected v10)");
+      assert.equal(stale.row.status, "PASS", stale.row.detail);
+      assert.equal(stale.row.detail, "index build pending (v9; built as v" + SCHEMA_VERSION + " after the next ctx_* reply)");
+      assert.equal(stale.schemaStale, true);
       const h = await openDb(project); // the writable open runs the v10 step
       try {
         assert.equal(h.raw.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
@@ -842,6 +846,334 @@ describe("ADR-0002: schema", { concurrency: CONC }, () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+describe("ADR-0002: a hook open never builds an index over the existing rows (#1457)", { concurrency: CONC }, () => {
+  // #1457 follow-up, reported by @Lcstyle: the v10 step (CREATE INDEX idx_events_session_seq_state) ran inside the first
+  // hook that opened a version-9 store: 28.1 s and 31.8 s on a 112,933-row store, far over the host's 5 s hook limit. A
+  // killed hook rolls the step back, so the next hook builds again, and the killed hook's own row is lost. The hook path
+  // must keep a version-9 store at 9 (an older build keeps working on it) and read it as it is; an open outside the hook
+  // budget (the MCP server, doctor, ctx_upgrade) runs the step. Spawns the real hook entry with the Claude Code payload.
+  const ENTRY = join(import.meta.dirname, "..", "src", "entries", "hook.ts");
+  const STATE_IDX = "idx_events_session_seq_state";
+
+  function hook(home, repo, payload) {
+    const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, CLAUDE_PROJECT_DIR: repo };
+    const input = JSON.stringify({ cwd: repo, transcript_path: join(home, "t.jsonl"), permission_mode: "default", ...payload });
+    const r = spawnSync(process.execPath, [ENTRY, "--agent", "claude-code"], { input, cwd: repo, env, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout;
+  }
+
+  function projectOf(dbPath, repo) {
+    const projectDir = path.dirname(dbPath);
+    return { projectKey: path.basename(projectDir), projectDir, dbPath, worktree: repo, containmentRoot: repo, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR" };
+  }
+
+  function shape(dbPath) {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      return {
+        version: db.prepare("PRAGMA user_version").get().user_version,
+        index: db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?").get(STATE_IDX) !== undefined,
+        rows: db.prepare("SELECT * FROM events ORDER BY seq").all(),
+      };
+    } finally {
+      db.close();
+    }
+  }
+
+  // A version-9 store as 2.2.13 left it: every table, no state read index, one session with prompt, cmd (one body in
+  // three is 9,000 B, an overflow page chain), failing cmd, edit and decision rows, plus rows of another session.
+  function seedV9(root, sid) {
+    const home = join(root, "home");
+    const repo = join(root, "repo");
+    mkdirSync(home, { recursive: true });
+    mkdirSync(repo, { recursive: true });
+    execFileSync("git", ["init", "-q", repo]);
+    hook(home, repo, { session_id: "boot", hook_event_name: "SessionStart", source: "startup" });
+    const base = join(home, ".context-mode", "projects");
+    const dbPath = join(base, readdirSync(base)[0], "context.db");
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec("DROP INDEX idx_events_worktree_seq; DROP INDEX " + STATE_IDX + "; PRAGMA user_version = 9");
+      const ins = db.prepare("INSERT INTO events(session_id, worktree, agent, kind, tool, key, path, ok, body, turn, created_at, accessed_at) VALUES (?, ?, 'claude-code', ?, ?, ?, ?, ?, ?, ?, 1, 1)");
+      for (let t = 1; t <= 24; t++) {
+        for (const s of [sid, "s-other"]) {
+          ins.run(s, repo, "prompt", null, null, null, 1, "step " + t + " of the export", t);
+          ins.run(s, repo, "cmd", "Bash", "Bash: npm test -- " + (t % 4), null, t % 5 === 0 ? 0 : 1, (t % 3 === 0 ? "x" : "y").repeat(t % 3 === 0 ? 9000 : 40), t);
+          ins.run(s, repo, "edit", "Edit", null, join(repo, "src", "f" + (t % 6) + ".ts"), 1, "", t);
+          if (t % 7 === 0) ins.run(s, repo, "decision", null, "q" + (t % 2), null, 1, "Q: which db? → A: sqlite " + t, t);
+        }
+      }
+    } finally {
+      db.close();
+    }
+    return { home, repo, dbPath };
+  }
+
+  test("#1457: UserPromptSubmit on a version-9 store journals its prompt, leaves user_version 9 and builds no index; D8 says the state index is pending until an open outside the hook builds it", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-1457-defer-")));
+    try {
+      const sid = "s-1457-defer";
+      const { home, repo, dbPath } = seedV9(root, sid);
+      const before = shape(dbPath);
+      assert.equal(before.version, 9);
+      assert.equal(before.index, false);
+      hook(home, repo, { session_id: sid, hook_event_name: "UserPromptSubmit", prompt: "next step please" });
+      const after = shape(dbPath);
+      assert.equal(after.version, 9, "the hook left user_version at 9: an older build keeps working on this store");
+      assert.equal(after.index, false, "the hook built no " + STATE_IDX + ": the build waits for an open outside the hook budget");
+      assert.deepEqual(after.rows.slice(0, before.rows.length), before.rows, "every row stays the same");
+      assert.deepEqual(after.rows.slice(before.rows.length).map((r) => [r.session_id, r.kind, r.body]), [[sid, "prompt", "next step please"]]);
+      const project = projectOf(dbPath, repo);
+      // #1457 follow-up 2: version 9 is a normal resting state (every read works, only slower), so D8 names the pending
+      // index and when it is built, never a FAIL with a fix to run.
+      const pending = await checkDb(project);
+      assert.equal(pending.row.status, "PASS", pending.row.detail);
+      assert.equal(pending.row.detail, "index build pending (v9; built as v" + SCHEMA_VERSION + " after the next ctx_* reply)");
+      assert.equal(pending.row.fixCommand, undefined);
+      assert.equal(pending.schemaStale, true);
+      const h = await openDb(project); // the open of the MCP server, doctor and ctx_upgrade: no hook budget
+      closeDb(h);
+      const done = shape(dbPath);
+      assert.equal(done.version, SCHEMA_VERSION);
+      assert.equal(done.index, true);
+      assert.deepEqual(done.rows, after.rows);
+      const now = await checkDb(project);
+      assert.equal(now.row.status, "PASS", now.row.detail);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // #1457 follow-up 2, reported by @Lcstyle: the hooks leave a store from <= 2.2.13 at version 9, so the first ctx_search,
+  // ctx_stats or ctx_resume after an upgrade opened it read-only and answered "context.db schema is version 9, expected
+  // 10. Fix: run ctx_doctor." A store whose only pending step builds an index reads as it is (D-1457-LEAN-READ-2).
+  test("#1457: a read-only open of a version-9 store reads it as it is (only the index step is pending); a version-8 store stays SCHEMA_STALE", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-1457-ro-")));
+    try {
+      const { repo, dbPath } = seedV9(root, "s-1457-ro");
+      const before = shape(dbPath);
+      const project = projectOf(dbPath, repo);
+      const ro = await openDb(project, { readOnly: true });
+      try {
+        assert.equal(ro.raw.prepare("SELECT count(*) AS n FROM events").get().n, before.rows.length);
+      } finally {
+        closeDb(ro);
+      }
+      const after = shape(dbPath);
+      assert.equal(after.version, 9, "a read-only open never migrates");
+      assert.equal(after.index, false);
+      assert.deepEqual(after.rows, before.rows);
+      // Version 8 has no events.call_id, which the reads name: a step other than an index is pending, so it is stale.
+      const db = new DatabaseSync(dbPath);
+      try {
+        db.exec("DROP INDEX idx_events_call_id; ALTER TABLE events DROP COLUMN call_id; PRAGMA user_version = 8");
+      } finally {
+        db.close();
+      }
+      await assert.rejects(openDb(project, { readOnly: true }), (err) => err instanceof CtxError && err.code === "SCHEMA_STALE");
+      const d8 = await checkDb(project);
+      assert.equal(d8.row.status, "FAIL");
+      assert.equal(d8.row.detail, "stale schema (v8, expected v" + SCHEMA_VERSION + ")");
+      assert.equal(d8.row.fixCommand, C.DOCTOR_FIX_UPGRADE);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // #1457 follow-up 2: the in-process entries (opencode plugin, pi extension) write the per-call row themselves, in the
+  // host process (D-HF-INPROC-JOURNAL-1). That open ran the v10 step there, so the host waited for the index build. The
+  // row is written first, the call returns, and the step runs after it, once, with every row kept; then D8 says ok.
+  test("#1457: the in-process journal on a version-9 store writes its row and returns before the index step; the step runs after it and keeps every row", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-1457-own-")));
+    try {
+      const sid = "s-1457-own";
+      const { repo, dbPath } = seedV9(root, sid);
+      const before = shape(dbPath);
+      const project = { ...projectOf(dbPath, repo), agent: "pi" };
+      const ctx = { project, sessionId: sid, turn: 3, signal: new AbortController().signal, protocolVersion: "" };
+      await ownJournal()(project, ctx, "ctx_execute", { text: "r1457 own call", isError: false, sandboxBytes: 0 });
+      const at = shape(dbPath);
+      assert.equal(at.version, 9, "the call returned before the v10 step: no index build inside the host's call");
+      assert.equal(at.index, false);
+      assert.deepEqual(at.rows.slice(0, before.rows.length), before.rows, "every row stays the same");
+      assert.deepEqual(at.rows.slice(before.rows.length).map((r) => [r.session_id, r.agent, r.tool, r.body]), [[sid, "pi", "ctx_execute", "r1457 own call"]]);
+      let done = at;
+      for (const end = Date.now() + 3 * DB_TIMEOUT_MS; !(done.version === SCHEMA_VERSION && done.index) && Date.now() < end; ) {
+        await new Promise((r) => setTimeout(r, 25));
+        done = shape(dbPath);
+      }
+      assert.equal(done.version, SCHEMA_VERSION, "the step runs after the call, on the entry's own time");
+      assert.equal(done.index, true);
+      assert.deepEqual(done.rows, at.rows);
+      const d8 = await checkDb(project);
+      assert.equal(d8.row.status, "PASS", d8.row.detail);
+      assert.equal(d8.row.detail, C.DOCTOR_PASS_DETAIL);
+    } finally {
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+      } catch (err) {
+        // The in-process journal keeps its handle for the life of the host; Windows keeps that file open.
+        if (process.platform !== "win32" || err.code !== "EPERM") throw err;
+      }
+    }
+  });
+
+  test("#1457: a hook open on a version-8 store runs the v9 step (hooks write call_id) and stops before the v10 index; a plain open runs both", () => {
+    const hookDb = new DatabaseSync(":memory:");
+    const plain = new DatabaseSync(":memory:");
+    try {
+      for (const db of [hookDb, plain]) {
+        applyMigrations(db, 0);
+        db.exec("DROP INDEX idx_events_worktree_seq; DROP INDEX " + STATE_IDX + "; DROP INDEX idx_events_call_id; ALTER TABLE events DROP COLUMN call_id; PRAGMA user_version = 8");
+      }
+      applyMigrations(hookDb, 8, { inCall: true });
+      assert.equal(hookDb.prepare("PRAGMA user_version").get().user_version, 9);
+      assert.ok(hookDb.prepare("SELECT 1 FROM pragma_table_info('events') WHERE name = 'call_id'").get() !== undefined);
+      assert.equal(hookDb.prepare("SELECT name FROM sqlite_master WHERE name = ?").get(STATE_IDX), undefined);
+      applyMigrations(hookDb, 9, { inCall: true }); // nothing left for a hook: no transaction, no change
+      assert.equal(hookDb.prepare("PRAGMA user_version").get().user_version, 9);
+      assert.equal(hookDb.isTransaction, false);
+      applyMigrations(plain, 8);
+      assert.equal(plain.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
+      assert.ok(plain.prepare("SELECT name FROM sqlite_master WHERE name = ?").get(STATE_IDX) !== undefined);
+    } finally {
+      hookDb.close();
+      plain.close();
+    }
+  });
+
+  test("#1457: SessionStart(compact) on a version-9 store sends the same state block as on the store with the index, and builds no index", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-1457-compact-")));
+    try {
+      const sid = "s-1457-compact";
+      const { home, repo, dbPath } = seedV9(root, sid);
+      // The same store already at v10: a second HOME with the same repo resolves to the same project key.
+      const home10 = join(root, "home10");
+      const db10 = join(home10, path.relative(home, dbPath));
+      mkdirSync(path.dirname(db10), { recursive: true });
+      const src = new DatabaseSync(dbPath);
+      try { src.exec("VACUUM INTO '" + db10.replaceAll("'", "''") + "'"); } finally { src.close(); }
+      const v10 = new DatabaseSync(db10);
+      try { applyMigrations(v10, 9); } finally { v10.close(); }
+      assert.equal(shape(db10).index, true);
+      const ev = { session_id: sid, hook_event_name: "SessionStart", source: "compact" };
+      const want = hook(home10, repo, ev);
+      assert.ok(want.includes("context_mode_state"), want);
+      const got = hook(home, repo, ev);
+      const after = shape(dbPath);
+      assert.equal(after.version, 9, "the compact hook left user_version at 9");
+      assert.equal(after.index, false, "the compact hook built no " + STATE_IDX);
+      assert.equal(got, want, "the state block bytes are the same without the index");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // #1505 (@Lcstyle): the recall read of UserPromptSubmit walked the whole table back from the newest row. Its index
+  // (over the existing rows) is a deferred step like v10: a hook on a version-10 store reads the rows as they are, builds
+  // no index and sends the same recall block as on the newest store; D8 names the step until the server open runs it.
+  const V10_EVENT_INDEXES = ["idx_events_call_id", "idx_events_cost_session_turn", "idx_events_session_kind_key_seq", "idx_events_session_kind_seq", "idx_events_session_seq_state"];
+  const eventIndexes = (db) => db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'events' AND sql IS NOT NULL ORDER BY name").all().map((x) => x.name);
+
+  test("#1505: UserPromptSubmit after a compaction on a version-10 store sends the same recall block as on the newest store, leaves user_version 10 and builds no index; D8 says stale until the server open runs the step", async () => {
+    // .native, as resolveProject: the rows planted below carry the worktree string the hook resolves (on Windows the
+    // temp dir is an 8.3 name such as RUNNER~1, which only the native realpath expands).
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cm-1505-defer-")));
+    try {
+      const sid = "s-1505-recall";
+      const home = join(root, "home");
+      const repo = join(root, "repo");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(repo, { recursive: true });
+      execFileSync("git", ["init", "-q", repo]);
+      hook(home, repo, { session_id: "boot", hook_event_name: "SessionStart", source: "startup" });
+      const base = join(home, ".context-mode", "projects");
+      const dbPath = join(base, readdirSync(base)[0], "context.db");
+      const words = "build test deploy cache router config schema index query table parser token stream socket client server worker queue retry logger".split(" ");
+      const fill = (db, sessions, worktree, n, from) => {
+        const ins = db.prepare("INSERT INTO events(session_id, worktree, agent, kind, tool, key, path, ok, body, turn, created_at, accessed_at) VALUES (?, ?, 'claude-code', ?, ?, ?, NULL, ?, ?, ?, 1, 1)");
+        for (let i = from; i < from + n; i++) {
+          for (const s of sessions) {
+            const text = [0, 3, 7, 11].map((k) => words[(i * 5 + k * 3 + s.length) % words.length]).join(" ");
+            if (i % 3 === 0) ins.run(s, worktree, "prompt", null, null, 1, "please " + text, 1 + i);
+            else ins.run(s, worktree, "cmd", "Bash", "Bash: npm run " + words[i % words.length], i % 5 === 0 ? 0 : 1, text + (i % 4 === 0 ? " " + "x".repeat(6000) : ""), 1 + i);
+          }
+        }
+      };
+      let db = new DatabaseSync(dbPath);
+      try {
+        fill(db, [sid, "s-prior"], repo, 60, 0);
+        db.prepare("INSERT INTO events(session_id, worktree, agent, kind, tool, key, path, ok, body, turn, created_at, accessed_at) VALUES ('s-prior', ?, 'claude-code', 'cmd', 'Bash', 'Bash: npm run migrate', NULL, 0, ?, 70, 1, 1)")
+          .run(repo, "walrusbeam migration failed on shard 7 with a lock timeout");
+      } finally {
+        db.close();
+      }
+      hook(home, repo, { session_id: sid, hook_event_name: "SessionStart", source: "compact" }); // records the boundary
+      db = new DatabaseSync(dbPath);
+      try {
+        fill(db, [sid], repo, 400, 100); // still in the live context: never recalled
+        fill(db, ["s-feature"], repo + "-feature", 600, 0); // another worktree: never recalled
+        db.prepare("INSERT INTO events(session_id, worktree, agent, kind, tool, key, path, ok, body, turn, created_at, accessed_at) VALUES (?, ?, 'claude-code', 'cmd', 'Bash', 'Bash: npm run rollback', NULL, 1, ?, 600, 1, 1)")
+          .run(sid, repo, "walrusbeam shard 7 rollback finished, still in the live context");
+        // The version-10 shape (2.2.18): its events indexes only, user_version 10.
+        for (const n of eventIndexes(db)) if (!V10_EVENT_INDEXES.includes(n)) db.exec("DROP INDEX " + n);
+        db.exec("PRAGMA user_version = 10");
+      } finally {
+        db.close();
+      }
+      // The same store at the newest version: a second HOME with the same repo resolves to the same project key.
+      const homeNew = join(root, "home-new");
+      const dbNew = join(homeNew, path.relative(home, dbPath));
+      mkdirSync(path.dirname(dbNew), { recursive: true });
+      const src = new DatabaseSync(dbPath);
+      try { src.exec("VACUUM INTO '" + dbNew.replaceAll("'", "''") + "'"); } finally { src.close(); }
+      const up = new DatabaseSync(dbNew);
+      try { applyMigrations(up, 10); } finally { up.close(); }
+      const before = shapeOf(dbPath);
+      const ev = { session_id: sid, hook_event_name: "UserPromptSubmit", prompt: "why did the walrusbeam migration fail on shard 7" };
+      const want = hook(homeNew, repo, ev);
+      assert.ok(want.includes("context_mode_recall") && want.includes("walrusbeam migration failed on shard 7"), want);
+      assert.ok(!want.includes("rollback finished"), want);
+      const got = hook(home, repo, ev);
+      assert.equal(got, want, "the recall block bytes are the same without the index");
+      const after = shapeOf(dbPath);
+      assert.equal(after.version, 10, "the prompt hook left user_version at 10: an older build keeps working on this store");
+      assert.deepEqual(after.indexes, V10_EVENT_INDEXES, "the prompt hook built no index: the build waits for an open outside the hook budget");
+      assert.deepEqual(after.rows.slice(0, before.rows.length), before.rows, "every row stays the same");
+      const project = projectOf(dbPath, repo);
+      // D-1457-AFTER-REPLY-1: only an index step is pending on v10, so D8 names it as pending, with no fix to run.
+      const pending = await checkDb(project);
+      assert.equal(pending.row.status, "PASS", pending.row.detail);
+      assert.equal(pending.row.detail, "index build pending (v10; built as v" + SCHEMA_VERSION + " after the next ctx_* reply)");
+      assert.equal(pending.row.fixCommand, undefined);
+      assert.equal(pending.schemaStale, true);
+      const h = await openDb(project); // the open of the MCP server, doctor and ctx_upgrade: no hook budget
+      closeDb(h);
+      const done = shapeOf(dbPath);
+      assert.equal(done.version, SCHEMA_VERSION);
+      assert.deepEqual(done.rows.slice(0, after.rows.length), after.rows, "the server open keeps every row");
+      const now = await checkDb(project);
+      assert.equal(now.row.status, "PASS", now.row.detail);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  function shapeOf(dbPath) {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      return {
+        version: db.prepare("PRAGMA user_version").get().user_version,
+        indexes: eventIndexes(db),
+        rows: db.prepare("SELECT * FROM events ORDER BY seq").all(),
+      };
+    } finally {
+      db.close();
+    }
+  }
 });
 
 describe("ADR-0002: sha256 helper", { concurrency: CONC }, () => {
@@ -1077,8 +1409,8 @@ describe("ADR-0002: cost row dedup", { concurrency: CONC }, () => {
     };
   }
 
-  test("[M5] SCHEMA_VERSION is 10 after the Usage/cost dedup migration (2), the search title + porter migration (3, D-SEARCH-3), the trigram table (4, D-SEARCH-4), line units (5, r3-ledger), path labels (6, D-PATH-LABEL-1), unit spans (7, D-1401-UNITS-SPAN-1) events.subagent (8, D-1437-STATS-ROW-1), events.call_id (9, D-1440-CC-SUBAGENT-1) and the state read index (10, D-1457-LEAN-READ-2)", () => {
-    assert.equal(SCHEMA_VERSION, 10);
+  test("[M5] SCHEMA_VERSION is 11 after the Usage/cost dedup migration (2), the search title + porter migration (3, D-SEARCH-3), the trigram table (4, D-SEARCH-4), line units (5, r3-ledger), path labels (6, D-PATH-LABEL-1), unit spans (7, D-1401-UNITS-SPAN-1) events.subagent (8, D-1437-STATS-ROW-1), events.call_id (9, D-1440-CC-SUBAGENT-1), the state read index (10, D-1457-LEAN-READ-2) and the recall read index (11, D-1505-RECALL-READ-1)", () => {
+    assert.equal(SCHEMA_VERSION, 11);
   });
 
   test("[M5] cost-dedup/usage-events-idempotent-per-turn: 3 step-finish events in one turn journal once", async (t) => {
@@ -1143,6 +1475,11 @@ describe("ADR-0002: retention cleanup and dead-project sweep", { concurrency: CO
     );
   }
 
+  // A project nobody touched since ts: its store files carry that time too (the sweep reads the rows of such a store).
+  function ageFiles(dbPath, ts) {
+    for (const f of [dbPath, dbPath + "-wal", dbPath + "-shm"]) if (existsSync(f)) utimesSync(f, new Date(ts), new Date(ts));
+  }
+
   test("[M1] GP8/cleanup-dead-owner-old-deleted: cleanupProject deletes rows older than RETENTION_IDLE_DAYS with no live owner", async () => {
     const root = mkdtempSync(join(tmpdir(), "cm-cleanup-"));
     try {
@@ -1205,6 +1542,7 @@ describe("ADR-0002: retention cleanup and dead-project sweep", { concurrency: CO
       const oldTs = Date.now() - (C.PROJECT_DEAD_IDLE_DAYS + 100) * C.MS_PER_DAY;
       insertSource(db, { session_id: "s1", accessed_ts: oldTs });
       closeDb(db);
+      ageFiles(project.dbPath, oldTs);
 
       const deleted = sweepDeadProjects(configDir);
       assert.equal(deleted.includes(project.projectKey), false);
@@ -1223,11 +1561,44 @@ describe("ADR-0002: retention cleanup and dead-project sweep", { concurrency: CO
       const oldTs = Date.now() - (C.PROJECT_DEAD_IDLE_DAYS + 1) * C.MS_PER_DAY;
       insertSource(db, { session_id: "s1", accessed_ts: oldTs });
       closeDb(db);
+      ageFiles(project.dbPath, oldTs);
       // No owners/ dir written at all -> no live owners.
 
       const deleted = sweepDeadProjects(configDir);
       assert.ok(deleted.includes(project.projectKey));
       assert.equal(existsSync(join(configDir, "projects", project.projectKey)), false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // #1457 follow-up 2, reported by @Lcstyle: the server sweeps every project store in its first ctx_* call, so a version-9
+  // store of another project built its state index (about 30 s on 113k rows) inside that call. The sweep reads its age
+  // without that index and leaves the step to that project's own server.
+  test("#1457: sweepDeadProjects keeps a recent version-9 store at version 9 with no index build and every row", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-sweep-"));
+    const configDir = join(root, "cm-config");
+    try {
+      const project = fakeProjectUnderConfig(configDir, "9".repeat(16));
+      const db = await openDb(project);
+      insertSource(db, { session_id: "s1", accessed_ts: Date.now() });
+      db.raw.exec("DROP INDEX idx_events_session_seq_state; PRAGMA user_version = 9");
+      closeDb(db);
+      const read = () => {
+        const r = new DatabaseSync(project.dbPath, { readOnly: true });
+        try {
+          return {
+            version: r.prepare("PRAGMA user_version").get().user_version,
+            index: r.prepare("SELECT name FROM sqlite_master WHERE name = 'idx_events_session_seq_state'").get() !== undefined,
+            sources: r.prepare("SELECT count(*) AS n FROM sources").get().n,
+          };
+        } finally {
+          r.close();
+        }
+      };
+      assert.deepEqual(read(), { version: 9, index: false, sources: 1 });
+      assert.deepEqual(sweepDeadProjects(configDir), []);
+      assert.deepEqual(read(), { version: 9, index: false, sources: 1 }, "the sweep built no index over the rows of another project");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -1242,6 +1613,7 @@ describe("ADR-0002: retention cleanup and dead-project sweep", { concurrency: CO
       const recentTs = Date.now() - 1 * C.MS_PER_DAY;
       insertSource(db, { session_id: "s1", accessed_ts: recentTs });
       closeDb(db);
+      ageFiles(project.dbPath, Date.now() - (C.PROJECT_DEAD_IDLE_DAYS + 1) * C.MS_PER_DAY); // the rows decide, not the file times
 
       const deleted = sweepDeadProjects(configDir);
       assert.equal(deleted.includes(project.projectKey), false);
@@ -1265,11 +1637,152 @@ describe("ADR-0002: retention cleanup and dead-project sweep", { concurrency: CO
       const oldTs = Date.now() - (C.PROJECT_DEAD_IDLE_DAYS + 1) * C.MS_PER_DAY;
       insertSource(db, { session_id: "s1", accessed_ts: oldTs });
       closeDb(db);
+      ageFiles(join(corruptDir, "context.db"), oldTs); // old file times: the sweep tries to read it
+      ageFiles(okProject.dbPath, oldTs);
 
       const deleted = sweepDeadProjects(configDir);
       assert.ok(deleted.includes(okProject.projectKey));
       assert.ok(existsSync(corruptDir)); // corrupt one is skipped, not deleted
     } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // #1457 follow-up 4, reported by @Lcstyle: the first ctx_* call of the MCP server runs this sweep over every OTHER
+  // project in the data folder. openForSweep ran every pending schema step, so each version-9 store got the v10 index
+  // build (about 1.6 s per 113k-row store) inside that first call, and lastAccess read each whole file (MAX(created_at)
+  // has no index; about 1 s per 328 MB store, cold). Only the store's own server builds its index (ADR-0002 decision 2,
+  // "Hook opens", "Tool-call opens"); the sweep reads a store as it is, and a store whose files changed inside the
+  // window is in use, so the sweep keeps it without reading its rows.
+  const SWEEP_STATE_IDX = "idx_events_session_seq_state";
+
+  // Another project's store as 2.2.13 left it: version 9, no state read index, a source and events (one body in three
+  // is 9,000 B, an overflow chain) all last touched at ts. version 8: as a build before events.call_id left it.
+  async function seedSweepV9(configDir, projectKey, ts, version = 9) {
+    const project = fakeProjectUnderConfig(configDir, projectKey);
+    const db = await openDb(project);
+    db.raw.exec("DROP INDEX " + SWEEP_STATE_IDX + "; DROP INDEX IF EXISTS idx_events_worktree_seq");
+    if (version === 8) db.raw.exec("DROP INDEX idx_events_call_id; ALTER TABLE events DROP COLUMN call_id");
+    db.raw.exec("PRAGMA user_version = " + version);
+    insertSource(db, { session_id: "s1", accessed_ts: ts });
+    const ins = db.raw.prepare("INSERT INTO events(session_id, worktree, agent, kind, tool, key, path, ok, body, turn, created_at, accessed_at) VALUES ('s1', 'w', 'claude-code', ?, ?, ?, NULL, 1, ?, ?, ?, ?)");
+    for (let t = 1; t <= 12; t++) {
+      ins.run("prompt", null, null, "step " + t, t, ts, ts);
+      ins.run("cmd", "Bash", "Bash: npm test", (t % 3 === 0 ? "x" : "y").repeat(t % 3 === 0 ? 9000 : 40), t, ts, ts);
+    }
+    closeDb(db);
+    return project;
+  }
+
+  function sweepShape(dbPath) {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      return {
+        version: db.prepare("PRAGMA user_version").get().user_version,
+        index: db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?").get(SWEEP_STATE_IDX) !== undefined,
+        events: db.prepare("SELECT * FROM events ORDER BY seq").all(),
+        sources: db.prepare("SELECT * FROM sources ORDER BY id").all(),
+      };
+    } finally {
+      db.close();
+    }
+  }
+
+  test("#1457: sweepDeadProjects reads another project's version-9 store as it is: user_version stays 9, no state read index, every row the same", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-sweep-v9-"));
+    const configDir = join(root, "cm-config");
+    try {
+      const project = await seedSweepV9(configDir, "a1".repeat(8), Date.now() - 1 * C.MS_PER_DAY);
+      ageFiles(project.dbPath, Date.now() - (C.PROJECT_DEAD_IDLE_DAYS + 1) * C.MS_PER_DAY); // old files: the sweep reads the rows
+      const before = sweepShape(project.dbPath);
+      assert.equal(before.version, 9);
+      assert.equal(before.index, false);
+      const deleted = sweepDeadProjects(configDir);
+      assert.deepEqual(deleted, [], "the rows are inside the window: the project stays");
+      const after = sweepShape(project.dbPath);
+      assert.equal(after.version, 9, "the sweep left user_version at 9: only the store's own server runs the v10 step");
+      assert.equal(after.index, false, "the sweep built no " + SWEEP_STATE_IDX);
+      assert.deepEqual(after.events, before.events, "every event row stays the same");
+      assert.deepEqual(after.sources, before.sources, "every source row stays the same");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("#1457: sweepDeadProjects reads another project's version-8 store as it is: user_version stays 8, no call_id column or index, every row the same", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-sweep-v8-"));
+    const configDir = join(root, "cm-config");
+    try {
+      const project = await seedSweepV9(configDir, "e5".repeat(8), Date.now() - 1 * C.MS_PER_DAY, 8);
+      ageFiles(project.dbPath, Date.now() - (C.PROJECT_DEAD_IDLE_DAYS + 1) * C.MS_PER_DAY); // old files: the sweep reads the rows
+      const before = sweepShape(project.dbPath);
+      assert.equal(before.version, 8);
+      const deleted = sweepDeadProjects(configDir);
+      assert.deepEqual(deleted, [], "the rows are inside the window: the project stays");
+      const after = sweepShape(project.dbPath);
+      assert.equal(after.version, 8, "the sweep left user_version at 8: only the store's own server runs schema steps");
+      assert.deepEqual(after.events, before.events, "every event row stays the same, with no call_id column added");
+      assert.deepEqual(after.sources, before.sources, "every source row stays the same");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("#1457: sweepDeadProjects still deletes a dead version-9 store (no live owner, rows and files older than PROJECT_DEAD_IDLE_DAYS)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-sweep-v9-"));
+    const configDir = join(root, "cm-config");
+    try {
+      const oldTs = Date.now() - (C.PROJECT_DEAD_IDLE_DAYS + 1) * C.MS_PER_DAY;
+      const project = await seedSweepV9(configDir, "b2".repeat(8), oldTs);
+      ageFiles(project.dbPath, oldTs);
+      const deleted = sweepDeadProjects(configDir);
+      assert.deepEqual(deleted, [project.projectKey]);
+      assert.equal(existsSync(project.projectDir), false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("#1457: sweepDeadProjects keeps a store whose context.db changed inside PROJECT_DEAD_IDLE_DAYS, whatever its rows say", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-sweep-v9-"));
+    const configDir = join(root, "cm-config");
+    try {
+      const oldTs = Date.now() - (C.PROJECT_DEAD_IDLE_DAYS + 1) * C.MS_PER_DAY;
+      const project = await seedSweepV9(configDir, "c3".repeat(8), oldTs);
+      ageFiles(project.dbPath, oldTs);
+      const now = new Date();
+      utimesSync(project.dbPath, now, now); // a write landed in the main file (a checkpoint) today
+      const before = sweepShape(project.dbPath);
+      const deleted = sweepDeadProjects(configDir);
+      assert.deepEqual(deleted, [], "the file changed inside the window: the project is in use");
+      assert.ok(existsSync(project.dbPath));
+      assert.deepEqual(sweepShape(project.dbPath), before, "the store is left as it was: version 9, no index, same rows");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("#1457: sweepDeadProjects keeps a store whose context.db-wal changed inside PROJECT_DEAD_IDLE_DAYS, whatever its rows say", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-sweep-v9-"));
+    const configDir = join(root, "cm-config");
+    let writer;
+    try {
+      const oldTs = Date.now() - (C.PROJECT_DEAD_IDLE_DAYS + 1) * C.MS_PER_DAY;
+      const project = await seedSweepV9(configDir, "d4".repeat(8), oldTs);
+      ageFiles(project.dbPath, oldTs);
+      // A connection has the store open and wrote today: the write sits in the WAL, the main file keeps its old time.
+      // The row carries an old created_at, so only the WAL's file time can keep the project.
+      writer = new DatabaseSync(project.dbPath);
+      writer.exec("PRAGMA wal_autocheckpoint = 0");
+      writer.prepare("INSERT INTO events(session_id, worktree, agent, kind, tool, key, path, ok, body, turn, created_at, accessed_at) VALUES ('s1', 'w', 'claude-code', 'prompt', NULL, NULL, NULL, 1, 'late', 13, ?, ?)").run(oldTs, oldTs);
+      assert.ok(existsSync(project.dbPath + "-wal"));
+      utimesSync(project.dbPath, new Date(oldTs), new Date(oldTs));
+      const deleted = sweepDeadProjects(configDir);
+      assert.deepEqual(deleted, [], "the WAL changed inside the window: the project is in use");
+      assert.ok(existsSync(project.dbPath));
+      assert.equal(writer.prepare("SELECT COUNT(*) AS n FROM events WHERE body = 'late'").get().n, 1);
+    } finally {
+      writer?.close();
       rmSync(root, { recursive: true, force: true });
     }
   });
@@ -1367,6 +1880,43 @@ describe("ADR-0002: close and WAL checkpoint (GP8, GP9)", () => {
         await ctxSearch.handler({ queries: ["LATENCY_SENTINEL"] }, ctx);
       });
       assert.deepEqual(seen, []);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
+// Serial on purpose: its spy patches DatabaseSync.prototype for the whole process.
+describe("ADR-0002: fresh DB build under a temp name (D-M2-CI-3, #1501)", () => {
+  // #1501: on Pi under Bun 1.4.3, the first hook of every new project failed with "disk I/O error"
+  // (6922, SQLITE_IOERR_VNODE). createAtomically read PRAGMA user_version through a prepared statement on
+  // the temp handle; Bun 1.4.3's node:sqlite keeps that statement until GC, after close(), and the first
+  // read on the published context.db (readUserVersion in openWritable) then fails until GC runs. A fresh
+  // temp file is always version 0, so the build runs DDL only (exec), with no statement on the temp handle.
+  // Node does not show the bug, so the test checks the cause: the file each prepared statement runs on.
+
+  function fakeProject(root, projectKey) {
+    const projectDir = join(root, "projects", projectKey);
+    return { projectKey, projectDir, dbPath: join(projectDir, "context.db"), worktree: root, containmentRoot: root, agent: "pi", source: "env:CLAUDE_PROJECT_DIR" };
+  }
+
+  // Records the file of every DatabaseSync.prepare call while fn runs.
+  async function spyPrepareFiles(fn) {
+    const seen = [];
+    const prepare = DatabaseSync.prototype.prepare;
+    DatabaseSync.prototype.prepare = function (sql) { seen.push(this.location() ?? ""); return prepare.call(this, sql); };
+    try { await fn(); } finally { DatabaseSync.prototype.prepare = prepare; }
+    return seen;
+  }
+
+  test("openDb on a new project prepares no statement on the temp DB file (#1501)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-fresh-"));
+    try {
+      const project = fakeProject(root, "f".repeat(16));
+      let db;
+      const files = await spyPrepareFiles(async () => { db = await openDb(project); });
+      try {
+        assert.deepEqual(files.filter((f) => f.endsWith(C.DB_TMP_SUFFIX)), []);
+        assert.equal(db.raw.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
+      } finally { closeDb(db); }
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });

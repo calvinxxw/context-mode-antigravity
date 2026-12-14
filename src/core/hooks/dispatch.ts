@@ -9,7 +9,7 @@ import {
   ANTIGRAVITY_PLUGIN_ROOT_ENV,
   COMPACTED_META_PREFIX, COMPACT_POINTER_LINE, OUTPUT_CAP, COMPACT_STATE_KEY, DECISION_OPTION_KEY, DECISION_SOURCE, DECISION_TOOL, EDIT_PATH_KEYS, EDIT_TOOLS, EXIT_CODE_LINE_PREFIX,
   OWN_TOOL_PREFIX, MCP_SERVER_TOOL_PREFIX, PLUGIN_CALL_ID_PREFIX, prefixToolNames, MAX_CHUNK_BYTES, REPLACE_CHUNK_BYTES, REPLACE_HANDLE_LINE, REPLACE_READ_LINE, REPLACE_RETURN_BYTES, REPLACE_TRIGGER_BYTES, RANGE_READ_TOOLS, READ_PATH_KEYS, SKILL_LOAD_TOOLS, READ_RANGE_KEYS, SHAPE_RETURN_BYTES, PARSE_ERROR_DENY_LINE, PENDING_COMPACT_FLAG, PENDING_COMPACT_KEY,
-  PENDING_COMPACT_META_PREFIX, POLICY_UNREADABLE_LINE, RECALL_KEY, RECALL_MAX_ROWS, RECALL_SEEN_META_PREFIX, RECALL_UNIT_CANDIDATES, RECALL_UNITS_SEEN_META_PREFIX, RESUME_HINT, RESUME_HINT_KEY, RUN_WRAPPER_FILE,
+  PENDING_COMPACT_META_PREFIX, POLICY_UNREADABLE_LINE, RECALL_KEY, RECALL_MAX_ROWS, RECALL_SEEN_META_PREFIX, HOOK_TIMEOUT_MS, RECALL_RANK_MARGIN_MS, RECALL_UNIT_CANDIDATES, RECALL_UNITS_SEEN_META_PREFIX, RESUME_HINT, RESUME_HINT_KEY, RUN_WRAPPER_FILE,
   RUN_WRAPPER_AGENT, RUN_WRAPPER_NODE, PERSISTED_FILE_LINE, SEARCH_TWIN_LINE, SEARCH_WRAPPER_FILE, SUBAGENT_HANDLE_LINE, ECHO_MAX_BYTES, SHELL_TOOL, SOURCE_LABEL_MAX_CHARS, SUBAGENT_SOURCE_PREFIX, SYNC_INDEX_MAX_BYTES, TOOL_PREFIX_SLOT,
   USER_DENY_REASON_PREFIX,
   SUBAGENT_NO_TYPE, SUBAGENT_RUN_DENY, WORKSPACE_FOLDER_FLAG, PROJECTS_DIR_NAME, CLAUDE_TOOL_RESULTS_DIR_NAME, PERSISTED_OUTPUT_MAX_BYTES,
@@ -335,8 +335,13 @@ async function recall(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectC
   // r3-ledger: one ranked query over this session's line units, by the current prompt only (D-1330-RECALL-PROMPT-1).
   const unitsKey = RECALL_UNITS_SEEN_META_PREFIX + ev.sessionId;
   const seenUnits = readSeen(project, db, unitsKey).filter((k): k is string => typeof k === "string");
-  const units = queryUnits(db, ev.sessionId, recallQueryText(prompt), RECALL_UNIT_CANDIDATES, boundary.source);
+  // D-1504-RECALL-ROOM-1 (#1504): rows first; the unit ranking runs only when the bytes left can hold a unit line, and
+  // stops at a deadline inside the host's hook limit, so the rows always go out. RECALL_RANK_MARGIN_MS keeps the time
+  // before this call (process start, store open) and after the ranking (pick, reply) inside HOOK_TIMEOUT_MS.
+  const deadline = performance.now() + HOOK_TIMEOUT_MS - RECALL_RANK_MARGIN_MS;
   const rows = readRecallRows(db, ev.sessionId, project.worktree, RECALL_MAX_ROWS, boundary.seq);
+  const units = (room: number) =>
+    queryUnits(db, ev.sessionId, recallQueryText(prompt), RECALL_UNIT_CANDIDATES, boundary.source, { room, deadline });
   const picked = pickRecall(rows, prompt, new Set(seen), units, new Set(seenUnits));
   if (picked.text === "") return ALLOW;
   // D-1401-SEEN-SPOOL-1 (#1401): the prompt path takes no write lock. The sent-once lists are written detached, like
@@ -658,7 +663,13 @@ async function postReplace(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
   // whole up to OUTPUT_CAP (one primary-key lookup). Over OUTPUT_CAP it is still replaced (ADR-0008).
   const betOn = betKey(ev, tool);
   if (result.bytes <= OUTPUT_CAP && betOn !== "" && isLostBet(db, ev.sessionId, betOn)) return ALLOW;
-  const op: SpoolOp = { t: "src", id: null, src: sourceRowOf(project, ev.sessionId, label), text, max: REPLACE_CHUNK_BYTES, units: true };
+  // D-1402-PLUGIN-CALL-1, D-1471-SCRIPT-CALL-1: a call that returns to a plugin mod or a script, not to the model.
+  const toCaller = pluginMcpCall(tool) || isScriptCall(ev);
+  // D-0027-LOSTBET-1 case b, D-1507-READ-BACK-1 (#1507): a full Read to the model notes the bet on its file in the
+  // source row's own write transaction, under this source's handle, so a later ranged Read of the file (case b) and an
+  // in-order read-back of this source (case a) both find the file key. No extra commit.
+  const bet = !toCaller && RANGE_READ_TOOLS.includes(tool.canonicalName) && betOn !== "" ? { bet: betOn } : {};
+  const op: SpoolOp = { t: "src", id: null, src: { ...sourceRowOf(project, ev.sessionId, label), ...bet }, text, max: REPLACE_CHUNK_BYTES, units: true };
   let sourceId: number | null;
   if (result.bytes <= SYNC_INDEX_MAX_BYTES) {
     sourceId = writeOrSpool(project, db, op, chunks); // r3-ledger: chunks and line units
@@ -669,10 +680,11 @@ async function postReplace(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
   // D-1402-PLUGIN-CALL-1 (#1402): a plugin mod's MCP call (host id prefix toolu_plugin_) returns to the mod, not to the
   // model, so the mod gets the output whole (it may JSON.parse it). The text is indexed above; model calls stay replaced.
   // D-1471-SCRIPT-CALL-1 (#1471): a Code Mode script call (repl_, toolu_cc_) of any tool returns to the script the same way.
-  if (pluginMcpCall(tool) || isScriptCall(ev)) return ALLOW;
+  if (toCaller) return ALLOW;
   const handle = sourceId === null ? label : sourceHandle(sourceId);
-  // D-0027-LOSTBET-1 case b: note the bet on a full Read of this file, so a later ranged Read of it marks a lost bet.
-  if (RANGE_READ_TOOLS.includes(tool.canonicalName) && betOn !== "" && !hasBet(db, ev.sessionId, betOn)) noteBet(db, ev.sessionId, betOn, handle);
+  // D-0027-LOSTBET-1 case b: a spooled source (no id yet) notes the bet now, so a ranged Read before the spool drains
+  // still marks a lost bet; the drained source row writes its handle over it (D-1507-READ-BACK-1).
+  if (sourceId === null && "bet" in bet && !hasBet(db, ev.sessionId, betOn)) noteBet(db, ev.sessionId, betOn, handle);
   // D-M7-SV-5: rank by the intent and the session's last user prompt (any word), so a bare cat still
   // returns the line the user asked for. The more line keeps the intent. No prompt -> intent alone.
   const prompt = await lastPrompt(project, ev.sessionId);

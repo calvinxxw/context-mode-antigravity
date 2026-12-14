@@ -178,6 +178,11 @@ export const DB_TIMEOUT_MS = 5000; // ADR-0002, PRD §4
 // D-1401-SPOOL-1 (#1401): a hook process waits at most this long for the write lock, then puts the write in the
 // project spool. The host kills a hook at HOOK_TIMEOUT_MS, so a hook never waits DB_TIMEOUT_MS.
 export const HOOK_BUSY_MS = 250;
+// D-1457-AFTER-REPLY-1 (#1457): the wait after a ctx_* reply before the deferred index step starts, so the PostToolUse hook
+// of the same call writes first; and how many times the step's BEGIN IMMEDIATE waits DB_TIMEOUT_MS on a busy lock before
+// it leaves the step to the next reply.
+export const DEFERRED_STEP_DELAY_MS = 1000;
+export const DEFERRED_STEP_TRIES = 3;
 export const HOOK_SPOOL_DIR = "pending"; // D-1401-SPOOL-1: <projectDir>/pending, one JSON file per waiting write
 // D-1401-SPOOL-1: a claimed spool file older than this has no live drainer (the host killed it); another hook takes it.
 export const SPOOL_CLAIM_STALE_MS = 30000;
@@ -209,7 +214,7 @@ export const MS_PER_DAY = 86400000; // DEVIATIONS D-M1-3: day-to-ms factor for t
 
 // Store (impl/02 §0; DEVIATIONS D-M1-3: impl/00 names NODE_MIN and INDEX_WRITE_CHUNK cover the rest)
 export const PROJECT_KEY_HEX_LEN = 16; // impl/00 A5: first 16 hex chars of sha256(git common dir realpath)
-export const SCHEMA_VERSION = 10; // ADR-0002 decision 2: PRAGMA user_version; 2 = cost dedup index (D-M5-arch-2); 3 = chunks title + porter (D-SEARCH-3); 4 = trigram table + vocab (D-SEARCH-4); 5 = line_units (r3-ledger); 6 = path labels with forward slashes (D-PATH-LABEL-1); 7 = per-source line unit rowid span (D-1401-UNITS-SPAN-1); 8 = events.subagent (D-1437-STATS-ROW-1); 9 = events.call_id (D-1440-CC-SUBAGENT-1); 10 = state read index (D-1457-LEAN-READ-2)
+export const SCHEMA_VERSION = 11; // ADR-0002 decision 2: PRAGMA user_version; 2 = cost dedup index (D-M5-arch-2); 3 = chunks title + porter (D-SEARCH-3); 4 = trigram table + vocab (D-SEARCH-4); 5 = line_units (r3-ledger); 6 = path labels with forward slashes (D-PATH-LABEL-1); 7 = per-source line unit rowid span (D-1401-UNITS-SPAN-1); 8 = events.subagent (D-1437-STATS-ROW-1); 9 = events.call_id (D-1440-CC-SUBAGENT-1); 10 = state read index (D-1457-LEAN-READ-2); 11 = recall read index (D-1505-RECALL-READ-1)
 export const RETENTION_IDLE_DAYS = 30; // impl/02 A-S1: row-level, age since last access
 export const RETENTION_SIZE_CAP_BYTES = 524288000; // impl/02 A-S2 (Q7b): 500 MB per project
 export const PROJECT_DEAD_IDLE_DAYS = 14; // DECISIONS-r9 V22 (#1024): project-level sweep, dead owner
@@ -478,6 +483,7 @@ export const UNITS_ANCESTOR_FACTOR = 8; // D-UNITS-BOUND-1: ancestor copies per 
 // count, so a long prompt costs the same as a 64-word one (aron-intframe: prompt only 1 ms, 31/40 found).
 export const RECALL_QUERY_MAX_TERMS = 64;
 export const RECALL_UNIT_CANDIDATES = 64; // r3-ledger: line units read per recall query (one ranked FTS query)
+export const RECALL_RANK_MARGIN_MS = 1500; // D-1504-RECALL-ROOM-1: the unit ranking stops this long before HOOK_TIMEOUT_MS, counted from recall's start
 export const RECALL_SEEN_META_PREFIX = "recall_seen:"; // meta key + session id: JSON seq list already injected
 export const RECALL_OPEN_TAG = "<context_mode_recall>";
 export const RECALL_CLOSE_TAG = "</context_mode_recall>";
@@ -681,6 +687,9 @@ export const D7_FIX = "restart the agent in the correct directory";
 export function D7_NO_PROJECT_DETAIL(kind: string): string { return `Project source ${kind} is missing`; } // D-1410-DOCTOR-NO-PROJECT-1
 export const DOCTOR_NEEDS_PROJECT_DETAIL = "runs once the project resolves; D7 names the project source"; // D-1410-DOCTOR-NO-PROJECT-1
 export function D8_STALE_SCHEMA_DETAIL(got: number, want: number): string { return `stale schema (v${got}, expected v${want})`; }
+// D-1457-AFTER-REPLY-1 (#1457): only steps that index the existing rows are pending (v9 or v10 below v11). Every read works on that
+// version, and the server (or the in-process journal) runs the step after its next ctx_* reply, so D8 is PASS with this line.
+export function D8_INDEX_PENDING_DETAIL(got: number, want: number): string { return `index build pending (v${got}; built as v${want} after the next ctx_* reply)`; }
 // D-1425-D8-NEWER-1 (#1425): user_version above SCHEMA_VERSION means a newer context-mode wrote the db and this copy is
 // the older one (e.g. an npm global install next to the Codex plugin). The store never downgrades (impl/02 §184), so
 // D8 names this copy; its own update or remove brings both copies to one version. The db stays as it is.
@@ -713,6 +722,7 @@ export const D8_ORPHAN_HEALED_FIX = "run ctx_doctor again; D8 then reads PASS";
 export function D8_ORPHAN_MOVE_FAILED(detail: string, cause: string): string { return `${detail}; moving them aside failed: ${cause}`; }
 // D-ORPHAN-WAL-1: ctx_doctor keeps its report when its own journal row cannot be written; this one line says so.
 export const DOCTOR_TOOL_NAME = "ctx_doctor"; // the one tool whose reply survives a failed journal write
+export const UPGRADE_TOOL_NAME = "ctx_upgrade"; // with ctx_doctor, an in-process call whose row open runs every step (D-1457-INPROC-DEFER-4)
 export function JOURNAL_SKIPPED_LINE(cause: string): string { return `Journal row for this call skipped: ${cause}`; }
 export function D9_INDEX_DETAIL(sources: number, chunks: number): string { return `${sources} sources, ${chunks} chunks indexed`; }
 
@@ -981,6 +991,8 @@ export const V1_STATUSLINE_COMMAND = "context-mode statusline"; // report only, 
 export const V1_PI_PACKAGE = "npm:context-mode";
 // D-R38-PI-D4-1: Pi's managed npm dir <agentDir>/npm/node_modules/<name> (package-manager.js getManagedNpmInstallPath).
 export const PI_NPM_DIR = "npm";
+// #1506 D-1506-PI-NPM-UPDATE-1: pi's own update for that one npm package. Setup runs it on a 1.x npm dir; doctor names it.
+export const PI_NPM_UPDATE_ARGS: readonly string[] = Object.freeze(["update", V1_PI_PACKAGE]);
 export const PI_NODE_MODULES_DIR = "node_modules";
 export const PI_PACKAGE_JSON_FILE = "package.json";
 export const PI_LIST_COMMAND = "pi list"; // D-R38-PI-CMD-1: Pi's own command that lists installed packages
@@ -1193,6 +1205,8 @@ export function DOCTOR_DOCS_LINK(check: string): string {
   return `${DOCTOR_DOCS_URL}?utm_source=ctx_doctor&utm_medium=doctor&utm_content=${check}#${DOCTOR_DOCS_ANCHOR}`;
 }
 export const DOCTOR_DOCS_LABEL = "Docs: ";
+/** D-R133-OC-JSONC-1 (#1497): the plugin entry sits in opencode.json while the opencode.jsonc beside it sets the "plugin" list OpenCode loads. */
+export function D3_OPENCODE_JSONC_DETAIL(jsonc: string, json: string): string { return `OpenCode loads the "plugin" list of ${jsonc}, and the context-mode entry is in ${json}; setup moves it into ${jsonc}`; }
 export function D3_NO_SETUP_FIX(agent: string): string { return `context-mode setup --agents ${agent}`; } // MCP entry and hooks both absent
 export function D5_FIXTURE_FILE_ABSENT(file: string): string { return `hook fixture ${file} is absent: the round trip needs it`; }
 export function D5_FIXTURE_PARSE(file: string, cause: string): string { return `the hook fixture file ${file} failed to parse: ${cause}`; }

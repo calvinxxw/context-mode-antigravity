@@ -21,6 +21,7 @@ import { FAKE_APP_SERVER, PLUGIN_EVENTS, PLUGIN_ID, PLUGIN_KEY, hashOf } from ".
 import { vscodeUserDirOf } from "../src/core/project/config-dir.ts";
 import { detectV1 } from "../src/core/ops/detect-v1.ts";
 import { runUninstall } from "../src/core/ops/uninstall.ts";
+import { parseHostConfig } from "../src/core/ops/host-config.ts";
 
   // serial: runSetup and runDoctor share in-process state; the tests fail when they overlap
 describe("ADR-0019 section 3: setup engine (setup, doctor, remove, spawn, lock, backup)", () => {
@@ -536,6 +537,70 @@ exit 0`;
     assert.deepEqual(got, { file: shim, shims: [] }, "the PATH file passed the native check and is the file that runs");
     const r = spawnSync(got.file, ["-e", "process.stdout.write(process.argv0)"], { encoding: "utf8" });
     assert.equal(path.basename(r.stdout), "claude", "the launcher sees the name the user typed");
+  });
+
+  // #1486 (claude-code 2.2.14, linux, Omarchy): "no real claude binary on PATH; found only shim script(s):
+  // ~/.local/state/omarchy/agent-accounts/bin/claude, /usr/bin/claude". The distro package installs the native Claude Code at
+  // /usr/lib/claude-code/claude and /usr/bin/claude as a launcher (omarchy-pkgs PKGBUILD): a shebang, two `export` lines and
+  // one `exec /usr/lib/claude-code/claude "$@"`. That launcher only sets env and runs the native file with the same args,
+  // so it is the real Claude Code; the account dispatcher before it stays a shim and never runs (ADR-0012, D-HF-CLAUDE-SHIM-1).
+  test("[#1486] hostBin: a distro launcher (shebang, export lines, one exec of a native claude with \"$@\") is the real claude; the dispatcher before it stays a shim", { skip: process.platform === "win32" && "symlinks need admin on Windows" }, (t) => {
+    const s = sandbox(t);
+    const lib = path.join(s.root, "usr", "lib", "claude-code");
+    mkdirSync(lib, { recursive: true });
+    symlinkSync(process.execPath, path.join(lib, "claude")); // native stand-in (ELF/Mach-O magic)
+    const usrBin = path.join(s.root, "usr", "bin");
+    mkdirSync(usrBin, { recursive: true });
+    const launcher = path.join(usrBin, "claude");
+    writeFileSync(launcher, `#!/bin/bash\n\nexport DISABLE_UPDATES=1\nexport DISABLE_INSTALLATION_CHECKS=1\nexec ${path.join(lib, "claude")} "$@"\n`);
+    chmodSync(launcher, 0o755);
+    const ran = path.join(s.root, "dispatcher-ran");
+    const accounts = path.join(s.root, "home", ".local", "state", "omarchy", "agent-accounts", "bin");
+    mkdirSync(accounts, { recursive: true });
+    writeFileSync(path.join(accounts, "claude"), `#!/bin/bash\ntouch "${ran}"\nexport CLAUDE_CONFIG_DIR="$HOME/.claude-$(cat "$HOME/.account")"\nexec ${launcher} "$@"\n`);
+    chmodSync(path.join(accounts, "claude"), 0o755);
+    assert.deepEqual(hostBin("claude", { PATH: [accounts, usrBin].join(path.delimiter) }), { file: launcher, shims: [path.join(accounts, "claude")] });
+    assert.deepEqual(hostBin("claude", { PATH: usrBin }), { file: launcher, shims: [] });
+    assert.equal(existsSync(ran), false, "the dispatcher never ran");
+  });
+
+  test("[#1486] hostBin: a launcher that runs anything besides export lines, or execs a script, stays a shim", { skip: process.platform === "win32" && "symlinks need admin on Windows" }, (t) => {
+    const s = sandbox(t);
+    const lib = path.join(s.root, "lib");
+    mkdirSync(lib, { recursive: true });
+    symlinkSync(process.execPath, path.join(lib, "claude"));
+    writeFileSync(path.join(lib, "wrapper.sh"), "#!/bin/sh\nexit 0\n");
+    const cases = [
+      `#!/bin/bash\ntouch /tmp/x\nexec ${path.join(lib, "claude")} "$@"\n`, // a command besides export
+      `#!/bin/bash\nexec ${path.join(lib, "wrapper.sh")} "$@"\n`, // target is a script
+      `#!/bin/bash\nexec ${path.join(lib, "claude")} --model x "$@"\n`, // changes the args
+      `#!/bin/bash\nexec ${path.join(lib, "claude")} "$@"\necho after\n`, // exec is not the last line
+      `#!/bin/bash\nexec claude "$@"\n`, // not an absolute path
+    ];
+    cases.forEach((text, i) => {
+      const d = path.join(s.root, `w${i}`);
+      mkdirSync(d);
+      writeFileSync(path.join(d, "claude"), text);
+      chmodSync(path.join(d, "claude"), 0o755);
+      assert.deepEqual(hostBin("claude", { PATH: d }), { file: undefined, shims: [path.join(d, "claude")] }, text);
+    });
+  });
+
+  // #1484 (claude-code 2.2.14, win32): "hook: hook exited null: ; hook-runs: hook did not finish". spawnSync gives status null
+  // when the hook ends on a signal (the 10 s verify timeout kills it with SIGTERM). "exited null" names no cause; doctor
+  // tells the truth: the signal, or the timeout with its length.
+  test("[#1484] doctor: a hook that ends on a signal names the signal in the hook and hook-runs checks, not \"exited null\"", { skip: process.platform === "win32" && "POSIX signals" }, async (t) => {
+    const s = sandbox(t);
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["kiro"], runId: "r" });
+    assert.equal(res.agents[0].status, "PASS", JSON.stringify(res.agents[0], null, 2));
+    writeFileSync(path.join(s.pkgDir, "hook.mjs"), 'process.kill(process.pid, "SIGKILL");\n');
+    const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["kiro"] });
+    const by = Object.fromEntries(doc.agents[0].checks.map((c) => [c.name, c]));
+    for (const name of ["hook", "hook-runs"]) {
+      assert.equal(by[name]?.ok, false, JSON.stringify(doc.agents[0], null, 2));
+      assert.ok(by[name].detail.includes("SIGKILL"), `${name} names the signal: ${by[name].detail}`);
+      assert.equal(by[name].detail.includes("exited null") || by[name].detail === "hook did not finish", false, `${name}: ${by[name].detail}`);
+    }
   });
 
   test("[M7] setup/doctor: a report-only v1 finding (shared OS temp file) does not fail an agent that is set up", async (t) => {
@@ -1100,6 +1165,99 @@ exit 0`);
     assert.ok(!readFileSync(log, "utf8").includes("extensions link"), readFileSync(log, "utf8"));
   });
 
+  // #1508 (Claude Code on win32, 2.2.18): "list: claude plugin list did not answer in 10 s (SIGTERM); hook-registered: ..."
+  // (rolled back), with copy ok. The real `claude plugin list` (2.1.346, temp HOME) answers in about 0.6 s and makes no
+  // network wait; on that host it ran past the budget twice. Setup then planned a fresh install, verify failed and the
+  // rollback ran `claude plugin uninstall`, so a good install the user had before the run was removed, and doctor said
+  // "not set up". Claude Code keeps its own record on disk (live 2.1.346): `claude plugin install` writes the user entry
+  // to <claude dir>/plugins/installed_plugins.json (installPath under plugins/cache) and enabledPlugins in settings.json;
+  // `claude plugin disable` sets it to false. As D-1476-PI-LIST-DISK-1 and D-R129-QWEN-LIST-DISK-1: a list killed at the
+  // budget reads that record; with a live entry the list check is a WARN that names the timeout and the file; without one
+  // it stays a FAIL. A timeout alone is never a PASS.
+  const CC_PLUGINS_1508 = (s) => path.join(s.home, ".claude", "plugins", "installed_plugins.json");
+  const CC_SETTINGS_1508 = (s) => path.join(s.home, ".claude", "settings.json");
+  const CC_CACHE_1508 = (s) => path.join(s.home, ".claude", "plugins", "cache", "context-mode", "context-mode", "2.0.0");
+  const ccRecord1508 = (s) => JSON.stringify({ version: 2, plugins: { "context-mode@context-mode": [{ scope: "user", installPath: CC_CACHE_1508(s), version: "2.0.0",
+    installedAt: "2026-01-01T00:00:00.000Z", lastUpdated: "2026-01-01T00:00:00.000Z", entryDeclarations: { strict: true, relativeSource: "./" } }] } }, null, 2);
+  const ccSettings1508 = (enabled) => JSON.stringify({ extraKnownMarketplaces: { "context-mode": { source: { source: "directory", path: "/x" } } },
+    enabledPlugins: enabled === undefined ? {} : { "context-mode@context-mode": enabled } }, null, 2);
+  /** Claude Code as 2.1.346 keeps it on disk; `plugin list` is killed at the budget before it prints. */
+  function fakeClaude1508(s, log) {
+    const ip = CC_PLUGINS_1508(s);
+    const st = CC_SETTINGS_1508(s);
+    fakeClaude(s.root, s.bin, `echo "$@" >> "${log}"
+case "$1 $2" in
+  "plugin list") sleep 12; if grep -q "context-mode@context-mode" "${ip}" 2>/dev/null; then printf '%s\\n' "Installed plugins:" "" "  ❯ context-mode@context-mode" "    Version: 2.0.0" "    Scope: user" "    Status: ✔ enabled"; fi ;;
+  "plugin marketplace") mkdir -p "${path.dirname(st)}"; [ -f "${st}" ] || printf '%s' '${ccSettings1508()}' > "${st}" ;;
+  "plugin install") mkdir -p "${CC_CACHE_1508(s)}" "${path.dirname(ip)}"; printf '%s' '${ccRecord1508(s)}' > "${ip}"; printf '%s' '${ccSettings1508(true)}' > "${st}" ;;
+  "plugin uninstall") printf '%s' '{"version":2,"plugins":{}}' > "${ip}"; printf '%s' '${ccSettings1508()}' > "${st}" ;;
+esac
+exit 0`);
+    return ip;
+  }
+  function ccInstalled1508(s, enabled = true) {
+    mkdirSync(CC_CACHE_1508(s), { recursive: true });
+    put(CC_SETTINGS_1508(s), ccSettings1508(enabled));
+    return put(CC_PLUGINS_1508(s), ccRecord1508(s));
+  }
+
+  test("[#1508] setup: a fresh HOME whose claude plugin list is killed at the budget installs the plugin and keeps it; the list check is a WARN that names the timeout and installed_plugins.json (D-1476-PI-LIST-DISK-1)", SKIP_SH_1413, async (t) => {
+    const s = sandbox(t);
+    const log = path.join(s.root, "claude.log");
+    const ip = fakeClaude1508(s, log);
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["claude-code"], runId: "r" });
+    const a = res.agents[0];
+    assert.equal(a.status, "PASS", JSON.stringify(a, null, 2));
+    assert.ok(!a.rolledBack, JSON.stringify(a, null, 2));
+    const ran = readFileSync(log, "utf8");
+    assert.ok(ran.includes("plugin install context-mode@context-mode"), ran);
+    assert.ok(!ran.includes("plugin uninstall"), ran);
+    const list = a.checks.find((c) => c.name === "list");
+    assert.ok(list && list.ok && list.warn, JSON.stringify(a.checks));
+    assert.ok(list.detail.includes("claude plugin list did not answer in 10 s") && list.detail.includes(ip), list.detail);
+    assert.ok(a.checks.find((c) => c.name === "hook-registered")?.ok, JSON.stringify(a.checks));
+    assert.equal(JSON.parse(readFileSync(ip, "utf8")).plugins["context-mode@context-mode"][0].installPath, CC_CACHE_1508(s));
+  });
+
+  test("[#1508] setup: a claude plugin list killed at the budget over a good install runs no install and no uninstall; the user's install stays as it was (ADR-0019 s3)", SKIP_SH_1413, async (t) => {
+    const s = sandbox(t);
+    const log = path.join(s.root, "claude.log");
+    fakeClaude1508(s, log);
+    const ip = ccInstalled1508(s);
+    const before = readFileSync(ip, "utf8");
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["claude-code"], runId: "r" });
+    const a = res.agents[0];
+    assert.equal(a.status, "PASS", JSON.stringify(a, null, 2));
+    assert.ok(!a.rolledBack, JSON.stringify(a, null, 2));
+    const ran = readFileSync(log, "utf8");
+    assert.ok(!ran.includes("plugin install") && !ran.includes("plugin uninstall"), ran);
+    assert.equal(readFileSync(ip, "utf8"), before);
+    assert.equal(JSON.parse(readFileSync(CC_SETTINGS_1508(s), "utf8")).enabledPlugins["context-mode@context-mode"], true);
+  });
+
+  test("[#1508] doctor: a claude plugin list killed at the budget is never a PASS by itself; Claude Code's own record on disk decides (D-DOC-D3-SCOPE-1, D-CC-HOOKS-RUN-1)", SKIP_SH_1413, async (t) => {
+    const s = sandbox(t);
+    fakeClaude1508(s, path.join(s.root, "claude.log"));
+    const opts = { home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["claude-code"] };
+    const none = (await runDoctor(opts)).agents[0];
+    assert.equal(none.status, "FAIL", JSON.stringify(none, null, 2));
+    assert.equal(none.reason, "not set up, run context-mode setup");
+    const ip = ccInstalled1508(s);
+    const good = (await runDoctor(opts)).agents[0];
+    assert.equal(good.status, "PASS", JSON.stringify(good, null, 2));
+    const list = good.checks.find((c) => c.name === "list");
+    assert.ok(list && list.ok && list.warn, JSON.stringify(good.checks));
+    assert.ok(list.detail.includes("claude plugin list did not answer in 10 s") && list.detail.includes(ip), list.detail);
+    ccInstalled1508(s, false);
+    const off = (await runDoctor(opts)).agents[0];
+    assert.equal(off.status, "FAIL", JSON.stringify(off, null, 2));
+    assert.ok(off.reason.includes("hook-enabled") && off.reason.includes("claude plugin enable context-mode@context-mode"), off.reason);
+    ccInstalled1508(s);
+    rmSync(CC_CACHE_1508(s), { recursive: true, force: true });
+    const gone = (await runDoctor(opts)).agents[0];
+    assert.equal(gone.status, "FAIL", JSON.stringify(gone, null, 2));
+  });
+
   // D-OC2-LIST-1 (#1308, Raidan-Ai, Windows, OpenCode 2): "list: opencode mcp list --standalone does not list
   // context-mode" (rolled back). OpenCode 2.2.5 --standalone prints the list before its private server has connected
   // the MCP servers, so it says "No MCP servers configured" for a correct entry. The list check on OpenCode 2 reads
@@ -1357,6 +1515,63 @@ exit 0`);
       const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["gemini"] });
       assert.equal(doc.agents[0].status, "SKIPPED", JSON.stringify(doc.agents[0], null, 2));
       assert.ok(doc.agents[0].reason.startsWith("host broken: run npm install -g @google/gemini-cli@latest"), doc.agents[0].reason);
+    });
+  }
+
+  // #1496 (codex 2.2.17, win32, node 26.15.0): setup said "codex FAIL list: codex mcp get context-mode --json does not find
+  // context-mode: node:internal/modules/cjs/loader:1607 throw err; ^ (rolled back)" and doctor then said "not set up" (a
+  // loop). npm's codex.cmd shim runs node on @openai/codex/bin/codex.js, and that file is gone: Node stops with
+  // MODULE_NOT_FOUND before codex runs. #1492 (qwen 2.2.16, win32): the same CJS stop for @qwen-code/qwen-code/dist/index.js
+  // at `qwen extensions link`. #1488 (gemini 2.2.14, linux): a Bun global gemini whose ESM bundle imports a package that is
+  // not installed: Node says "Cannot find package 'get-ripgrep'" (ERR_MODULE_NOT_FOUND), not "Cannot find module". Each host
+  // cannot start, so setup and doctor say SKIPPED with the host's own native reinstall line (D-SETUP-HOST-BROKEN-1).
+  // Text as the reporters' setup reports printed it, paths with the user's home.
+  const CJS_NO_ENTRY = (eol, file, v) => ["node:internal/modules/cjs/loader:1607", "  throw err;", "  ^", "",
+    `Error: Cannot find module '${file}'`, "    at Module._resolveFilename (node:internal/modules/cjs/loader:1603:15)",
+    "    at wrapResolveFilename (node:internal/modules/cjs/loader:1145:27)", "    at Module._load (node:internal/modules/cjs/loader:1370:5)",
+    "    at node:internal/main/run_main_module:33:47 {", "  code: 'MODULE_NOT_FOUND',", "  requireStack: []", "}", "", `Node.js ${v}`].join(eol);
+  const ESM_NO_PACKAGE = (eol, from) => ["node:internal/modules/package_json_reader:343",
+    "  throw new ERR_MODULE_NOT_FOUND(packageName, fileURLToPath(base), null);", "        ^", "",
+    `Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'get-ripgrep' imported from ${from}`,
+    "    at Object.getPackageJSONURL (node:internal/modules/package_json_reader:343:9)", "    at packageResolve (node:internal/modules/esm/resolve:751:25)",
+    "    at ModuleJob.syncLink (node:internal/modules/esm/module_job:277:33) {", "  code: 'ERR_MODULE_NOT_FOUND'", "}", "", "Node.js v26.13.1"].join(eol);
+  /** A host launcher that Node stops before the host runs, in its own dir (dir: path parts under the sandbox root). */
+  const crashAt = (s, dir, name, log, text) => {
+    const d = path.join(s.root, ...dir);
+    mkdirSync(d, { recursive: true });
+    const crash = path.join(s.root, `${name}.crash`);
+    writeFileSync(crash, text + "\n");
+    writeFileSync(path.join(d, name), `#!/bin/sh\necho "$@" >> "${log}"\ncat "${crash}" >&2\nexit 1\n`);
+    chmodSync(path.join(d, name), 0o755);
+    return { ...s.env, PATH: [d, s.env.PATH].join(path.delimiter) };
+  };
+  const HOST_NO_START = [
+    ["#1496", "codex", ["npm", "bin"], "\r\n", CJS_NO_ENTRY("\r\n", "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js", "v26.15.0"),
+      "npm install -g @openai/codex@latest", "Cannot find module 'C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js'", [".codex", "config.toml"]],
+    ["#1492", "qwen", ["npm", "bin"], "\r\n", CJS_NO_ENTRY("\r\n", "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@qwen-code\\qwen-code\\dist\\index.js", "v26.13.0"),
+      "npm install -g @qwen-code/qwen-code@latest", "Cannot find module 'C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@qwen-code\\qwen-code\\dist\\index.js'", [".qwen"]],
+    ["#1488", "gemini", ["npm", "bin"], "\n", ESM_NO_PACKAGE("\n", "/usr/local/lib/node_modules/@google/gemini-cli-core/dist/src/tools/ripGrep.js"),
+      "npm install -g @google/gemini-cli@latest", "Cannot find package 'get-ripgrep'", [".gemini"]],
+    ["#1488", "gemini", ["home", ".bun", "bin"], "\n", ESM_NO_PACKAGE("\n", "/home/u/.bun/install/global/node_modules/@google/gemini-cli-core/dist/src/tools/ripGrep.js"),
+      "bun add -g @google/gemini-cli@latest", "Cannot find package 'get-ripgrep'", [".gemini"]],
+  ];
+  for (const [issue, id, dir, eol, text, fix, cause, written] of HOST_NO_START) {
+    test(`[${issue}] setup and doctor: a ${id} that Node stops before it runs (${dir.join("/")}) is SKIPPED with ${fix} and the host's own line, nothing written (D-SETUP-HOST-BROKEN-1)`, SKIP_SH_1413, async (t) => {
+      const s = sandbox(t);
+      const log = path.join(s.root, `${id}.log`);
+      const env = crashAt(s, dir, id, log, text);
+      const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env, agents: [id], runId: "r" });
+      const a = res.agents[0];
+      assert.equal(a.status, "SKIPPED", JSON.stringify(a, null, 2));
+      assert.equal(a.rolledBack, undefined, JSON.stringify(a, null, 2));
+      assert.ok(a.reason.startsWith(`host broken: run ${fix}`), a.reason);
+      assert.ok(a.reason.includes(cause), `the reason holds the host's own cause line: ${a.reason}`);
+      assert.equal(a.fix, undefined, `no setup fix line for a host that cannot start: ${a.fix}`);
+      assert.equal(res.exitCode, 0);
+      assert.equal(existsSync(path.join(s.home, ...written)), false, `nothing written for a host that cannot start: ${written.join("/")}`);
+      const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env, agents: [id] });
+      assert.equal(doc.agents[0].status, "SKIPPED", JSON.stringify(doc.agents[0], null, 2));
+      assert.ok(doc.agents[0].reason.startsWith(`host broken: run ${fix}`), doc.agents[0].reason);
     });
   }
 
@@ -2359,5 +2574,49 @@ createInterface({ input: process.stdin }).on("line", (l) => {
     assert.ok(text.includes("// mine") && text.includes('"context-mode"') && text.includes('"plugin"'), text);
     const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["opencode"] });
     assert.ok(!JSON.stringify(doc.agents).includes("does not parse"), JSON.stringify(doc.agents));
+  });
+
+  // D-R133-OC-JSONC-1 (#1497): OpenCode reads opencode.jsonc too, and of the two files in its config dir it loads
+  // opencode.jsonc last (2.x source order) and takes its plugin list alone (1.19.5 `debug config --pure`). Setup writes
+  // into the opencode.jsonc that is there (#849, readHostConfig), keeps its comments and adds no opencode.json.
+  const OC_JSONC = '// my settings\n{\n  "$schema": "https://opencode.ai/config.json",\n  "plugin": ["@tarquinen/opencode-dcp@latest"], // keep me\n}\n';
+  const ownPlugins = (doc, pkgDir) => (doc.plugin ?? []).filter((e) => e === pkgDir);
+
+  test("#1497: setup writes the MCP entry and the plugin entry into an existing opencode.jsonc, keeps its comments, adds no opencode.json", async (t) => {
+    const s = sandbox(t);
+    const dir = path.join(s.home, ".config", "opencode");
+    const jsonc = path.join(dir, "opencode.jsonc");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(jsonc, OC_JSONC);
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["opencode"], runId: "j1497" });
+    assert.equal(res.exitCode, 0, JSON.stringify(res.agents));
+    assert.equal(existsSync(path.join(dir, "opencode.json")), false, "no opencode.json next to the opencode.jsonc");
+    const text = readFileSync(jsonc, "utf8");
+    assert.ok(text.includes("// my settings") && text.includes("// keep me"), text);
+    const doc = parseHostConfig("opencode", jsonc, text, "jsonc");
+    assert.deepEqual(doc.plugin, ["@tarquinen/opencode-dcp@latest", s.pkgDir], text);
+    assert.equal(doc.mcp?.["context-mode"]?.type, "local", text);
+  });
+
+  test("#1497: setup --repair moves the own entries from opencode.json into opencode.jsonc and keeps the user keys of both files", async (t) => {
+    const s = sandbox(t);
+    const dir = path.join(s.home, ".config", "opencode");
+    const json = path.join(dir, "opencode.json");
+    const jsonc = path.join(dir, "opencode.jsonc");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(jsonc, OC_JSONC);
+    // The file setup 2.2.17 wrote beside the opencode.jsonc, plus a key the user added later.
+    writeFileSync(json, JSON.stringify({ theme: "dark", mcp: { "context-mode": { type: "local", command: [SETUP_NODE, path.join(s.pkgDir, "server.mjs"), "--agent", "opencode"], enabled: true } }, plugin: [s.pkgDir] }, null, 2) + "\n");
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["opencode"], runId: "r1497" });
+    assert.equal(res.exitCode, 0, JSON.stringify(res.agents));
+    const text = readFileSync(jsonc, "utf8");
+    assert.ok(text.includes("// my settings") && text.includes("// keep me"), text);
+    const doc = parseHostConfig("opencode", jsonc, text, "jsonc");
+    assert.deepEqual(doc.plugin, ["@tarquinen/opencode-dcp@latest", s.pkgDir], text);
+    assert.equal(doc.mcp?.["context-mode"]?.type, "local", text);
+    const old = JSON.parse(readFileSync(json, "utf8"));
+    assert.equal(old.theme, "dark", "the user key in opencode.json stays");
+    assert.equal(old.mcp?.["context-mode"], undefined, JSON.stringify(old));
+    assert.deepEqual(ownPlugins(old, s.pkgDir), [], JSON.stringify(old));
   });
 });

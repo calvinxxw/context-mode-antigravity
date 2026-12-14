@@ -5435,13 +5435,13 @@ var recordProcessor = (schema, ctx, _json, params) => {
         ...params,
         path: [...params.path, "propertyNames"]
       });
-      let pending = pendingRecords.get(ctx);
-      if (!pending) {
-        pending = [];
-        pendingRecords.set(ctx, pending);
+      let pending2 = pendingRecords.get(ctx);
+      if (!pending2) {
+        pending2 = [];
+        pendingRecords.set(ctx, pending2);
         ctx.deferred.push(() => rewriteKeyNames(ctx));
       }
-      pending.push(schema);
+      pending2.push(schema);
     }
     json2.additionalProperties = processSchema(def.valueType, ctx, {
       ...params,
@@ -13041,13 +13041,13 @@ var recordProcessor2 = (schema, ctx, _json, params) => {
         ...params,
         path: [...params.path, "propertyNames"]
       });
-      let pending = pendingRecords2.get(ctx);
-      if (!pending) {
-        pending = [];
-        pendingRecords2.set(ctx, pending);
+      let pending2 = pendingRecords2.get(ctx);
+      if (!pending2) {
+        pending2 = [];
+        pendingRecords2.set(ctx, pending2);
         ctx.deferred.push(() => rewriteKeyNames2(ctx));
       }
-      pending.push(schema);
+      pending2.push(schema);
     }
     json2.additionalProperties = processSchema2(def.valueType, ctx, {
       ...params,
@@ -17405,7 +17405,7 @@ var LADDER_ERROR_HTTP_STATUS = {
   [ProtocolErrorCode.MissingRequiredClientCapability]: 400,
   [HEADER_MISMATCH_ERROR_CODE]: 400
 };
-function rejection(rung, cell5, httpStatus, error42, settled) {
+function rejection(rung, cell5, httpStatus, error42, settled2) {
   return {
     kind: "reject",
     rung,
@@ -17414,7 +17414,7 @@ function rejection(rung, cell5, httpStatus, error42, settled) {
     code: error42.code,
     message: error42.message,
     ...error42.data !== void 0 && { data: error42.data },
-    settled
+    settled: settled2
   };
 }
 function carriesValidModernEnvelopeClaim(params) {
@@ -27652,28 +27652,28 @@ var StdioServerTransport = class {
     if (this._closed) return Promise.reject(/* @__PURE__ */ new Error("StdioServerTransport is closed"));
     return new Promise((resolve11, reject) => {
       const json2 = serializeMessage(message2);
-      let settled = false;
+      let settled2 = false;
       const onError = (error42) => {
-        if (settled) return;
-        settled = true;
+        if (settled2) return;
+        settled2 = true;
         this._stdout.off("error", onError);
         this._stdout.off("drain", onDrain);
         reject(error42);
       };
       const onDrain = () => {
-        if (settled) return;
-        settled = true;
+        if (settled2) return;
+        settled2 = true;
         this._stdout.off("error", onError);
         this._stdout.off("drain", onDrain);
         resolve11();
       };
       this._stdout.once("error", onError);
       if (this._stdout.write(json2)) {
-        if (settled) return;
-        settled = true;
+        if (settled2) return;
+        settled2 = true;
         this._stdout.off("error", onError);
         resolve11();
-      } else if (!settled) this._stdout.once("drain", onDrain);
+      } else if (!settled2) this._stdout.once("drain", onDrain);
     });
   }
 };
@@ -27732,7 +27732,7 @@ var StdioConnectionChannel = class {
         resolve11(true);
       };
       const timer = setTimeout(() => {
-        this._drainWaiters = this._drainWaiters.filter((pending) => pending !== waiter);
+        this._drainWaiters = this._drainWaiters.filter((pending2) => pending2 !== waiter);
         resolve11(false);
       }, timeoutMs);
       this._drainWaiters.push(waiter);
@@ -28264,6 +28264,8 @@ var KILL_GRACE_MS = 1e3;
 var PIPE_EOF_GRACE_MS = 250;
 var PIPE_DRAIN_MAX_MS = 2e3;
 var DB_TIMEOUT_MS = 5e3;
+var DEFERRED_STEP_DELAY_MS = 1e3;
+var DEFERRED_STEP_TRIES = 3;
 var DB_WAL_SUFFIX = "-wal";
 var DB_SHM_SUFFIX = "-shm";
 var DB_TMP_SUFFIX = ".tmp";
@@ -28282,7 +28284,7 @@ var TOOLS_TTL_MS = 36e5;
 var IN_PROCESS_TIMEOUT_MS = 0;
 var MS_PER_DAY = 864e5;
 var PROJECT_KEY_HEX_LEN = 16;
-var SCHEMA_VERSION = 10;
+var SCHEMA_VERSION = 11;
 var RETENTION_IDLE_DAYS = 30;
 var RETENTION_SIZE_CAP_BYTES = 524288e3;
 var PROJECT_DEAD_IDLE_DAYS = 14;
@@ -28415,6 +28417,7 @@ var OWN_TOOL_PREFIX = "ctx_";
 var EDIT_TOOLS = Object.freeze(["Write", "Edit"]);
 var EDIT_PATH_KEYS = Object.freeze(["file_path", "path"]);
 var RECALL_MIN_SCORE = 5;
+var BET_META_PREFIX = "bet:";
 var LOSTBET_META_PREFIX = "lostbet:";
 var RECALL_QUERY_MAX_TERMS = 64;
 var RECALL_UNIT_CANDIDATES = 64;
@@ -28498,7 +28501,7 @@ function PURGE_SUMMARY(rows, scope) {
 var DECISION_SOURCE = "decision";
 var DECISION_USER_LABEL = "decision (user)";
 var RELEASE_REPO_URL = "https://github.com/mksglu/context-mode.git";
-var BUNDLE_SHA = true ? "32e8e36b2e3e3384262e65ee8710a162f15da0bf" : void 0;
+var BUNDLE_SHA = true ? "f9dbfa1430fac336c2435644bc531ac283476d59" : void 0;
 var DOCTOR_CHECK_ORDER = Object.freeze(["D1", "D2", "D3", "D4", "D5", "D5b", "D6", "D7", "D8", "D9", "D10", "D11"]);
 var DOCTOR_LABEL = Object.freeze({
   D1: "version",
@@ -28622,6 +28625,9 @@ function D7_NO_PROJECT_DETAIL(kind) {
 var DOCTOR_NEEDS_PROJECT_DETAIL = "runs once the project resolves; D7 names the project source";
 function D8_STALE_SCHEMA_DETAIL(got, want) {
   return `stale schema (v${got}, expected v${want})`;
+}
+function D8_INDEX_PENDING_DETAIL(got, want) {
+  return `index build pending (v${got}; built as v${want} after the next ctx_* reply)`;
 }
 var selfLabel = (self) => `${self.version === void 0 ? "" : ` ${self.version}`}${self.sha === void 0 ? "" : ` (${self.sha.slice(0, 7)})`}`;
 function D8_NEWER_SCHEMA_DETAIL(got, want, self) {
@@ -28943,6 +28949,7 @@ var V1_CACHE_HEAL_EXTS = Object.freeze([".mjs", ".sh"]);
 var V1_STATUSLINE_COMMAND = "context-mode statusline";
 var V1_PI_PACKAGE = "npm:context-mode";
 var PI_NPM_DIR = "npm";
+var PI_NPM_UPDATE_ARGS = Object.freeze(["update", V1_PI_PACKAGE]);
 var PI_NODE_MODULES_DIR = "node_modules";
 var PI_PACKAGE_JSON_FILE = "package.json";
 var PI_LIST_COMMAND = "pi list";
@@ -29109,6 +29116,9 @@ function DOCTOR_DOCS_LINK(check2) {
   return `${DOCTOR_DOCS_URL}?utm_source=ctx_doctor&utm_medium=doctor&utm_content=${check2}#${DOCTOR_DOCS_ANCHOR}`;
 }
 var DOCTOR_DOCS_LABEL = "Docs: ";
+function D3_OPENCODE_JSONC_DETAIL(jsonc, json2) {
+  return `OpenCode loads the "plugin" list of ${jsonc}, and the context-mode entry is in ${json2}; setup moves it into ${jsonc}`;
+}
 function D3_NO_SETUP_FIX(agent) {
   return `context-mode setup --agents ${agent}`;
 }
@@ -29392,6 +29402,9 @@ CREATE INDEX IF NOT EXISTS idx_events_call_id ON events(call_id) WHERE call_id I
 var DDL_V10 = `
 CREATE INDEX IF NOT EXISTS idx_events_session_seq_state ON events(session_id, seq, kind, ok, path, turn);
 `;
+var DDL_V11 = `
+CREATE INDEX IF NOT EXISTS idx_events_worktree_seq ON events(worktree, seq, session_id, kind);
+`;
 var MIGRATIONS = [
   { version: 1, sql: DDL },
   { version: 2, sql: DDL_V2 },
@@ -29402,20 +29415,39 @@ var MIGRATIONS = [
   { version: 7, sql: DDL_V7 },
   { version: 8, sql: DDL_V8 },
   { version: 9, sql: DDL_V9 },
-  { version: 10, sql: DDL_V10 }
+  { version: 10, sql: DDL_V10, indexesRows: true },
+  { version: 11, sql: DDL_V11, indexesRows: true }
 ];
-function applyMigrations(db, fromVersion) {
+function stepsAfter(version4) {
+  return MIGRATIONS.filter((step) => step.version > version4).map((step) => ({ version: step.version, sql: step.sql }));
+}
+function targetVersion(fromVersion, inCall) {
+  if (!inCall) return SCHEMA_VERSION2;
+  let to = fromVersion;
+  for (const step of MIGRATIONS) {
+    if (step.version <= fromVersion) continue;
+    if (step.indexesRows === true) break;
+    to = step.version;
+  }
+  return to;
+}
+function readable(version4) {
+  return version4 <= SCHEMA_VERSION2 && MIGRATIONS.every((step) => step.version <= version4 || step.indexesRows === true);
+}
+function applyMigrations(db, fromVersion, opts) {
   if (fromVersion === SCHEMA_VERSION2) return;
   if (fromVersion > SCHEMA_VERSION2) {
     throw new CtxError("SCHEMA_STALE", { found: fromVersion, want: SCHEMA_VERSION2 });
   }
+  const to = targetVersion(fromVersion, opts?.inCall === true);
+  if (to === fromVersion) return;
   db.exec(PRAGMAS);
   db.exec("BEGIN IMMEDIATE");
   try {
     for (const step of MIGRATIONS) {
-      if (step.version > fromVersion) db.exec(step.sql);
+      if (step.version > fromVersion && step.version <= to) db.exec(step.sql);
     }
-    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION2}`);
+    db.exec(`PRAGMA user_version = ${to}`);
     db.exec("COMMIT");
   } catch (err) {
     if (db.isTransaction) db.exec("ROLLBACK");
@@ -29430,6 +29462,81 @@ function openReadOnlyHandle(sqlite, path8, opts = {}) {
   const raw = new sqlite.DatabaseSync(path8, { timeout: DB_TIMEOUT_MS });
   if (opts.queryOnly !== false) raw.exec("PRAGMA query_only = ON");
   return raw;
+}
+
+// src/core/store/deferred.ts
+var BUILD_SOURCE = `
+const { workerData: w } = require("node:worker_threads");
+const { existsSync } = require("node:fs");
+const { DatabaseSync } = require("node:sqlite");
+const db = existsSync(w.path) ? new DatabaseSync(w.path, { timeout: w.timeoutMs }) : null;
+if (db !== null) try {
+  for (let tried = 1; ; tried += 1) {
+    try {
+      db.exec("BEGIN IMMEDIATE");
+      break;
+    } catch (err) {
+      if (tried >= w.tries || ((err && err.errcode) & w.mask) !== w.busy) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, w.waitMs);
+    }
+  }
+  try {
+    const at = db.prepare("PRAGMA user_version").get().user_version;
+    if (at < w.to) {
+      for (const step of w.steps) if (step.version > at) db.exec(step.sql);
+      db.exec("PRAGMA user_version = " + w.to);
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    if (db.isTransaction) db.exec("ROLLBACK");
+    throw err;
+  }
+} finally {
+  db.close();
+}
+`;
+var pending = /* @__PURE__ */ new Map();
+var timers = /* @__PURE__ */ new Map();
+var running = /* @__PURE__ */ new Map();
+function markPending(path8, version4) {
+  pending.set(path8, version4);
+}
+function settled(path8) {
+  return running.get(path8);
+}
+function build2(path8, version4) {
+  const steps = stepsAfter(version4);
+  const to = steps[steps.length - 1].version;
+  return new Promise((resolve11, reject) => {
+    const { Worker } = process.getBuiltinModule("node:worker_threads");
+    const worker = new Worker(BUILD_SOURCE, {
+      eval: true,
+      workerData: { path: path8, steps, to, timeoutMs: DB_TIMEOUT_MS, tries: DEFERRED_STEP_TRIES, waitMs: DEFERRED_STEP_DELAY_MS, busy: SQLITE_BUSY_CODE, mask: SQLITE_PRIMARY_CODE_MASK }
+    });
+    worker.unref();
+    worker.once("error", reject);
+    worker.once("exit", (code) => code === 0 ? resolve11() : reject(new Error("state index build ended with exit code " + code)));
+  });
+}
+function buildAfterReply(path8, report2) {
+  if (!pending.has(path8) || running.has(path8)) return;
+  clearTimeout(timers.get(path8));
+  const timer = setTimeout(() => {
+    timers.delete(path8);
+    const version4 = pending.get(path8);
+    if (version4 === void 0) return;
+    const done = build2(path8, version4).then(
+      () => {
+        pending.delete(path8);
+      },
+      (err) => {
+        report2(err);
+      }
+    );
+    running.set(path8, done.finally(() => running.delete(path8)));
+  }, DEFERRED_STEP_DELAY_MS);
+  timer.unref();
+  timers.set(path8, timer);
 }
 
 // src/core/store/db.ts
@@ -29499,7 +29606,7 @@ function createAtomically(sqlite, path8) {
   try {
     const raw = new sqlite.DatabaseSync(tmp, { timeout: DB_TIMEOUT_MS });
     try {
-      applyMigrations(raw, readUserVersion(raw));
+      applyMigrations(raw, 0);
     } finally {
       raw.close();
     }
@@ -29514,12 +29621,12 @@ function createAtomically(sqlite, path8) {
     for (const suffix of ["", DB_WAL_SUFFIX, DB_SHM_SUFFIX]) rmSync(tmp + suffix, { force: true });
   }
 }
-function openWritable(sqlite, path8) {
+function openWritable(sqlite, path8, inCall) {
   let raw = null;
   try {
     if (!existsSync(path8)) createAtomically(sqlite, path8);
     raw = new sqlite.DatabaseSync(path8, { timeout: DB_TIMEOUT_MS });
-    applyMigrations(raw, readUserVersion(raw));
+    applyMigrations(raw, readUserVersion(raw), { inCall });
     return raw;
   } catch (err) {
     if (raw) raw.close();
@@ -29530,7 +29637,7 @@ function openReadOnly(sqlite, path8) {
   const raw = openReadOnlyHandle(sqlite, path8);
   try {
     const found = readUserVersion(raw);
-    if (found !== SCHEMA_VERSION) throw new CtxError("SCHEMA_STALE", { found, want: SCHEMA_VERSION });
+    if (!readable(found)) throw new CtxError("SCHEMA_STALE", { found, want: SCHEMA_VERSION });
     return raw;
   } catch (err) {
     raw.close();
@@ -29542,6 +29649,8 @@ async function openDb(project, opts) {
   const sqlite = await loadSqlite();
   mkdirSync(project.projectDir, { recursive: true });
   const path8 = project.dbPath;
+  const inCall = opts?.inCall === true && opts.readOnly !== true;
+  if (inCall) await settled(path8);
   const sibling = existsSync(path8 + DB_WAL_SUFFIX) || existsSync(path8 + DB_SHM_SUFFIX);
   if (sibling && !existsSync(path8)) {
     throw new CtxError("DB_GONE");
@@ -29549,10 +29658,14 @@ async function openDb(project, opts) {
   try {
     let raw;
     if (opts?.readOnly === true) {
-      if (!existsSync(path8)) openWritable(sqlite, path8).close();
+      if (!existsSync(path8)) openWritable(sqlite, path8, false).close();
       raw = openReadOnly(sqlite, path8);
     } else {
-      raw = openWritable(sqlite, path8);
+      raw = openWritable(sqlite, path8, opts?.inHook === true || inCall);
+      if (inCall) {
+        const at = readUserVersion(raw);
+        if (at < SCHEMA_VERSION) markPending(path8, at);
+      }
     }
     return { raw, projectKey: project.projectKey, path: path8, ...opts?.readOnly === true ? { readOnly: true } : {} };
   } catch (err) {
@@ -30314,8 +30427,47 @@ function unsupportedHostOf(sig) {
 }
 
 // src/core/store/cleanup.ts
-import { existsSync as existsSync4, readdirSync as readdirSync3, rmSync as rmSync3 } from "node:fs";
+import { existsSync as existsSync4, readdirSync as readdirSync3, rmSync as rmSync3, statSync as statSync3 } from "node:fs";
 import { join as join6 } from "node:path";
+
+// src/core/store/lost-bet.ts
+function lostKey(sessionId, key) {
+  return LOSTBET_META_PREFIX + sessionId + ":" + key;
+}
+function isLostBet(db, sessionId, key) {
+  return sessionId !== "" && metaGet(db, lostKey(sessionId, key)) !== null;
+}
+function markLostBet(db, sessionId, key, reason, source) {
+  if (sessionId === "" || key === "") return;
+  try {
+    metaSet(db, lostKey(sessionId, key), JSON.stringify({ at: Date.now(), reason, source }));
+  } catch {
+  }
+}
+function noteBet(db, sessionId, key, source) {
+  if (sessionId === "" || key === "") return;
+  try {
+    metaSet(db, BET_META_PREFIX + sessionId + ":" + key, source);
+  } catch {
+  }
+}
+function betKeyOfSource(db, sessionId, label2, handle) {
+  const key = betKeyOfLabel(label2);
+  if (key !== null || sessionId === "" || label2.startsWith(SUBAGENT_SOURCE_PREFIX)) return key;
+  const lo = BET_META_PREFIX + sessionId + ":";
+  const row5 = db.raw.prepare("SELECT key FROM meta WHERE key >= ? AND key < ? AND value = ? LIMIT 1").get(lo, BET_META_PREFIX + sessionId + ";", handle);
+  return row5 === void 0 ? null : row5.key.slice(lo.length);
+}
+function betKeyOfLabel(label2) {
+  if (label2.startsWith(SUBAGENT_SOURCE_PREFIX)) return null;
+  const hash = label2.lastIndexOf("#");
+  if (hash <= 0) return null;
+  const stem = label2.slice(0, hash);
+  const colon = stem.indexOf(":");
+  if (colon <= 0) return null;
+  if (colon + 1 < stem.length || stem.startsWith(MCP_SERVER_TOOL_PREFIX)) return stem;
+  return null;
+}
 
 // src/core/store/snippet.ts
 var K1 = 1.2;
@@ -32309,7 +32461,9 @@ function reserveSource(db, src, chunks) {
       created_ts: src.createdAt,
       created_at: new Date(src.createdAt).toISOString()
     });
-    return Number(row5.id);
+    const id = Number(row5.id);
+    if (src.bet !== void 0) noteBet(h, src.sessionId, src.bet, sourceHandle(id));
+    return id;
   });
 }
 function insertChunks(db, id, src, chunks) {
@@ -32877,14 +33031,36 @@ function recallQueryText(prompt) {
   if (cur !== "" && kept.size < RECALL_QUERY_MAX_TERMS) add(cur);
   return [...kept.size > 0 ? kept : all].join(" ");
 }
-function queryUnits(db, sessionId, q, limit, maxSourceId = Number.MAX_SAFE_INTEGER) {
+var UNIT_LINE_MIN_EXTRA = 12;
+var RANK_CLOCK_FN = "ctx_rank_clock";
+var RANK_CLOCK_EVERY = 1021;
+var clocked = /* @__PURE__ */ new WeakSet();
+var rankClock = { deadline: Number.POSITIVE_INFINITY, stopped: false };
+var RANK_STOPPED = new Error("queryUnits: ranking past its deadline");
+function withRankClock(raw) {
+  if (clocked.has(raw)) return;
+  raw.function(RANK_CLOCK_FN, { deterministic: false }, () => {
+    if (performance.now() <= rankClock.deadline) return 1;
+    rankClock.stopped = true;
+    throw RANK_STOPPED;
+  });
+  clocked.add(raw);
+}
+function queryUnits(db, sessionId, q, limit, maxSourceId = Number.MAX_SAFE_INTEGER, opts = {}) {
   const match = searchTerms(q).join(" OR ");
   if (match === "" || sessionId === "") return [];
   if (limit <= 0) return [];
+  const { room, deadline } = opts;
+  if (deadline !== void 0 && performance.now() >= deadline) return [];
   const spans = stmt(
     db.raw,
-    "SELECT unit_lo AS lo, unit_hi AS hi FROM sources WHERE session_id = ? AND id <= ? AND unit_lo IS NOT NULL ORDER BY unit_lo"
+    "SELECT unit_lo AS lo, unit_hi AS hi, coalesce(length(CAST(label AS BLOB)), 0) AS lb FROM sources WHERE session_id = ? AND id <= ? AND unit_lo IS NOT NULL ORDER BY unit_lo"
   ).all(sessionId, maxSourceId);
+  if (room !== void 0) {
+    let shortest = Number.POSITIVE_INFINITY;
+    for (const sp of spans) shortest = Math.min(shortest, Number(sp.lb));
+    if (room < shortest + UNIT_LINE_MIN_EXTRA) return [];
+  }
   const los = [];
   const his = [];
   for (const sp of spans) {
@@ -32909,10 +33085,22 @@ function queryUnits(db, sessionId, q, limit, maxSourceId = Number.MAX_SAFE_INTEG
     }
     return false;
   };
-  const rank = stmt(
-    db.raw,
-    "SELECT rowid AS id, -bm25(line_units) AS score FROM line_units WHERE line_units MATCH ? AND rowid BETWEEN ? AND ? ORDER BY bm25(line_units) LIMIT ?"
-  );
+  if (deadline !== void 0) withRankClock(db.raw);
+  const rank = stmt(db.raw, deadline === void 0 ? "SELECT rowid AS id, -bm25(line_units) AS score FROM line_units WHERE line_units MATCH ? AND rowid BETWEEN ? AND ? ORDER BY bm25(line_units) LIMIT ?" : "SELECT rowid AS id, -bm25(line_units) AS score FROM line_units WHERE line_units MATCH ? AND rowid BETWEEN ? AND ? AND (rowid % " + RANK_CLOCK_EVERY + " <> 0 OR " + RANK_CLOCK_FN + "()) ORDER BY bm25(line_units) LIMIT ?");
+  const rankAll = (window) => {
+    if (deadline === void 0) return rank.all(match, los[0], his[his.length - 1], window);
+    rankClock.deadline = deadline;
+    rankClock.stopped = false;
+    try {
+      return rank.all(match, los[0], his[his.length - 1], window);
+    } catch (err) {
+      if (rankClock.stopped) return null;
+      throw err;
+    } finally {
+      rankClock.deadline = Number.POSITIVE_INFINITY;
+      rankClock.stopped = false;
+    }
+  };
   const unit = stmt(db.raw, "SELECT source_id, session_id, ord, body FROM line_units WHERE rowid = ?");
   const labelOf = stmt(db.raw, "SELECT label FROM sources WHERE id = ?");
   const labels = /* @__PURE__ */ new Map();
@@ -32929,7 +33117,8 @@ function queryUnits(db, sessionId, q, limit, maxSourceId = Number.MAX_SAFE_INTEG
     return { sourceId, ord: Number(r.ord), label: label2, body: r.body, score };
   };
   for (let window = limit * 2; ; window *= 4) {
-    const ranked = rank.all(match, los[0], his[his.length - 1], window);
+    const ranked = rankAll(window);
+    if (ranked === null) return [];
     const out = [];
     for (const r of ranked) {
       const id = Number(r.id);
@@ -33047,7 +33236,9 @@ function openForSweep(dbPath, projectKey) {
   if (sqlite === void 0) throw new CtxError("NO_SQLITE");
   const raw = new sqlite.DatabaseSync(dbPath, { timeout: DB_TIMEOUT_MS });
   try {
-    applyMigrations(raw, userVersion(raw));
+    const found = userVersion(raw);
+    if (found === 0) applyMigrations(raw, 0);
+    else if (found > SCHEMA_VERSION) throw new CtxError("SCHEMA_STALE", { found, want: SCHEMA_VERSION });
   } catch (err) {
     raw.close();
     throw err;
@@ -33060,9 +33251,14 @@ function lastAccess(raw) {
   ).get();
   return row5.t;
 }
+function changedSince(dbPath, cutoff) {
+  return [dbPath, dbPath + DB_WAL_SUFFIX].some((f) => (statSync3(f, { throwIfNoEntry: false })?.mtimeMs ?? 0) >= cutoff);
+}
 function sweepOne(configDir, projectKey, cutoff) {
   const dir = join6(configDir, PROJECTS_DIR_NAME, projectKey);
-  const db = openForSweep(join6(dir, DB_FILE_NAME), projectKey);
+  const dbPath = join6(dir, DB_FILE_NAME);
+  if (changedSince(dbPath, cutoff)) return false;
+  const db = openForSweep(dbPath, projectKey);
   let dead;
   try {
     dead = withWrite(db, (h) => listLiveOwners(configDir, projectKey).length === 0 && lastAccess(h.raw) < cutoff);
@@ -44680,7 +44876,7 @@ function buildChildEnv(parent, extra) {
 }
 
 // src/core/sandbox/runtimes.ts
-import { accessSync, constants as fsConstants, statSync as statSync3 } from "node:fs";
+import { accessSync, constants as fsConstants, statSync as statSync4 } from "node:fs";
 import path from "node:path";
 
 // src/core/sandbox/path-entries.ts
@@ -44725,7 +44921,7 @@ function fileNames(name, pathExt) {
 function probe(full) {
   let st;
   try {
-    st = statSync3(full, { throwIfNoEntry: false });
+    st = statSync4(full, { throwIfNoEntry: false });
   } catch {
     return "unreadable";
   }
@@ -44841,7 +45037,7 @@ function runProcess(argv, o) {
     const stdoutChunks = [];
     const stderrChunks = [];
     let killedBy = null;
-    let settled = false;
+    let settled2 = false;
     let held = false;
     let exited = false;
     let graceTimer;
@@ -44852,19 +45048,19 @@ function runProcess(argv, o) {
       if (stopTimer === void 0) stopTimer = setTimeout(() => finishHeld(true), KILL_GRACE_MS);
     };
     const onAbort = () => {
-      if (killedBy !== null || settled) return;
+      if (killedBy !== null || settled2) return;
       killedBy = "cancel";
       clearTimeout(timer);
       kill();
     };
     const timer = setTimeout(() => {
-      if (killedBy !== null || settled) return;
+      if (killedBy !== null || settled2) return;
       killedBy = "timeout";
       kill();
     }, o.timeoutMs);
     const settle3 = (exitCode) => {
-      if (settled) return;
-      settled = true;
+      if (settled2) return;
+      settled2 = true;
       clearTimeout(timer);
       clearTimeout(graceTimer);
       clearTimeout(drainTimer);
@@ -44879,10 +45075,10 @@ function runProcess(argv, o) {
       });
     };
     const finishHeld = (force = false) => {
-      if (settled) return;
+      if (settled2) return;
       const seen = chunkCount;
       setImmediate(() => {
-        if (settled || !force && chunkCount !== seen) return;
+        if (settled2 || !force && chunkCount !== seen) return;
         held = exited && killedBy === null && !(child.stdout.readableEnded && child.stderr.readableEnded);
         child.stdout.destroy();
         child.stderr.destroy();
@@ -44893,7 +45089,7 @@ function runProcess(argv, o) {
     let chunkCount = 0;
     const bump = () => {
       chunkCount++;
-      if (!exited || settled) return;
+      if (!exited || settled2) return;
       clearTimeout(graceTimer);
       graceTimer = setTimeout(finishHeld, PIPE_EOF_GRACE_MS);
     };
@@ -44907,7 +45103,7 @@ function runProcess(argv, o) {
     });
     child.on("close", (code) => settle3(code));
     child.on("exit", () => {
-      if (settled) return;
+      if (settled2) return;
       exited = true;
       graceTimer = setTimeout(finishHeld, PIPE_EOF_GRACE_MS);
       drainTimer = setTimeout(() => finishHeld(true), PIPE_DRAIN_MAX_MS);
@@ -44920,31 +45116,6 @@ function runProcess(argv, o) {
     if (o.signal.aborted) onAbort();
     else o.signal.addEventListener("abort", onAbort, { once: true });
   });
-}
-
-// src/core/store/lost-bet.ts
-function lostKey(sessionId, key) {
-  return LOSTBET_META_PREFIX + sessionId + ":" + key;
-}
-function isLostBet(db, sessionId, key) {
-  return sessionId !== "" && metaGet(db, lostKey(sessionId, key)) !== null;
-}
-function markLostBet(db, sessionId, key, reason, source) {
-  if (sessionId === "" || key === "") return;
-  try {
-    metaSet(db, lostKey(sessionId, key), JSON.stringify({ at: Date.now(), reason, source }));
-  } catch {
-  }
-}
-function betKeyOfLabel(label2) {
-  if (label2.startsWith(SUBAGENT_SOURCE_PREFIX)) return null;
-  const hash = label2.lastIndexOf("#");
-  if (hash <= 0) return null;
-  const stem = label2.slice(0, hash);
-  const colon = stem.indexOf(":");
-  if (colon <= 0) return null;
-  if (colon + 1 < stem.length || stem.startsWith(MCP_SERVER_TOOL_PREFIX)) return stem;
-  return null;
 }
 
 // src/core/store/ordered-read.ts
@@ -44978,7 +45149,7 @@ function pageEnd(buf, start, cap, head, more) {
 }
 
 // src/core/index/auto-memory.ts
-import { readdirSync as readdirSync4, readFileSync as readFileSync4, statSync as statSync4 } from "node:fs";
+import { readdirSync as readdirSync4, readFileSync as readFileSync4, statSync as statSync5 } from "node:fs";
 import { join as join7 } from "node:path";
 var MEMORY_FILES = Object.freeze([
   Object.freeze(["CLAUDE.md"]),
@@ -45004,7 +45175,7 @@ function readAutoMemory(project) {
     const path8 = join7(project.worktree, ...segs);
     if (!isInside(project.worktree, path8)) continue;
     try {
-      const st = statSync4(path8);
+      const st = statSync5(path8);
       if (!st.isFile()) continue;
       rows.push({
         origin: "memory",
@@ -45399,7 +45570,7 @@ function orderedRead(db, input, scope, ctx, nm) {
   const moreOf = (end2) => "More: " + callText([""], scope, nm.arg, "offset:" + end2);
   const end = pageEnd(buf, start, OUTPUT_CAP, bytes3(headOf2(total)), bytes3(moreOf(total)));
   const text = buf.subarray(start, end).toString("utf8");
-  const key = end * 2 >= total ? betKeyOfLabel(pick4.label) : null;
+  const key = end * 2 >= total ? betKeyOfSource(db, row5.session_id, pick4.label, sourceHandle(pick4.id)) : null;
   if (key !== null && !isLostBet(db, row5.session_id, key)) nm.lost = { sessionId: row5.session_id, key, source: sourceHandle(pick4.id) };
   return reply(headOf2(end) + "\n" + text + (end < total ? "\n" + moreOf(end) : ""), false);
 }
@@ -45490,7 +45661,7 @@ async function handler(input, ctx) {
 }
 async function recordLostBet(ctx, lost) {
   try {
-    const w = await openDb(ctx.project);
+    const w = await openDb(ctx.project, { inCall: true });
     try {
       markLostBet(w, lost.sessionId, lost.key, "ordered-read", lost.source);
     } finally {
@@ -45675,7 +45846,7 @@ async function runBatch(input, ctx, boundMs, budgetBytes) {
   const last2 = ran[ran.length - 1];
   const sandboxBytes = ran.reduce((n, r) => n + r.bytes, 0);
   try {
-    const db = await openDb(ctx.project);
+    const db = await openDb(ctx.project, { inCall: true });
     const turnPrefix = LABEL_PREFIX + ctx.turn + LABEL_SEP;
     const label2 = turnPrefix + nextLabelSerial(db, ctx.sessionId, turnPrefix);
     let sections;
@@ -49278,12 +49449,12 @@ function formatOf(path8) {
   if (path8.endsWith(TOML_EXT)) return "toml";
   return "json";
 }
+function opencodeConfigFile(path8) {
+  const jsonc = join9(dirname5(path8), OPENCODE_CONFIG_FILES[0]);
+  return existsSync6(jsonc) ? jsonc : path8;
+}
 function readHostConfig(agent, path8) {
-  let file2 = path8;
-  if (agent === "opencode") {
-    const jsonc = join9(dirname5(path8), OPENCODE_CONFIG_FILES[0]);
-    if (existsSync6(jsonc)) file2 = jsonc;
-  }
+  const file2 = agent === "opencode" ? opencodeConfigFile(path8) : path8;
   const raw = existsSync6(file2) ? readFileSync5(file2, "utf8") : "";
   return { agent, text: hostText(raw), format: agent === "opencode" && !file2.endsWith(TOML_EXT) ? "jsonc" : formatOf(file2), path: file2, layout: hostLayout(raw) };
 }
@@ -50874,9 +51045,11 @@ function opencodeMcpOwn(entry) {
   const [node3, script, flag, agent] = cmd;
   return isNodeCommand(node3) && typeof script === "string" && lastSegment(script) === SERVER_ENTRY_FILE && flag === AGENT_ARG && agent === "opencode";
 }
-function opencodeFileValue(file2) {
-  if (!existsSync12(file2)) return {};
-  return parseHostConfig("opencode", file2, hostText(readFileSync11(file2, "utf8")), "jsonc");
+function opencodeFileValue(file2, seen) {
+  if (seen?.has(file2)) return seen.get(file2);
+  const value = existsSync12(file2) ? parseHostConfig("opencode", file2, hostText(readFileSync11(file2, "utf8")), "jsonc") : {};
+  seen?.set(file2, value);
+  return value;
 }
 function opencodeValueListed(value, bareV1) {
   const bundle = opencodePluginFile();
@@ -50885,12 +51058,34 @@ function opencodeValueListed(value, bareV1) {
   const mcp = isObject4(value) && isObject4(value.mcp) ? value.mcp : {};
   return opencodeMcpOwn(mcp[SERVER_KEY]) || isObject4(mcp.servers) && opencodeMcpOwn(mcp.servers[SERVER_KEY]);
 }
-function opencodeListed(file2, worktree, bareV1) {
+function opencodeListed(file2, worktree, bareV1, seen) {
   const dirs = [dirname7(file2), worktree];
-  if (dirs.some((dir) => OPENCODE_CONFIG_FILES.some((name) => opencodeValueListed(opencodeFileValue(join14(dir, name)), bareV1)))) return true;
+  if (dirs.some((dir) => OPENCODE_CONFIG_FILES.some((name) => opencodeValueListed(opencodeFileValue(join14(dir, name), seen), bareV1)))) return true;
   return opencodeDirPlugin(opencodePluginDirs(dirname7(file2), worktree)) !== void 0;
 }
-function mcpWrong(row5, home, env, worktree) {
+function opencodeJsoncHidesPlugin(dir, cacheDir, seen) {
+  const jsonc = join14(dir, OPENCODE_CONFIG_FILES[0]);
+  const json2 = join14(dir, OPENCODE_CONFIG_FILES[1]);
+  const withPlugin = (file2) => {
+    let v;
+    try {
+      v = opencodeFileValue(file2, seen);
+    } catch {
+      return void 0;
+    }
+    return isObject4(v) && Array.isArray(v[OPENCODE_PLUGIN_KEY]) ? v : void 0;
+  };
+  const top = withPlugin(jsonc);
+  const base = top === void 0 ? void 0 : withPlugin(json2);
+  if (top === void 0 || base === void 0) return void 0;
+  const bundle = opencodePluginFile();
+  const own5 = [bundle, join14(bundle, ...OPENCODE_PLUGIN_PATH)];
+  const bareV1 = opencodeBareLoadsV1(cacheDir);
+  const lists = (v, key) => list(v[key]).some((e) => isOwnOpencodeEntry(e, key, own5, bareV1));
+  if (lists(top, OPENCODE_PLUGIN_KEY) || lists(top, OPENCODE_PLUGINS_KEY)) return void 0;
+  return lists(base, OPENCODE_PLUGIN_KEY) ? D3_OPENCODE_JSONC_DETAIL(jsonc, json2) : void 0;
+}
+function mcpWrong(row5, home, env, worktree, seen) {
   const native = row5.id === "codex" ? codexNativeDir(env, home) : null;
   if (native !== null) return nativeMcpWrong(native, row5);
   const agyNative = row5.id === "antigravity" ? antigravityNativeDir(home) : null;
@@ -50901,7 +51096,7 @@ function mcpWrong(row5, home, env, worktree) {
       resolvePluginRoot(row5, env, worktree);
       return false;
     }
-    if (row5.id === "opencode") return !opencodeListed(file2, worktree, opencodeBareLoadsV1(opencodeCacheDirOf(env, home)));
+    if (row5.id === "opencode") return !opencodeListed(file2, worktree, opencodeBareLoadsV1(opencodeCacheDirOf(env, home)), seen);
     const cur = readHostConfig(row5.id, file2);
     return mergeOwnEntries(row5.id, cur.text, cur.format, row5, { nodePath: true, listEntries: [opencodePluginFile()] }).edits.length > 0;
   } catch {
@@ -50963,7 +51158,12 @@ function checkHostConfig(row5, env, worktree) {
   }
   if (row5.id === "pi") return checkPiInstall(env, home, worktree);
   if (row5.id === "omp") return checkOmpInstall(env, home);
-  const parts = [...mcpWrong(row5, home, env, worktree) ? [PART_MCP] : [], ...hookParts(row5, home, env, worktree)];
+  const seen = /* @__PURE__ */ new Map();
+  if (row5.id === "opencode") {
+    const hidden2 = opencodeJsoncHidesPlugin(opencodeDirOf(env, home), opencodeCacheDirOf(env, home), seen);
+    if (hidden2 !== void 0) return fail2("D3", D3_DETAIL([PART_HOOKS]) + D4_REASON_JOIN + hidden2, D3_NO_SETUP_FIX(row5.id));
+  }
+  const parts = [...mcpWrong(row5, home, env, worktree, seen) ? [PART_MCP] : [], ...hookParts(row5, home, env, worktree)];
   if (parts.length === 0) return pass2("D3");
   const detail = D3_DETAIL(parts);
   const fix = parts.includes(PART_MCP) ? D3_NO_SETUP_FIX(row5.id) : DOCTOR_FIX_UPGRADE;
@@ -51083,7 +51283,7 @@ function configPaths(row5, env, worktree) {
   if (home === null) return [];
   const out = [];
   const mcp = mcpFile(row5, home, env);
-  if (mcp !== null) out.push({ label: "MCP entry", path: mcp });
+  if (mcp !== null) out.push({ label: "MCP entry", path: row5.id === "opencode" ? opencodeConfigFile(mcp) : mcp });
   const native = row5.id === "codex" ? codexNativeDir(env, home) : null;
   if (native !== null) out.push({ label: "Codex plugin MCP", path: join14(native, CODEX_PLUGIN_MCP_FILE) });
   const agyNative = row5.id === "antigravity" ? antigravityNativeDir(home) : null;
@@ -51107,7 +51307,7 @@ function configPaths(row5, env, worktree) {
 }
 
 // src/core/ops/doctor-db.ts
-import { existsSync as existsSync13, statSync as statSync5 } from "node:fs";
+import { existsSync as existsSync13, statSync as statSync6 } from "node:fs";
 var unknown5 = (id, detail) => ({ id, label: DOCTOR_LABEL[id], status: "UNKNOWN", detail });
 var pass3 = (id, detail) => ({ id, label: DOCTOR_LABEL[id], status: "PASS", detail });
 var fail3 = (detail, fixCommand) => ({ id: "D8", label: DOCTOR_LABEL.D8, status: "FAIL", detail, fixCommand });
@@ -51149,7 +51349,7 @@ function orphanFiles(dbPath) {
   const files = [];
   for (const suffix of [DB_WAL_SUFFIX, DB_SHM_SUFFIX]) {
     const path8 = dbPath + suffix;
-    if (existsSync13(path8)) files.push({ path: path8, bytes: statSync5(path8).size });
+    if (existsSync13(path8)) files.push({ path: path8, bytes: statSync6(path8).size });
   }
   return files.length > 0 && !existsSync13(dbPath) ? files : [];
 }
@@ -51174,6 +51374,7 @@ async function checkDb(project, self) {
     const integrityFailed = failsOnCorrupt(() => !integrityOk(db));
     if (integrityFailed) return { row: fail3(D8_INTEGRITY_DETAIL, D8_INTEGRITY_FIX), schemaStale, integrityFailed, orphan: [] };
     if (schemaStale && got !== null && got > SCHEMA_VERSION) return { row: fail3(D8_NEWER_SCHEMA_DETAIL(got, SCHEMA_VERSION, self), D8_NEWER_SCHEMA_FIX(self)), schemaStale, integrityFailed, orphan: [] };
+    if (schemaStale && got !== null && readable(got)) return { row: pass3("D8", D8_INDEX_PENDING_DETAIL(got, SCHEMA_VERSION)), schemaStale, integrityFailed, orphan: [] };
     if (schemaStale && got !== null) return { row: fail3(D8_STALE_SCHEMA_DETAIL(got, SCHEMA_VERSION), DOCTOR_FIX_UPGRADE), schemaStale, integrityFailed, orphan: [] };
     return { row: pass3("D8", DOCTOR_PASS_DETAIL), ...clean };
   } catch (err) {
@@ -53211,7 +53412,7 @@ import { spawn as spawn3, spawnSync as spawnSync2 } from "node:child_process";
 
 // src/setup/spawn-bin.ts
 import { spawnSync } from "node:child_process";
-import { accessSync as accessSync2, constants as fsc, statSync as statSync6 } from "node:fs";
+import { accessSync as accessSync2, constants as fsc, statSync as statSync7 } from "node:fs";
 import path5 from "node:path";
 var WIN_EXT = ".COM;.EXE;.BAT;.CMD";
 var WIN_SHIM_EXTS = Object.freeze([".cmd", ".bat"]);
@@ -53229,7 +53430,7 @@ function whichBin(bin, env, platform = process.platform) {
       const f = path5.join(dir, n);
       try {
         accessSync2(f, fsc.X_OK);
-        if (statSync6(f).isFile()) return f;
+        if (statSync7(f).isFile()) return f;
       } catch {
       }
     }
@@ -54349,7 +54550,7 @@ async function doctorReply(ctx, host) {
   if (bytes6 <= REPORT_CAP) return { text: whole2, isError: false, sandboxBytes: bytes6 };
   const p = known;
   if ("missing" in p) return { text: whole2, isError: false, sandboxBytes: bytes6 };
-  const db = await openDb(p.project);
+  const db = await openDb(p.project, { inCall: true });
   try {
     indexText(db, p.project, ctx.sessionId, REPORT_SOURCE_LABEL, whole2, "text");
   } finally {
@@ -54545,7 +54746,7 @@ async function finish(input, ctx, r, exitCode, journal) {
   }
   const label2 = sourceLabel(input.code);
   const budget = (fits ? OUTPUT_CAP : EXEC_PREVIEW_BYTES) - Buffer.byteLength(head, "utf8") - 2 - moreReserve(intent, label2);
-  const db = await openDb(ctx.project);
+  const db = await openDb(ctx.project, { inCall: true });
   let picked;
   try {
     const { sourceId } = indexText(db, ctx.project, ctx.sessionId, label2, combined, "text");
@@ -54630,11 +54831,11 @@ var ctxExecute = {
 };
 
 // src/core/tools/index.ts
-import { existsSync as existsSync20, readFileSync as readFileSync18, statSync as statSync8 } from "node:fs";
+import { existsSync as existsSync20, readFileSync as readFileSync18, statSync as statSync9 } from "node:fs";
 import { dirname as dirname12, extname as extname3, join as join24, relative as relative5, resolve as resolve10 } from "node:path";
 
 // src/core/index/walk.ts
-import { readdirSync as readdirSync9, readFileSync as readFileSync16, realpathSync as realpathSync10, statSync as statSync7 } from "node:fs";
+import { readdirSync as readdirSync9, readFileSync as readFileSync16, realpathSync as realpathSync10, statSync as statSync8 } from "node:fs";
 import { join as join22 } from "node:path";
 var GITIGNORE = ".gitignore";
 var GIT_DIR = ".git";
@@ -54668,7 +54869,7 @@ function visit(abs, rel, parent, contain, seen, found) {
         continue;
       }
       if (!isInside(contain, resolved)) continue;
-      const st = statSync7(resolved);
+      const st = statSync8(resolved);
       isDir = st.isDirectory();
       isFile = st.isFile();
       target = resolved;
@@ -58902,7 +59103,7 @@ function pathItems(input, project, hostRoots) {
   const allowed = allowedRootOf(project.containmentRoot, hostRoots, abs);
   if (allowed === void 0) throw missingOrOutside(input.path, abs, project.containmentRoot, hostRoots);
   const base = relative5(project.worktree, abs);
-  if (statSync8(abs).isDirectory()) {
+  if (statSync9(abs).isDirectory()) {
     return walkDir(abs, allowed).map((f) => ({
       sourceKind: "path",
       label: pathLabel(join24(base, f.relPath)),
@@ -58936,7 +59137,7 @@ async function handler4(input, ctx) {
     const got = await itemsOf(input, ctx);
     const items = got.items.map((it) => ({ ...it, label: userLabel(it.label) }));
     const from = userLabel(got.from);
-    const db = await openDb(ctx.project);
+    const db = await openDb(ctx.project, { inCall: true });
     let sources = 0;
     let chunks = 0;
     let bytes6 = 0;
@@ -58948,22 +59149,22 @@ async function handler4(input, ctx) {
         if (text === void 0) continue;
         bytes6 += Buffer.byteLength(text, "utf8");
         if (it.kind === "html") {
-          let readable;
+          let readable2;
           try {
-            readable = htmlToReadable(text, it.base);
+            readable2 = htmlToReadable(text, it.base);
           } catch {
-            readable = void 0;
+            readable2 = void 0;
           }
-          if (readable !== void 0) {
+          if (readable2 !== void 0) {
             const rawLabel = it.label + RAW_LABEL_SUFFIX;
             const raw = storeText(db, ctx.project, ctx.sessionId, it.sourceKind, rawLabel, text, "text");
             notes.push('Raw HTML kept as "' + rawLabel + '" (' + raw.chunks + " chunk(s)); pass it as `source` to search the markup.");
             lastId = raw.sourceId;
-            if (readable.words === 0 || readable.sparse) {
+            if (readable2.words === 0 || readable2.sparse) {
               notes.unshift("No readable text found in " + it.label + " (the page is client-rendered or empty); nothing was added to default search.");
               continue;
             }
-            const stored2 = storeText(db, ctx.project, ctx.sessionId, it.sourceKind, it.label, readable.text, "md");
+            const stored2 = storeText(db, ctx.project, ctx.sessionId, it.sourceKind, it.label, readable2.text, "md");
             chunks += stored2.chunks;
             lastId = stored2.sourceId;
             sources += 1;
@@ -59044,7 +59245,7 @@ async function handler5(input, ctx) {
   if (scopes.length > 1) return reply2(PURGE_MANY_SCOPES_LINE, true);
   const scope = scopes[0];
   try {
-    const db = await openDb(ctx.project);
+    const db = await openDb(ctx.project, { inCall: true });
     try {
       const rows = withWrite(db, (h) => purgeScope(h, scope, input));
       return reply2(PURGE_SUMMARY(rows, scope), false);
@@ -60508,11 +60709,11 @@ async function startServer(argv, env) {
   const serverId = randomUUID();
   const degraded = await isDegraded();
   const tools = degraded ? TOOLS2.filter((t) => t.name === "ctx_doctor") : TOOLS2;
-  const pending = /* @__PURE__ */ new Map();
+  const pending2 = /* @__PURE__ */ new Map();
   const held = [];
   let cleaned = false;
   async function openOwn(project) {
-    const db = await openDb(project);
+    const db = await openDb(project, { inCall: true });
     const configDir = resolveConfigDir(process.env);
     try {
       if (!cleaned) cleanupProject(db, configDir);
@@ -60529,11 +60730,11 @@ async function startServer(argv, env) {
     return db;
   }
   async function ownDb(project) {
-    let opening = pending.get(project.dbPath);
+    let opening = pending2.get(project.dbPath);
     if (opening === void 0) {
       opening = openOwn(project);
-      pending.set(project.dbPath, opening);
-      opening.catch(() => pending.delete(project.dbPath));
+      pending2.set(project.dbPath, opening);
+      opening.catch(() => pending2.delete(project.dbPath));
     }
     const db = await opening;
     if (!existsSync24(db.path)) throw new CtxError("DB_GONE");
@@ -60548,6 +60749,7 @@ async function startServer(argv, env) {
   }
   async function journal(project, ctx, name, reply4) {
     const db = await ownDb(project);
+    await settled(db.path);
     appendEvent(db, ownCallRow(project, ctx, name, reply4));
   }
   function dispatch(server, tool) {
@@ -60627,6 +60829,7 @@ async function startServer(argv, env) {
         if (resolved !== void 0) {
           try {
             await journal(resolved, ctx, tool.name, reply4);
+            buildAfterReply(resolved.dbPath, (err) => console.error("context-mode: state index build: " + (err instanceof Error ? err.message : String(err))));
           } catch (err) {
             reply4 = tool.name === DOCTOR_TOOL_NAME ? { ...reply4, text: reply4.text + "\n" + JOURNAL_SKIPPED_LINE(errorReply(err).text) } : errorReply(err);
           }

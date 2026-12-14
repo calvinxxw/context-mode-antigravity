@@ -21,8 +21,9 @@ import {
 } from "../contracts/constants.ts";
 import { CtxError } from "../contracts/errors.ts";
 import type { DbHandle, ProjectContext } from "../contracts/types.ts";
-import { applyMigrations } from "./schema.ts";
+import { applyMigrations, readable } from "./schema.ts";
 import { openReadOnlyHandle } from "./open-read.ts";
+import { markPending, settled } from "./deferred.ts";
 
 export type { DbHandle } from "../contracts/types.ts";
 
@@ -113,7 +114,10 @@ function createAtomically(sqlite: SqliteModule, path: string): void {
   try {
     const raw = new sqlite.DatabaseSync(tmp, { timeout: DB_TIMEOUT_MS });
     try {
-      applyMigrations(raw, readUserVersion(raw));
+      // D-1501-BUN-VNODE-1: the temp name is new, so user_version is 0. No statement runs on this
+      // handle: under Bun 1.4.3 node:sqlite a prepared statement outlives close() and the next open
+      // of the published file fails with SQLITE_IOERR_VNODE ("disk I/O error").
+      applyMigrations(raw, 0);
     } finally {
       raw.close(); // last connection: SQLite checkpoints and removes the temp -wal/-shm
     }
@@ -130,12 +134,14 @@ function createAtomically(sqlite: SqliteModule, path: string): void {
 }
 
 // Read-write open + migrations (impl/02 §6.1 steps 5-7). Closes the handle on any error.
-function openWritable(sqlite: SqliteModule, path: string): DatabaseSync {
+// D-1457-HOOK-DEFER-3, D-1457-INPROC-DEFER-4: an open inside a hook or a ctx_* tool call skips a step that indexes the
+// existing rows (applyMigrations, inCall).
+function openWritable(sqlite: SqliteModule, path: string, inCall: boolean): DatabaseSync {
   let raw: DatabaseSync | null = null;
   try {
     if (!existsSync(path)) createAtomically(sqlite, path);
     raw = new sqlite.DatabaseSync(path, { timeout: DB_TIMEOUT_MS });
-    applyMigrations(raw, readUserVersion(raw));
+    applyMigrations(raw, readUserVersion(raw), { inCall });
     return raw;
   } catch (err) {
     if (raw) raw.close();
@@ -143,12 +149,13 @@ function openWritable(sqlite: SqliteModule, path: string): DatabaseSync {
   }
 }
 
-// Read-only open (D-M1-T5-1): never migrates; a schema other than SCHEMA_VERSION is SCHEMA_STALE.
+// Read-only open (D-M1-T5-1): never migrates; a schema no read works on is SCHEMA_STALE. D-1457-INPROC-DEFER-4: a store
+// whose only pending steps build an index (left so by a hook or a ctx_* call) reads as it is.
 function openReadOnly(sqlite: SqliteModule, path: string): DatabaseSync {
   const raw = openReadOnlyHandle(sqlite, path); // D-R44-OC-SQLITE-RO-1
   try {
     const found = readUserVersion(raw);
-    if (found !== SCHEMA_VERSION) throw new CtxError("SCHEMA_STALE", { found, want: SCHEMA_VERSION });
+    if (!readable(found)) throw new CtxError("SCHEMA_STALE", { found, want: SCHEMA_VERSION });
     return raw;
   } catch (err) {
     raw.close();
@@ -156,7 +163,11 @@ function openReadOnly(sqlite: SqliteModule, path: string): DatabaseSync {
   }
 }
 
-export async function openDb(project: ProjectContext, opts?: { readOnly?: boolean }): Promise<DbHandle> {
+// inCall: the open runs inside a ctx_* tool call, so it stops before a step that indexes the existing rows (D-1457-INPROC-DEFER-4).
+// D-1457-AFTER-REPLY-1: it also waits for this process's build of the store and names the store for the build that runs
+// after the reply (store/deferred.ts, buildAfterReply). inHook: a hook stops there too, but never waits for that build
+// (it spools on a busy lock, D-1401-SPOOL-1). A plain open (the owner opens, the doctor heal) runs every step.
+export async function openDb(project: ProjectContext, opts?: { readOnly?: boolean; inCall?: boolean; inHook?: boolean }): Promise<DbHandle> {
   // Step 1: Node version gate.
   if (isBelow(process.version, NODE_MIN)) throw new CtxError("NODE_TOO_OLD", { v: process.version });
   const sqlite = await loadSqlite();
@@ -164,6 +175,8 @@ export async function openDb(project: ProjectContext, opts?: { readOnly?: boolea
   // Steps 2-3: the project dir and DB path come from ProjectContext (resolve.ts built them).
   mkdirSync(project.projectDir, { recursive: true });
   const path = project.dbPath;
+  const inCall = opts?.inCall === true && opts.readOnly !== true;
+  if (inCall) await settled(path);
 
   // Step 4: main file gone but a WAL/SHM sibling left behind -> hard error, no recreate (ADR-0002 §3).
   // Siblings first, main file second (D-M3-F-2): SQLite makes a sibling only after the main file
@@ -178,10 +191,14 @@ export async function openDb(project: ProjectContext, opts?: { readOnly?: boolea
     let raw: DatabaseSync;
     if (opts?.readOnly === true) {
       // A read-only open cannot create the file; the first open of a project creates it once.
-      if (!existsSync(path)) openWritable(sqlite, path).close();
+      if (!existsSync(path)) openWritable(sqlite, path, false).close();
       raw = openReadOnly(sqlite, path);
     } else {
-      raw = openWritable(sqlite, path);
+      raw = openWritable(sqlite, path, opts?.inHook === true || inCall);
+      if (inCall) {
+        const at = readUserVersion(raw);
+        if (at < SCHEMA_VERSION) markPending(path, at);
+      }
     }
     return { raw, projectKey: project.projectKey, path, ...(opts?.readOnly === true ? { readOnly: true } : {}) };
   } catch (err) {

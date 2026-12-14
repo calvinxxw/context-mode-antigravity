@@ -33,7 +33,7 @@ import { CtxError } from "../contracts/errors.ts";
 import type { CanonicalHookEvent, DbHandle, ProjectContext } from "../contracts/types.ts";
 import { selectChunks } from "../index/select.ts";
 import { isLongLabel, parseSourceHandle, shownLabel, SOURCE_ID_PREFIX, sourceHandle } from "../store/fts.ts";
-import { betKeyOfLabel, isLostBet, markLostBet } from "../store/lost-bet.ts";
+import { betKeyOfSource, isLostBet, markLostBet } from "../store/lost-bet.ts";
 import { pageEnd, pageStart, sourceText } from "../store/ordered-read.ts";
 import { decide } from "../policy/decide.ts";
 import { resolveProject } from "../project/resolve.ts";
@@ -140,7 +140,7 @@ export async function runWrapperMain(argv: string[], env: NodeJS.ProcessEnv): Pr
     const combined = decodeSandboxOutput(r.stdout) + (exitCode !== 0 ? decodeSandboxOutput(r.stderr) : "");
     const head = "exit " + exitCode + " · " + bytes(combined) + " B";
     // Steps 7-9.
-    const db = await openDb(project);
+    const db = await openDb(project, { inCall: true }); // D-1457-AFTER-REPLY-1: the index step is the server's, after a reply
     let text: string;
     try {
       const { sourceId } = indexText(db, project, sessionId, sourceLabel(command), combined, "text");
@@ -173,7 +173,7 @@ export async function searchWrapperMain(argv: string[], _env: NodeJS.ProcessEnv)
   }
   try {
     const projectDir = dir !== "" ? dir : process.cwd();
-    const db = await openDb(projectOf(argv, projectDir));
+    const db = await openDb(projectOf(argv, projectDir), { inCall: true }); // D-1457-AFTER-REPLY-1
     let text: string;
     try {
       const searchPath = join(dirname(argv[1] ?? ""), SEARCH_WRAPPER_FILE);
@@ -204,7 +204,7 @@ function orderedPage(db: DbHandle, id: number, offset: number, moreOf: (end: num
   if (start >= total) return "No more text past offset " + start + " in source " + name + " (" + total + " B).";
   const headOf = (end: number): string => "Source " + name + " in order, bytes " + start + "-" + end + " of " + total + ":";
   const end = pageEnd(buf, start, OUTPUT_CAP - 1, bytes(headOf(total)), bytes(moreOf(total)));
-  const key = end * 2 >= total ? betKeyOfLabel(row.label) : null;
+  const key = end * 2 >= total ? betKeyOfSource(db, row.session_id, row.label, sourceHandle(id)) : null;
   if (key !== null && !isLostBet(db, row.session_id, key)) markLostBet(db, row.session_id, key, "ordered-read", sourceHandle(id));
   return headOf(end) + "\n" + buf.subarray(start, end).toString("utf8") + (end < total ? "\n" + moreOf(end) : "");
 }

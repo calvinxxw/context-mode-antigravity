@@ -172,8 +172,18 @@ export const DDL_V10: string = `
 CREATE INDEX IF NOT EXISTS idx_events_session_seq_state ON events(session_id, seq, kind, ok, path, turn);
 `;
 
-// Ascending by version; step N brings the DB from N-1 to N.
-const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
+// Version 11 (D-1505-RECALL-READ-1, #1505): the recall read (readRecallRows) takes the newest rows of the other sessions
+// of this worktree from this index alone (session_id and kind are in it), so it reads no row body it drops. Built once
+// from the existing rows; no row is touched.
+export const DDL_V11: string = `
+CREATE INDEX IF NOT EXISTS idx_events_worktree_seq ON events(worktree, seq, session_id, kind);
+`;
+
+// Ascending by version; step N brings the DB from N-1 to N. `indexesRows`: the step builds an index over the rows already
+// in events, so its cost grows with the table (D-1457-HOOK-DEFER-3: 28-32 s on a 113k-row store). An open inside a hook or
+// a ctx_* tool call (in OpenCode and Pi that is the host's own thread, D-1457-INPROC-DEFER-4) stops before such a step;
+// D-1457-AFTER-REPLY-1 runs it after the reply on a worker thread (store/deferred.ts); a plain open runs it in place.
+const MIGRATIONS: ReadonlyArray<{ version: number; sql: string; indexesRows?: true }> = [
   { version: 1, sql: DDL },
   { version: 2, sql: DDL_V2 },
   { version: 3, sql: DDL_V3 },
@@ -183,21 +193,47 @@ const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
   { version: 7, sql: DDL_V7 },
   { version: 8, sql: DDL_V8 },
   { version: 9, sql: DDL_V9 },
-  { version: 10, sql: DDL_V10 },
+  { version: 10, sql: DDL_V10, indexesRows: true },
+  { version: 11, sql: DDL_V11, indexesRows: true },
 ];
 
-export function applyMigrations(db: DatabaseSync, fromVersion: number): void {
+/** D-1457-AFTER-REPLY-1: the steps after `version`, for the build that runs after the reply (store/deferred.ts). */
+export function stepsAfter(version: number): Array<{ version: number; sql: string }> {
+  return MIGRATIONS.filter((step) => step.version > version).map((step) => ({ version: step.version, sql: step.sql }));
+}
+
+/** The version this open brings the DB to: SCHEMA_VERSION, or inside a call the version before the first pending step
+ *  that indexes the existing rows. Every read works on that version: an index only makes a read faster. */
+function targetVersion(fromVersion: number, inCall: boolean): number {
+  if (!inCall) return SCHEMA_VERSION;
+  let to = fromVersion;
+  for (const step of MIGRATIONS) {
+    if (step.version <= fromVersion) continue;
+    if (step.indexesRows === true) break;
+    to = step.version;
+  }
+  return to;
+}
+
+/** D-1457-INPROC-DEFER-4: a read works on `version` when it is SCHEMA_VERSION or every step above it only builds an index. */
+export function readable(version: number): boolean {
+  return version <= SCHEMA_VERSION && MIGRATIONS.every((step) => step.version <= version || step.indexesRows === true);
+}
+
+export function applyMigrations(db: DatabaseSync, fromVersion: number, opts?: { inCall?: boolean }): void {
   if (fromVersion === SCHEMA_VERSION) return;
   if (fromVersion > SCHEMA_VERSION) {
     throw new CtxError("SCHEMA_STALE", { found: fromVersion, want: SCHEMA_VERSION });
   }
+  const to = targetVersion(fromVersion, opts?.inCall === true);
+  if (to === fromVersion) return; // D-1457-HOOK-DEFER-3: no transaction, no write lock
   db.exec(PRAGMAS);
   db.exec("BEGIN IMMEDIATE");
   try {
     for (const step of MIGRATIONS) {
-      if (step.version > fromVersion) db.exec(step.sql);
+      if (step.version > fromVersion && step.version <= to) db.exec(step.sql);
     }
-    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    db.exec(`PRAGMA user_version = ${to}`);
     db.exec("COMMIT");
   } catch (err) {
     // A failed BEGIN (busy past DB_TIMEOUT_MS) opens no transaction; a bare ROLLBACK would throw
