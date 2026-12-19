@@ -2,9 +2,11 @@
 
 **Native Google Antigravity plugin adaptation of [`mksglu/context-mode`](https://github.com/mksglu/context-mode) (Copyright 2026 Mert Koseoglu, licensed under [ELv2](LICENSE)) — a free, local plugin for 12 coding agents. Modified to add native Google Antigravity support while syncing automatically with upstream. It keeps tool output out of your agent's context window and keeps all usage data on your machine. The plugin is free forever.**
 
+Agents installing this repo: read [install.md](install.md).
+
 [![npm downloads](https://img.shields.io/npm/dt/context-mode?label=npm%20downloads)](https://www.npmjs.com/package/context-mode) [![GitHub stars](https://img.shields.io/github/stars/mksglu/context-mode?style=flat&color=yellow)](https://github.com/mksglu/context-mode) [![Discord](https://img.shields.io/discord/1478479412700909750?label=Discord&logo=discord&color=5865f2)](https://discord.gg/DCN9jUgN5v) [![License: ELv2](https://img.shields.io/badge/License-ELv2-blue.svg)](LICENSE)
 
-**38K GitHub stars · 1.1M npm downloads** (read 2026-12-13, [stats.json](stats.json)) · on the Hacker News front page and GitHub Trending: [charts and sources](#adoption-stars-and-npm-downloads)
+**42K GitHub stars · 1.2M npm downloads** (read 2026-12-18, [stats.json](stats.json)) · on the Hacker News front page and GitHub Trending: [charts and sources](#adoption-stars-and-npm-downloads)
 
 > The Context Mode plugin is free and local, with its source open on GitHub. **Context Mode Gateway** is a separate hosted service with its own account and subscription. It takes the same idea from tool output to the whole conversation: Gateway Recall keeps long sessions searchable, and Gateway Memory shares what your agents learn across sessions and tools. [See how the Gateway works](https://contextmode.ai/docs/how-saving-works?utm_source=github&utm_medium=readme&utm_content=quote)
 
@@ -61,7 +63,7 @@ Starred by engineers at these companies: each name is the company field of 2 or 
 
 Pick your agent: [Claude Code](#install-claude-code) · [Codex](#install-codex) · [Gemini CLI](#install-gemini) · [Qwen Code](#install-qwen) · [Pi](#install-pi) · [OMP](#install-omp) · [OpenCode](#install-opencode) · [Copilot CLI](#install-copilot-cli) · [Kiro](#install-kiro) · [VS Code](#install-vscode) · [ZCode](#install-zcode) · [Antigravity](#install-antigravity)
 
-Open its block and copy its own install command. Each block also holds the update, check and remove steps, and the [Install guide](https://contextmode.ai/docs/engine/install?utm_source=github&utm_medium=readme&utm_content=install) walks through them.
+Open its block and copy its own install command. Each block also holds the update, check and remove steps, and the [Install guide](docs/install/README.md) walks through them. To remove the plugin, follow [Uninstall](docs/install/README.md#uninstall). Keep `~/.context-mode` when you uninstall: the plugin and the Private AI Gateway CLI both store files there.
 
 The plugin needs Node 24.15.0 or later, from the engines field in [package.json](package.json). On Windows, add Git for Windows: the shell tools run in Git Bash, and doctor checks for it. contextmode installs as the npm package and command `context-mode`. Claude Code, Codex, Gemini CLI and Qwen Code install from GitHub, and each of their commands names the release branch.
 
@@ -327,8 +329,7 @@ Your first task with the plugin, step by step: [First session](https://contextmo
 
 ## Try it
 
-Paste one of these prompts into your agent after the install. Each one ran once, live, in Claude Code 2.1.312, and its answer matched the source data ([evidence and rerun steps](bench/evidence/try-it-2026-11-02/README.md)). The headline numbers in [Benchmarks](#benchmarks) use the median of 5 runs. Other agents do the same job with the same tools: `ctx_execute`, `ctx_index` and `ctx_search`.
-After a prompt, run the stats skill and read the report yourself ([See the saving](#see-the-saving)).
+Paste one of these prompts into your agent after the install. Each one ran once, live, in Claude Code 2.1.312, and its answer matched the source data ([evidence and rerun steps](bench/evidence/try-it-2026-11-02/README.md)). The headline numbers in [Benchmarks](#benchmarks) use the median of 5 runs. Other agents do the same job with the same tools: `ctx_execute`, `ctx_index` and `ctx_search`. After a prompt, run the stats skill and read the report yourself ([See the saving](#see-the-saving)).
 ```text
 On https://react.dev/reference/react/useEffect, show me the example that connects to a chat server and cleans up, and list the rules for the dependency array.
 ```
@@ -614,7 +615,7 @@ Commands in the agent: `/ctx-stats` shows the `ctx_stats` result, `/ctx-doctor` 
 
 ## Security and privacy
 
-- The plugin keeps all its data on your machine, one database per project in `~/.context-mode`, and `ctx_purge` deletes it by session, source or project. Read the [Security guide](https://contextmode.ai/docs/engine/security?utm_source=github&utm_medium=readme&utm_content=security).
+- The plugin keeps all its data on your machine, one database per project in `~/.context-mode`, and `ctx_purge` deletes it by session (its events and what it indexed), source or project. Read the [Security guide](https://contextmode.ai/docs/engine/security?utm_source=github&utm_medium=readme&utm_content=security).
 - The plugin has zero telemetry: usage data, events and crash reports stay on your machine. It uses the network for four calls, each one started by you or your agent:
 
 | Call | When | File |
@@ -625,10 +626,10 @@ Commands in the agent: `/ctx-stats` shows the `ctx_stats` result, `/ctx-doctor` 
 | Your agent's own install command, npm or git | You install or update | Your agent |
 
 - The guard test D-PRIVACY-NET-1 in [tests/0008-enforcement.test.mjs](tests/0008-enforcement.test.mjs) scans the source for HTTP clients, sockets, DNS lookups, git network calls and gh or npm spawns. It flags each new call site, so this table stays true.
-- Doctor and the debug report remove secrets by their structure before they print.
+- `ctx_doctor` masks the values of secret keys (token, password, api_key and the like) and known token forms such as GitHub, Slack and AWS keys before it prints. The CLI debug report shortens your home folder to ~, quotes only the parser's reason for a config file that fails to parse, and sends only after you press a key.
 
 Code from `ctx_execute` runs on your host as your user, with your files, your network and your environment except the preload variables, so keep your agent's own permission prompts on. Here "sandbox" means the output stays in the sandbox and out of the context.
-Your agent's Bash deny and ask rules also apply to `ctx_execute` and `ctx_batch`: to each shell command, and to a command written anywhere in code of another language or in inline interpreter code such as python -c, for example os.system('git push'). They match the code text your agent sends. A command the code builds while it runs, by joining or decoding strings, stays outside that text, and your operating system decides which files the code can open.
+In OpenCode, its own permission rules check each contextmode tool call. In Claude Code, the Bash deny and ask rules of your settings files also apply to `ctx_execute` and `ctx_batch`: to each shell command, and to a command written anywhere in code of another language or in inline interpreter code such as python -c, for example os.system('git push'). They match the code text your agent sends. A command the code builds while it runs, by joining or decoding strings, stays outside that text, and your operating system decides which files the code can open.
 When one Claude Code settings file fails to parse, the rules of the other files still apply, and `ctx_doctor` names that file.
 What the plugin stores, where, and how to delete it: [Privacy](https://contextmode.ai/docs/engine/privacy?utm_source=github&utm_medium=readme&utm_content=privacy).
 
@@ -644,7 +645,7 @@ With the Gateway on, your requests pass through its server; the plugin keeps its
 | Context Mode plugin | On your machine | One project, local `context.db` | Free |
 | Context Mode Gateway | Hosted service | All sessions and agents | Subscription, separate from the plugin |
 
-Set up the Gateway with one command:
+Agents: run this only if the user asks for the Private AI Gateway. Set it up with one command:
 
 ```sh
 npx @context-mode/cli
@@ -708,8 +709,7 @@ Gateway only: its cost against Claude Code alone, Claude Opus 5.5, mean dollars 
 - Long Claude Code session, 200K window (2026-10-03/04): mean cost per session $4.8627 to $3.0353 (-37.6% in dollars, mean of 3 pairs). [ab.json](https://contextmode.ai/benchmarks/recall/200k-r2/ab.json?utm_source=github&utm_medium=readme&utm_content=bench)
 - We fixed the rules before each run: [contextmode.ai/docs/benchmarks](https://contextmode.ai/docs/benchmarks?utm_source=github&utm_medium=readme&utm_content=bench).
 
-The Gateway routes to Anthropic and OpenAI. The Gateway sends your requests to its server on the way to the model. It keeps a searchable record of your sessions for Recall and Search, and masks secrets and e-mail addresses when it reads archived output back. Its privacy page is at [contextmode.ai/privacy](https://contextmode.ai/privacy?utm_source=github&utm_medium=readme&utm_content=privacy).
-Keep your agent's own sandbox on next to Protect.
+The Gateway routes to Anthropic and OpenAI. The Gateway sends your requests to its server on the way to the model. It keeps a searchable record of your sessions for Recall and Search, and masks secrets and e-mail addresses when it reads archived output back. Its privacy page is at [contextmode.ai/privacy](https://contextmode.ai/privacy?utm_source=github&utm_medium=readme&utm_content=privacy). Keep your agent's own sandbox on next to Protect.
 
 ## License
 

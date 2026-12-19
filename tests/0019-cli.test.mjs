@@ -162,7 +162,7 @@ describe("ADR-0019 cli", () => {
       writeFileSync(pre, "Object.defineProperty(process, 'version', { value: 'v23.9.0' });");
       const r = run(s, ["setup", "--yes", "--agents", "codex"], { env: { NODE_OPTIONS: `--require ${pre}` } });
       assert.equal(r.status, 1, r.stderr);
-      assert.equal(r.stderr, "context-mode: Context Mode needs Node 24.15.0 or newer; you have v23.9.0. Fix: nvm install 24, or install it from https://nodejs.org.\n");
+      assert.equal(r.stderr, `context-mode: Context Mode needs Node 24.15.0 or newer; you have v23.9.0 (${process.execPath}). Fix: nvm install 24, or install it from https://nodejs.org; put it first on PATH, then restart the agent.\n`);
       assert.doesNotMatch(r.stdout + r.stderr, /tools\/list|rolled back|rollback/);
       assert.equal(readFileSync(f, "utf8"), CODEX_V1);
     });
@@ -177,7 +177,7 @@ describe("ADR-0019 cli", () => {
       writeFileSync(pre, "Object.defineProperty(process, 'version', { value: 'v22.19.0' });");
       const r = run(s, ["doctor", "--agents", "codex"], { env: { NODE_OPTIONS: `--require ${pre}` } });
       assert.equal(r.status, 1, r.stderr);
-      assert.equal(r.stderr, "context-mode: Context Mode needs Node 24.15.0 or newer; you have v22.19.0. Fix: nvm install 24, or install it from https://nodejs.org.\n");
+      assert.equal(r.stderr, `context-mode: Context Mode needs Node 24.15.0 or newer; you have v22.19.0 (${process.execPath}). Fix: nvm install 24, or install it from https://nodejs.org; put it first on PATH, then restart the agent.\n`);
       assert.equal(r.stdout, "");
       assert.equal(readFileSync(f, "utf8"), CODEX_V1);
     });
@@ -474,6 +474,32 @@ describe("ADR-0019 cli", () => {
       assert.match(report, /fingerprint: [0-9a-f]{12}/);
       assert.match(report, /codex/);
       assert.match(r.stderr, /gh issue create --repo mksglu\/context-mode/);
+    });
+
+    // #1527 (@MCPObservatory): a config file that does not parse put the parser's quote of the file into the debug report,
+    // and that quote can hold a secret value (ADR-0014 §3: error text never carries a secret). The report goes to a public
+    // issue, so the reason keeps the parser's words and no file text (D-1527-PARSE-QUOTE-1) and still names the file that broke.
+    test("[#1527] cli/report-masks-secrets: setup and doctor --debug never print the secret value a broken config quotes", (t) => {
+      const s = sandbox(t);
+      const secret = "QzWvKpLmRtYu7781xN";
+      const f = path.join(s.home, ".kiro", "settings", "mcp.json");
+      mkdirSync(path.dirname(f), { recursive: true });
+      writeFileSync(f, `{\n  "mcpServers": { "x": { "env": { "API_KEY": ${secret} } } }\n}\n`);
+      const doctor = run(s, ["doctor", "--agents", "kiro", "--debug"]);
+      assert.equal(doctor.status, 1, doctor.stdout + doctor.stderr);
+      assert.match(doctor.stderr, /# context-mode doctor report/, doctor.stderr);
+      const setup = run(s, ["setup", "--yes", "--agents", "kiro", "--debug"]);
+      assert.equal(setup.status, 1, setup.stdout + setup.stderr);
+      const dir = path.join(s.home, ".context-mode", "reports");
+      const report = readFileSync(path.join(dir, readdirSync(dir)[0]), "utf8");
+      for (const text of [report, doctor.stderr]) assert.match(text, /\.kiro[\\/]settings[\\/]mcp\.json does not parse/, text);
+      for (const [where, text] of [["setup report file", report], ["setup stderr", setup.stderr], ["setup stdout", setup.stdout],
+        ["doctor stderr", doctor.stderr], ["doctor stdout", doctor.stdout]]) {
+        for (let i = 0; i + 4 <= secret.length; i++) {
+          assert.ok(!text.includes(secret.slice(i, i + 4)), `${where} quotes "${secret.slice(i, i + 4)}" of the secret:\n${text}`);
+        }
+      }
+      assert.equal(readFileSync(f, "utf8").includes(secret), true, "a file that does not parse is left as is");
     });
 
     // #1429: a lock held by another live run is a state, not a bug. The Fix line names the real step (setup --repair

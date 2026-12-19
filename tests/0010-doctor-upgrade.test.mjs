@@ -14,7 +14,7 @@ import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { createServer } from "node:http";
 import { unsupportedHostOf, unsupportedHostByName } from "../src/core/ops/unsupported-host.ts";
-import { environmentLine, issueTitle, runtimeInfo, summaryOf } from "../src/core/ops/doctor-issue.ts";
+import { buildIssueBody, environmentLine, issueTitle, runtimeInfo, summaryOf } from "../src/core/ops/doctor-issue.ts";
 import { checkDoubleFire, checkHostConfig, checkV1Leftovers, composeMatcher } from "../src/core/ops/doctor-config.ts";
 import { bundleDirOf, ownBundleDir } from "../src/core/ops/bundle-dir.ts";
 import { hostUpdateCommand } from "../src/core/project/config-dir.ts";
@@ -455,6 +455,39 @@ describe("ADR-0010 doctor D3, D4, D5b: host config, double fire, v1 leftovers", 
     }
   }
 
+  // #1555 (Claude Code 2.1.347, win32-x64, 2.2.21): the plugin's hooks/claude-code.json held each entry in exec form,
+  // "command": "node" plus "args": ["<root>/hook.mjs", "--agent", "claude-code"]. Claude Code runs that form (hooks docs: with
+  // `args`, `command` is the executable and `args` the argument vector, no shell), the hooks fired and setup said PASS, but
+  // D3 read only a one-string command and said "wrong: hook entries".
+  test("[#1555] doctor-config/D3 claude-code owns an exec-form hook entry (command node + args); another script or agent is not own", async (t) => {
+    const { generateManifests } = await import("../build/manifests.ts");
+    const base = tmp(t);
+    const out = path.join(base, "out");
+    mkdirSync(out);
+    generateManifests(out);
+    const shipped = JSON.parse(readFileSync(path.join(out, "hooks", "claude-code.json"), "utf8"));
+    const cases = [
+      [(root) => ({ command: "node", args: [path.join(root, "hook.mjs"), "--agent", "claude-code"] }), "PASS"],
+      [() => ({ command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/hook.mjs", "--agent", "claude-code"] }), "PASS"],
+      [(root) => ({ command: "C:\\Program Files\\nodejs\\node.exe", args: [path.join(root, "hook.mjs"), "--agent", "claude-code"] }), "PASS"],
+      [(root) => ({ command: "node", args: [path.join(root, "other.mjs"), "--agent", "claude-code"] }), "FAIL"],
+      [(root) => ({ command: "node", args: [path.join(root, "hook.mjs"), "--agent", "codex"] }), "FAIL"],
+    ];
+    for (const [i, [form, want]] of cases.entries()) {
+      const home = path.join(base, "home" + i);
+      const plugins = path.join(home, ".claude", "plugins");
+      const root = path.join(plugins, "cache", "context-mode", "context-mode", "2.2.21");
+      const hooks = {};
+      for (const [event, groups] of Object.entries(shipped.hooks)) {
+        hooks[event] = groups.map((g) => ({ ...g, hooks: g.hooks.map((h) => ({ type: h.type, timeout: 15, ...form(root) })) }));
+      }
+      put(path.join(root, "hooks", "claude-code.json"), JSON.stringify({ hooks }, null, 2));
+      put(path.join(plugins, "installed_plugins.json"), JSON.stringify({ version: 2, plugins: { "context-mode@context-mode": [{ scope: "user", installPath: root }] } }));
+      const d3 = checkHostConfig(getAdapter("claude-code"), { HOME: home, USERPROFILE: home }, home);
+      assert.equal(d3.status, want, `case ${i}: ${JSON.stringify(form(root))}: ${d3.detail}`);
+    }
+  });
+
   // D-OC2-D3-PLUGINS-1 (#1307, bhazard451, OpenCode 2.2.5 on Windows): "D3 PASS on an OpenCode 2.x plugin install".
   // The reporter's file: ~/.config/opencode/opencode.jsonc with "plugins": ["context-mode@2.0.1"].
   const OC2_CASES = [
@@ -766,10 +799,10 @@ describe("ADR-0010 doctor on every unsupported host: one clear line, no false FA
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     return dir;
   }
-  function rows(home, agent, { clientName, bundleDir, env = {} } = {}) {
+  function rows(home, agent, { clientName, bundleDir, env = {}, worktree = home } = {}) {
     const projectDir = path.join(home, ".context-mode", "projects", KEY);
     const ctx = {
-      project: { projectKey: KEY, projectDir, dbPath: path.join(projectDir, "context.db"), worktree: home, containmentRoot: home, agent, source: getAdapter(agent).projectSource },
+      project: { projectKey: KEY, projectDir, dbPath: path.join(projectDir, "context.db"), worktree, containmentRoot: worktree, agent, source: getAdapter(agent).projectSource },
       sessionId: "s1", turn: 1, signal: new AbortController().signal, protocolVersion: "2025-06-18",
       ...(clientName === undefined ? {} : { clientInfo: { name: clientName, version: "1.0.0" } }),
     };
@@ -814,6 +847,19 @@ describe("ADR-0010 doctor on every unsupported host: one clear line, no false FA
         const home = tmp(t);
         assertLine(await rows(home, "gemini", { bundleDir: path.join(home, ...seg, "context-mode", "server") }), host);
       });
+    }
+    // #1556 (Antigravity, win32-x64, 2.1.7): the plugin's MCP entry runs the global npm server.mjs (bundle outside the plugin
+    // dir) with --agent gemini, spawned in the plugin dir, so the project is ~/.gemini/config/plugins/context-mode. Neither the
+    // bundle nor a clientInfo name proved the host, and D3 said "wrong: MCP entry, hook entries" for Gemini CLI paths.
+    for (const seg of host.pluginPaths) {
+      for (const clientName of [undefined, "gemini-cli-mcp-client"]) {
+        test(`[#1556] ${host.id}: a project (spawn dir) in ${seg.join("/")} gets the line; bundle in the global npm dir, clientInfo ${clientName ?? "none"}`, async (t) => {
+          const home = tmp(t);
+          const worktree = path.join(home, ...seg, "context-mode");
+          mkdirSync(worktree, { recursive: true });
+          assertLine(await rows(home, "gemini", { clientName, worktree, bundleDir: path.join(home, "AppData", "Roaming", "npm", "node_modules", "context-mode") }), host);
+        });
+      }
     }
     test(`[D-UNSUPPORTED-HOSTS-1] ${host.id}: setup name lookup finds it by id, client name and binary`, () => {
       for (const n of [host.id, ...host.clientNames, ...host.binaries]) assert.equal(unsupportedHostByName(n)?.id, host.id, n);
@@ -1363,11 +1409,11 @@ describe("ADR-0010 doctor D1, D2, D6, D7: version, node, mcp, mode, project", { 
 
   test("[M5] doctor-env/D2-old-node-FAIL-with-NODE_TOO_OLD-text", async () => {
     const row = await checkNode({ nodeVersion: "v24.14.9", bunVersion: undefined });
-    assert.deepEqual(row, { id: "D2", label: "node", status: "FAIL", detail: "Context Mode needs Node 24.15.0 or newer; you have v24.14.9", fixCommand: "nvm install 24, or install it from https://nodejs.org" });
+    assert.deepEqual(row, { id: "D2", label: "node", status: "FAIL", detail: `Context Mode needs Node 24.15.0 or newer; you have v24.14.9 (${process.execPath})`, fixCommand: "nvm install 24, or install it from https://nodejs.org; put it first on PATH, then restart the agent" });
     // #1328 (lisandroprada): the reporter's Node; D2 says the same line as setup, the hook and NODE_TOO_OLD.
     const reporter = await checkNode({ nodeVersion: "v23.9.0", bunVersion: undefined });
     assert.equal(reporter.status, "FAIL");
-    assert.equal(`${reporter.detail}. Fix: ${reporter.fixCommand}.`, formatError("NODE_TOO_OLD", { v: "v23.9.0" }));
+    assert.equal(`${reporter.detail}. Fix: ${reporter.fixCommand}.`, formatError("NODE_TOO_OLD", { v: "v23.9.0", file: process.execPath }));
     const major = await checkNode({ nodeVersion: "v22.20.0", bunVersion: undefined });
     assert.equal(major.status, "FAIL");
   });
@@ -2375,6 +2421,37 @@ describe("ADR-0010 ctx_doctor tool: all checks and order", { concurrency: CONC }
     assert.ok(d2.detail.includes(process.version), `D2 names the PATH node that runs ctx_execute and the server: ${d2.detail}`);
   });
 
+  // #1530 (Claude Code cloud session, 2.2.20, linux-x64): the image puts Node 22 at /opt/node22/bin first on PATH; D2 said
+  // "you have v22.23.5" and "Fix: nvm install 24, or install it from https://nodejs.org". The reporter ran nvm install 24 and
+  // the server stayed on Node 22: it runs on the node first on PATH, and only a restart starts it again. ADR-0010 D2: D2
+  // reports which runtime is actually executing. So the FAIL names the node file that runs, and the fix names the steps
+  // that take effect: Node 24 first on PATH, then a restart. D-NODE-OLD-1: the hook, cli and setup say the same one text.
+  test("[#1530] doctor D2 on Node v22.23.5 names the node file that runs, and the fix puts Node 24 first on PATH and restarts the agent", async (t) => {
+    const home = tmp(t);
+    const pre = path.join(home, "node22.cjs");
+    writeFileSync(pre, "Object.defineProperty(process, 'version', { value: 'v22.23.5' });");
+    const repo = path.join(import.meta.dirname, "..");
+    const script = path.join(home, "d2.mjs");
+    writeFileSync(script, [
+      `import { runDoctorChecks } from ${JSON.stringify(pathToFileURL(path.join(repo, "src/core/tools/doctor.ts")).href)};`,
+      `import { getAdapter } from ${JSON.stringify(pathToFileURL(path.join(repo, "src/adapters/table.ts")).href)};`,
+      "const ctx = JSON.parse(process.argv[2]); ctx.signal = new AbortController().signal;",
+      "const host = { env: { HOME: ctx.project.worktree, USERPROFILE: ctx.project.worktree, PATH: process.env.PATH }, bundleDir: ctx.project.worktree + '/no-bundle', piCwd: undefined };",
+      "const rows = await runDoctorChecks(ctx, getAdapter('claude-code'), host);",
+      "process.stdout.write(JSON.stringify(rows.find((r) => r.id === 'D2')));",
+    ].join("\n"));
+    const r = spawnSync(process.execPath, ["--require", pre, script, JSON.stringify({ ...ctxFor(home, "claude-code"), signal: undefined })], { encoding: "utf8", env: { ...process.env, HOME: home, USERPROFILE: home }, timeout: 60000 });
+    assert.equal(r.status, 0, r.stderr.slice(0, 400));
+    const d2 = JSON.parse(r.stdout);
+    assert.equal(d2.status, "FAIL", JSON.stringify(d2));
+    assert.ok(d2.detail.includes("Context Mode needs Node 24.15.0 or newer; you have v22.23.5"), d2.detail);
+    assert.ok(d2.detail.includes(process.execPath), `D2 names the node file that runs (${process.execPath}): ${d2.detail}`);
+    assert.ok(d2.fixCommand.includes("first on PATH"), `the fix puts Node 24 first on PATH: ${d2.fixCommand}`);
+    assert.ok(d2.fixCommand.includes("restart"), `the fix restarts the agent, so the server starts on Node 24: ${d2.fixCommand}`);
+    // D-NODE-OLD-1: one text for D2, the hook, cli and setup.
+    assert.equal(`${d2.detail}. Fix: ${d2.fixCommand}.`, formatError("NODE_TOO_OLD", { v: "v22.23.5", file: process.execPath }));
+  });
+
   // #1470: the hook skips a Claude Code settings file that does not parse and says "run ctx_doctor"; doctor names that
   // file in a WARN or FAIL row. A file that parses is named in no row.
   test("#1470: doctor names the Claude Code settings file whose permission rules it could not read", async (t) => {
@@ -2873,6 +2950,30 @@ describe("ADR-0010 ctx_upgrade tool", { concurrency: CONC }, () => {
     assert.equal(hostUpdateCommand("opencode", {}, "darwin", 2), C.UPGRADE_HOST_COMMAND.opencode);
   });
 
+  // #1549: OpenCode 1.19 has no `plugin add` (opencode-ai 1.19.6 prints its usage, 890 B, and exits 1). The ctx_doctor
+  // report's repro script and install route, and AGENT_ISSUE.md section 2, gave only that line; on the 1.19 loader
+  // (hostMajor 1) the report names the 1.19 install line, as D1 names the 1.19 update line (#1482).
+  test("[M5] doctor-issue: on the OpenCode 1.19 loader the report's repro script and install route name the 1.19 install line (#1549)", async (t) => {
+    const home = tmp(t);
+    const projectDir = path.join(home, ".context-mode", "projects", "0123456789abcdef");
+    const body = (hostMajor) => buildIssueBody({
+      ctx: {
+        project: { projectKey: "0123456789abcdef", projectDir, dbPath: path.join(projectDir, "context.db"), worktree: home, containmentRoot: home, agent: "opencode", source: getAdapter("opencode").projectSource },
+        sessionId: "s1", turn: 1, signal: new AbortController().signal, protocolVersion: "2025-06-18", hostMajor,
+      },
+      adapter: getAdapter("opencode"), env: { HOME: home, USERPROFILE: home, PATH: "" }, bundleDir: home,
+      rows: [{ id: "D3", label: "host config", status: "FAIL", detail: "no entry" }], envLine: "Environment: test", table: "| D3 | FAIL |",
+    });
+    const v1 = await body(1);
+    assert.ok(v1.includes("\nopencode plugin context-mode --global\n"), "the 1.19 repro script installs with the 1.19 line:\n" + v1);
+    assert.ok(v1.includes("Install route: opencode plugin context-mode --global\n"), v1);
+    assert.ok(!v1.includes("opencode plugin add"), "the 1.19 report names the 2.x install line:\n" + v1);
+    const v2 = await body(2);
+    assert.ok(v2.includes("\nopencode plugin add context-mode\n") && v2.includes("Install route: opencode plugin add context-mode\n"), v2);
+    const brief = readFileSync(path.join(import.meta.dirname, "..", ".github", "AGENT_ISSUE.md"), "utf8");
+    assert.ok(brief.includes("- OpenCode: `opencode plugin add context-mode` (OpenCode 1.19: `opencode plugin context-mode --global`)"), "AGENT_ISSUE.md section 2 names both OpenCode install lines");
+  });
+
   test("[M5] upgrade/opencode-release-git-entry-becomes-npm-latest, siblings kept (#1309)", async (t) => {
     const home = tmp(t);
     const dir = path.join(home, ".config", "opencode");
@@ -3150,6 +3251,48 @@ createInterface({ input: process.stdin }).on("line", (l) => {
       if (d3Parts(d3).includes("MCP entry")) bad.push(`${id} D3 ${d3.detail}`);
     }
     assert.deepEqual(bad, []);
+  });
+
+  // #1509 (2.2.20): ctx_doctor "D3 host config FAIL: wrong: MCP entry. Fix: context-mode setup --agents copilot-cli" right
+  // after setup passed, and the fix ran the same setup again. Setup installs Copilot CLI's MCP server with its own
+  // `copilot mcp add` (ADR-0023), which writes <COPILOT_HOME or ~/.copilot>/mcp-config.json; the live Copilot CLI
+  // 1.0.125 (temp HOME) wrote the entry below. D3 reads that entry, the one Copilot CLI loads.
+  function fakeCopilotMcp(s) {
+    const write = path.join(s.root, "copilot-mcp-add.mjs");
+    writeFileSync(write, `import { mkdirSync, writeFileSync } from "node:fs"; import { dirname } from "node:path";
+const [file, command, ...args] = process.argv.slice(2);
+mkdirSync(dirname(file), { recursive: true });
+writeFileSync(file, JSON.stringify({ mcpServers: { "context-mode": { tools: ["*"], type: "local", command, args } } }, null, 2));\n`);
+    writeFileSync(path.join(s.root, "bin", "copilot"), `#!/bin/sh
+f="\${COPILOT_HOME:-$HOME/.copilot}/mcp-config.json"
+case "$1 $2" in
+  "mcp list") if grep -q '"context-mode"' "$f" 2>/dev/null; then printf 'User servers:\\n  context-mode (local)\\n'; else echo "No MCP servers configured."; fi ;;
+  "mcp add") shift 3; [ "$1" = "--" ] && shift; "${process.execPath}" "${write}" "$f" "$@" ;;
+  "mcp remove") rm -f "$f" ;;
+esac
+exit 0
+`, { mode: 0o755 });
+  }
+
+  test("[#1509] copilot-cli: setup --agents copilot-cli, then D3 PASS on the entry `copilot mcp add` wrote; an entry for another agent or none names the MCP entry", { skip: process.platform === "win32" && "fake agent binaries are sh scripts" }, async (t) => {
+    for (const copilotHome of [undefined, "copilot-home"]) {
+      const s = sandbox(t);
+      fakeCopilotMcp(s);
+      const env = copilotHome === undefined ? s.env : { ...s.env, COPILOT_HOME: path.join(s.root, copilotHome) };
+      const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env, agents: ["copilot-cli"], runId: "r1" });
+      assert.equal(res.exitCode, 0, JSON.stringify(res.agents));
+      const file = path.join(env.COPILOT_HOME ?? path.join(s.home, ".copilot"), "mcp-config.json");
+      assert.ok(existsSync(file), "copilot mcp add wrote " + file);
+      const row = getAdapter("copilot-cli");
+      const d3 = await asServer(s.pkgDir, () => checkHostConfig(row, env, s.home));
+      assert.deepEqual([d3.status, d3.detail], ["PASS", "ok"], `COPILOT_HOME ${copilotHome}`);
+      const doc = JSON.parse(readFileSync(file, "utf8"));
+      doc.mcpServers["context-mode"].args = doc.mcpServers["context-mode"].args.map((a) => a === "copilot-cli" ? "gemini" : a);
+      writeFileSync(file, JSON.stringify(doc, null, 2));
+      assert.equal((await asServer(s.pkgDir, () => checkHostConfig(row, env, s.home))).detail, "wrong: MCP entry");
+      writeFileSync(file, JSON.stringify({ mcpServers: {} }));
+      assert.equal((await asServer(s.pkgDir, () => checkHostConfig(row, env, s.home))).detail, "wrong: MCP entry");
+    }
   });
 });
 

@@ -4,15 +4,20 @@
 // vscode-gate and gemini-gate are serial because their tests call process.chdir; kiro-gate runs concurrently.
 
 import { describe, test } from "node:test";
-import { CONC } from "./_lib/concurrency.mjs";
 import assert from "node:assert/strict";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { TOOL_ORDER } from "../src/core/contracts/constants.ts";
 import { vscodeUserDirOf } from "../src/core/project/config-dir.ts";
-import { runDoctor, runSetup } from "../src/setup/index.ts";
+import { runDoctor as doctorCall, runSetup as setupCall } from "../src/setup/index.ts";
+import { inFlight } from "./_lib/timing.mjs";
 import { vscodeSettingsGate } from "../src/setup/vscode-gate.ts";
+
+// Every setup and doctor call of this file, counted while in flight (see the last block).
+const verifies = inFlight();
+const runSetup = verifies.wrap(setupCall);
+const runDoctor = verifies.wrap(doctorCall);
 
 describe("ADR-0020 VS Code gate (D-NI-VSCODE-GATE-1)", () => {
   // serial: tests call process.chdir.
@@ -339,11 +344,144 @@ rl.on("line", (l) => {
     assert.equal(readFileSync(s.user, "utf8"), text, "a user key is never rewritten");
     assert.equal(existsSync(s.system), false);
   });
+
+  // #1539 D-1539-GEMINI-HOOK-KEYS-1: which Gemini CLI runs extension hooks, read from the real packages from npm (temp HOME,
+  // one `gemini -p hi` turn, doctor hook-seen as ground truth) and their source:
+  //   - 0.20.x: no loadExtensionHooks in extension-manager.js, so no setting makes it run our hook; it needs an update;
+  //   - 0.21-0.23: `settings.tools?.enableHooks ?? false`;
+  //   - 0.24-0.25: `(tools.enableHooks ?? true) && (hooks.enabled ?? false)`;
+  //   - 0.26-0.27: `(tools.enableHooks ?? true) && (hooksConfig.enabled ?? true)`;
+  //   - 0.28.0 and later: hooksConfig.enabled only (the D-NI-GEMINI-GATE-1 rule; tools.enableHooks is not read).
+  // Before this, doctor and setup said PASS on every one of these versions. The host here has the npm (or Homebrew) layout:
+  // bin/gemini links to @google/gemini-cli/dist/index.js beside its package.json.
+  function atVersion(s, version, { brew = false } = {}) {
+    const pkg = brew
+      ? path.join(s.root, "Cellar", "gemini-cli", version, "libexec", "lib", "node_modules", "@google", "gemini-cli")
+      : path.join(s.root, "npm", "lib", "node_modules", "@google", "gemini-cli");
+    const link = path.join(s.root, "bin", "gemini");
+    const entry = path.join(pkg, "dist", "index.js");
+    put(path.join(pkg, "package.json"), { name: "@google/gemini-cli", version, bin: { gemini: "dist/index.js" } });
+    put(entry, readFileSync(link, "utf8"));
+    chmodSync(entry, 0o755);
+    rmSync(link);
+    symlinkSync(entry, link);
+    return s;
+  }
+
+  test("[#1539] doctor: Gemini 0.20.0 loads no extension hooks -> FAIL that names the version and the npm update", SKIP_SH, async (t) => {
+    const s = atVersion(sandbox(t), "0.20.0");
+    for (const settings of [{}, { tools: { enableHooks: true } }, { hooksConfig: { enabled: true } }]) {
+      put(s.user, settings);
+      const a = await doctor(s);
+      assert.equal(a.status, "FAIL", JSON.stringify(settings) + " " + JSON.stringify(a, null, 2));
+      assert.ok(regDetail(a).includes("0.20.0") && regDetail(a).includes("npm install -g @google/gemini-cli@latest"), regDetail(a));
+    }
+  });
+
+  test("[#1539] doctor: Gemini 0.20.0 from Homebrew -> FAIL that names brew upgrade gemini-cli", SKIP_SH, async (t) => {
+    const s = atVersion(sandbox(t), "0.20.0", { brew: true });
+    const a = await doctor(s);
+    assert.equal(a.status, "FAIL", JSON.stringify(a, null, 2));
+    assert.ok(regDetail(a).includes("0.20.0") && regDetail(a).includes("brew upgrade gemini-cli"), regDetail(a));
+  });
+
+  test("[#1539] doctor: Gemini 0.21.3 and 0.23.0 run hooks only with tools.enableHooks true -> FAIL that names that key and file", SKIP_SH, async (t) => {
+    for (const version of ["0.21.3", "0.23.0"]) {
+      const s = atVersion(sandbox(t), version);
+      for (const settings of [{}, { hooksConfig: { enabled: true } }, { tools: { enableHooks: false } }]) {
+        put(s.user, settings);
+        const a = await doctor(s);
+        assert.equal(a.status, "FAIL", version + " " + JSON.stringify(settings) + " " + JSON.stringify(a, null, 2));
+        assert.ok(regDetail(a).includes("tools.enableHooks") && regDetail(a).includes(s.user), regDetail(a));
+      }
+      put(s.user, { tools: { enableHooks: true } });
+      assert.equal((await doctor(s)).status, "PASS", `${version}: tools.enableHooks true runs our hook`);
+    }
+  });
+
+  test("[#1539] doctor: Gemini 0.24.0 and 0.25.2 run hooks only with hooks.enabled true -> FAIL that names that key and file", SKIP_SH, async (t) => {
+    for (const version of ["0.24.0", "0.25.2"]) {
+      const s = atVersion(sandbox(t), version);
+      for (const settings of [{}, { tools: { enableHooks: true } }, { hooksConfig: { enabled: true } }]) {
+        put(s.user, settings);
+        const a = await doctor(s);
+        assert.equal(a.status, "FAIL", version + " " + JSON.stringify(settings) + " " + JSON.stringify(a, null, 2));
+        assert.ok(regDetail(a).includes("hooks.enabled") && regDetail(a).includes(s.user), regDetail(a));
+      }
+      put(s.user, { hooks: { enabled: true }, tools: { enableHooks: false } });
+      const off = await doctor(s);
+      assert.equal(off.status, "FAIL", JSON.stringify(off, null, 2));
+      assert.ok(regDetail(off).includes("tools.enableHooks") && regDetail(off).includes(s.user), regDetail(off));
+      put(s.user, { hooks: { enabled: true } });
+      assert.equal((await doctor(s)).status, "PASS", `${version}: hooks.enabled true runs our hook`);
+    }
+  });
+
+  test("[#1539] doctor: Gemini 0.26.0 and 0.27.4 with tools.enableHooks false -> FAIL that names that key and file; default PASS", SKIP_SH, async (t) => {
+    for (const version of ["0.26.0", "0.27.4"]) {
+      const s = atVersion(sandbox(t), version);
+      put(s.user, {});
+      assert.equal((await doctor(s)).status, "PASS", `${version}: hooks are on by default`);
+      put(s.user, { tools: { enableHooks: false } });
+      const a = await doctor(s);
+      assert.equal(a.status, "FAIL", version + " " + JSON.stringify(a, null, 2));
+      assert.ok(regDetail(a).includes("tools.enableHooks") && regDetail(a).includes(s.user), regDetail(a));
+      put(s.user, { hooksConfig: { enabled: false } });
+      const b = await doctor(s);
+      assert.equal(b.status, "FAIL", version + " " + JSON.stringify(b, null, 2));
+      assert.ok(regDetail(b).includes("hooksConfig.enabled"), regDetail(b));
+    }
+  });
+
+  test("[#1539] doctor: Gemini 0.28.0 and 0.73.0 read hooksConfig.enabled only (tools.enableHooks false still runs our hook)", SKIP_SH, async (t) => {
+    for (const version of ["0.28.0", "0.73.0"]) {
+      const s = atVersion(sandbox(t), version);
+      put(s.user, { tools: { enableHooks: false } });
+      assert.equal((await doctor(s)).status, "PASS", `${version}: tools.enableHooks is not read`);
+      put(s.user, { hooksConfig: { enabled: false } });
+      const a = await doctor(s);
+      assert.equal(a.status, "FAIL", version + " " + JSON.stringify(a, null, 2));
+      assert.ok(regDetail(a).includes("hooksConfig.enabled") && regDetail(a).includes(s.user), regDetail(a));
+    }
+  });
+
+  test("[#1539] setup: Gemini 0.20.0 and 0.21.3 give FAIL with the same fix as doctor, and setup writes no settings file", SKIP_SH, async (t) => {
+    for (const [version, fix] of [["0.20.0", "npm install -g @google/gemini-cli@latest"], ["0.21.3", "tools.enableHooks"]]) {
+      const s = atVersion(sandbox(t), version);
+      const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["gemini"], runId: `g-${version}` });
+      const a = res.agents[0];
+      assert.equal(a.status, "FAIL", version + " " + JSON.stringify(a, null, 2));
+      assert.ok((a.reason ?? "").includes(fix), a.reason);
+      assert.deepEqual(a.changes, []);
+      assert.equal(existsSync(s.user), false, "setup never writes a user's setting");
+      assert.equal(existsSync(s.system), false);
+    }
+  });
+
+  test("[#1539] setup: a first setup on Gemini 0.20.0 and 0.21.3 links, then FAILs with the same fix and takes the link back", SKIP_SH, async (t) => {
+    for (const [version, fix] of [["0.20.0", "npm install -g @google/gemini-cli@latest"], ["0.21.3", "tools.enableHooks"]]) {
+      const s = sandbox(t);
+      const state = path.join(s.root, "linked");
+      const log = path.join(s.root, "calls.log");
+      writeFileSync(path.join(s.root, "bin", "gemini"), `#!/bin/sh\necho "$1 $2" >> "${log}"\ncase "$1 $2" in\n  "extensions list") if [ -f "${state}" ]; then cat "${path.join(s.root, "list.txt")}" >&2; else echo "No extensions installed." >&2; fi ;;\n  "extensions link") touch "${state}" ;;\n  "extensions uninstall") rm -f "${state}" ;;\nesac\nexit 0\n`);
+      atVersion(s, version);
+      const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["gemini"], runId: `first-${version}` });
+      const a = res.agents[0];
+      assert.equal(a.status, "FAIL", version + " " + JSON.stringify(a, null, 2));
+      assert.ok((a.reason ?? "").includes(fix), a.reason);
+      assert.ok(readFileSync(log, "utf8").includes("extensions link"), "the first setup links");
+      assert.equal(existsSync(state), false, "the rollback takes the link back");
+      assert.equal(existsSync(s.user), false, "setup never writes a user's setting");
+    }
+  });
 });
 
-// Independent blocks (own temp dirs, no process-wide state): they run at the same time.
-describe("ADR-0020 gates (concurrent blocks)", { concurrency: CONC }, () => {
-  describe("ADR-0020 Kiro gate", { concurrency: CONC }, () => {
+// Independent blocks (own temp dirs, no process-wide state) that run one after another, and so do their tests
+// (D-CI-TIMING-GATES-1): a setup or doctor call waits on its MCP server with the 10 s verify timeout of src/setup/engine.ts
+// on this process's event loop, and the sync hook rounds of a call that ran beside it held that loop past the timeout on
+// a loaded runner. The CLI runs one agent after another too.
+describe("ADR-0020 gates (blocks in order)", { concurrency: 1 }, () => {
+  describe("ADR-0020 Kiro gate", { concurrency: 1 }, () => {
     // D-NI-KIRO-GATE-1: kiro-cli 2.35.2 (V3 engine, real binary, temp HOME) logs `hooks.reload.loaded {read, registered}` and counts a
     // hook with "enabled": false as registered. The docs (kiro.dev/docs/cli/v3/hooks-migration, hooks[].enabled: "Set false to skip
     // the hook without deleting it") say it does not run. A disabled own entry looks installed but never fires: doctor must FAIL
@@ -434,5 +572,17 @@ rl.on("line", (l) => {
       assert.equal(after.find((e) => e.name === "context-mode-SessionStart").enabled, true);
       assert.deepEqual(after.find((e) => e.name === "my-lint"), mine);
     });
+  });
+});
+
+// D-NI-KIRO-GATE-1 CI red (macOS node 26: the baseline test, "mcp: no MCP answer before timeout", test wall 14.7 s; green
+// p50 6.4 s). A setup or doctor call waits on its MCP server with a 10 s timer on this process's event loop
+// (src/setup/engine.ts mcpCheck, VERIFY_TIMEOUT_MS), and runs its hook rounds as a sync spawnSync chain. Repro (kiro
+// setup, fake server, temp HOME): alone PASS in 1.5 s; with an 11 s sync hold on the same loop FAIL "no MCP answer
+// before timeout" in 11.8 s. The CLI runs one agent after another; two calls in flight in one test process share the
+// loop, so the hook rounds of one run out the MCP timer of the other on a loaded runner. Runs after every block above.
+describe("ADR-0020 gates: one setup verify at a time", () => {
+  test("no two setup or doctor calls of this file are in flight at once, so no hook round holds another call's MCP timer", () => {
+    assert.equal(verifies.most, 1, `${verifies.most} setup or doctor calls were in flight at once`);
   });
 });

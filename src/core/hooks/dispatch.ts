@@ -11,11 +11,11 @@ import {
   OWN_TOOL_PREFIX, MCP_SERVER_TOOL_PREFIX, PLUGIN_CALL_ID_PREFIX, prefixToolNames, MAX_CHUNK_BYTES, REPLACE_CHUNK_BYTES, REPLACE_HANDLE_LINE, REPLACE_READ_LINE, REPLACE_RETURN_BYTES, REPLACE_TRIGGER_BYTES, RANGE_READ_TOOLS, READ_PATH_KEYS, SKILL_LOAD_TOOLS, READ_RANGE_KEYS, SHAPE_RETURN_BYTES, PARSE_ERROR_DENY_LINE, PENDING_COMPACT_FLAG, PENDING_COMPACT_KEY,
   PENDING_COMPACT_META_PREFIX, POLICY_UNREADABLE_LINE, RECALL_KEY, RECALL_MAX_ROWS, RECALL_SEEN_META_PREFIX, HOOK_TIMEOUT_MS, RECALL_RANK_MARGIN_MS, RECALL_UNIT_CANDIDATES, RECALL_UNITS_SEEN_META_PREFIX, RESUME_HINT, RESUME_HINT_KEY, RUN_WRAPPER_FILE,
   RUN_WRAPPER_AGENT, RUN_WRAPPER_NODE, PERSISTED_FILE_LINE, SEARCH_TWIN_LINE, SEARCH_WRAPPER_FILE, SUBAGENT_HANDLE_LINE, ECHO_MAX_BYTES, SHELL_TOOL, SOURCE_LABEL_MAX_CHARS, SUBAGENT_SOURCE_PREFIX, SYNC_INDEX_MAX_BYTES, TOOL_PREFIX_SLOT,
-  USER_DENY_REASON_PREFIX,
+  USER_DENY_REASON_PREFIX, HOST_MESSAGE_TAGS, HOST_PID_ENV,
   SUBAGENT_NO_TYPE, SUBAGENT_RUN_DENY, WORKSPACE_FOLDER_FLAG, PROJECTS_DIR_NAME, CLAUDE_TOOL_RESULTS_DIR_NAME, PERSISTED_OUTPUT_MAX_BYTES,
 } from "../contracts/constants.ts";
 import type {
-  AdapterRow, CanonicalHookEvent, Chunk, Decision, DbHandle, EventKind, HookOutput, ProjectContext, ToolCall, ToolResultInfo,
+  AdapterRow, CanonicalHookEvent, Decision, DbHandle, EventKind, HookOutput, ProjectContext, ToolCall, ToolResultInfo,
 } from "../contracts/types.ts";
 import { PLUGIN_TOOL_NAME_PREFIX as ANTIGRAVITY_PLUGIN_TOOL_PREFIX } from "../../adapters/antigravity.ts";
 import { getAdapter, hasRecall, hasReplace } from "../../adapters/table.ts";
@@ -30,17 +30,18 @@ import { resolveProject } from "../project/resolve.ts";
 import { claudeDirOf, homeDirOf } from "../project/config-dir.ts";
 import { isInside } from "../project/contain.ts";
 import { metaGet, metaSet, metaTake } from "../store/db.ts";
+import { hostPidOf, writeHostSession } from "../store/host-session.ts";
 import { betKeyOfLabel, clearLostBets, hasBet, isLostBet, markLostBet, noteBet } from "../store/lost-bet.ts";
 import { canonicalKey } from "../journal/append.ts";
 import { hasAgentRows, hasSessionRows, lastSessionSeq, readLastPrompt, readMaxSeq, readRecallRows, readSessionEvents, readStateRows } from "../journal/read.ts";
-import { queryUnits, readMaxSourceId, recallQueryText, reserveSource, sourceHandle, type SourceDraft } from "../store/fts.ts";
+import { queryUnits, readMaxSourceId, recallQueryText, sourceHandle, type SourceDraft } from "../store/fts.ts";
 import { renderState } from "../compaction/render.ts";
 import { pickRecall } from "../compaction/recall.ts";
 import { chunkText } from "../index/chunk.ts";
 import { moreLine, selectChunksInMemory } from "../index/select.ts";
 import { shapeDigest } from "../index/shape.ts";
 import { appendDetached } from "./detached.ts";
-import { hookDb, isBusy, readSeen, spool, writeDetached, writeOrSpool, type SpoolOp } from "./spool.ts";
+import { answered, beginHookRun, hookDb, hookRun, indexAfterAnswer, readSeen, writeDetached, writeOrSpool, type SpoolOp } from "./spool.ts";
 import { askedWords } from "./handle-query.ts";
 import { answerDecisions, askOptionLabels, optionEchoDecision, type DecisionPart } from "./decision.ts";
 import { shouldHint } from "./throttle.ts";
@@ -66,8 +67,11 @@ function str(v: unknown): string {
   return typeof v === "string" ? v : "";
 }
 
-/** impl/09 §4.2. Never throws: decode, project and dispatch failures all end in this agent's allow shape. */
-export async function handleHook(agent: AgentId, raw: unknown, env: NodeJS.ProcessEnv): Promise<HookOutput> {
+/** impl/09 §4.2. Never throws: decode, project and dispatch failures all end in this agent's allow shape.
+ *  startedAt: the performance.now() time from which the host's hook limit counts; the hook process gives 0, its start
+ *  (D-1536-HOOK-RUN-1). An in-process host's call counts from now. */
+export async function handleHook(agent: AgentId, raw: unknown, env: NodeJS.ProcessEnv, startedAt: number = performance.now()): Promise<HookOutput> {
+  beginHookRun(startedAt);
   if (!isAgentId(agent)) {
     process.stderr.write("hooks: unknown agent " + JSON.stringify(agent) + "\n"); // step 1, A22, D-FU-PS-1
     return EMPTY;
@@ -100,7 +104,7 @@ export async function handleHook(agent: AgentId, raw: unknown, env: NodeJS.Proce
     // D-1370-OLDNODE-ALLOW-1 (#1370): the MCP server runs on this same node and is degraded (PRD §13: ctx_doctor only), so a
     // redirect to ctx_execute would block the host. Allow, and keep the stderr and log lines (D5). An in-process host
     // (Pi, OMP, OpenCode) registers its ctx_* tools itself, so its redirect target exists and the D-HNE-GUARD-1 deny stays.
-    const err = new CtxError("NODE_TOO_OLD", { v: process.version });
+    const err = new CtxError("NODE_TOO_OLD", { v: process.version, file: process.execPath });
     if (row.installMode === "in-process") return fail("node", err);
     report("node", err);
     return allowOutput(agent);
@@ -146,6 +150,7 @@ export async function handleHook(agent: AgentId, raw: unknown, env: NodeJS.Proce
     fault(env, "policy");
     decision = await dispatch(ev, row, project, env, settle); // step 4
   } catch (err) {
+    answered(); // D-1545-AFTER-ANSWER-1: an output already reserved still lands
     return fail("store", err);
   }
   try {
@@ -156,6 +161,8 @@ export async function handleHook(agent: AgentId, raw: unknown, env: NodeJS.Proce
   } catch (err) {
     settle.run?.(false); // D-STATS-RET-3: the host gets the failure output, the whole tool output
     return fail("encode", err);
+  } finally {
+    answered(); // D-1545-AFTER-ANSWER-1: the run's waiting writes start after this answer
   }
 }
 
@@ -165,7 +172,7 @@ interface Settle { run?: (encoded: boolean) => void }
 function dispatch(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectContext, env: NodeJS.ProcessEnv, settle: Settle): Promise<Decision> {
   switch (ev.event) {
     case "SessionStart":
-      return sessionStart(ev, row, project);
+      return sessionStart(ev, row, project, env);
     case "UserPromptSubmit":
       return userPromptSubmit(ev, row, project);
     case "PreToolUse":
@@ -193,7 +200,19 @@ function compactText(db: DbHandle, ev: CanonicalHookEvent, row: AdapterRow): str
   return renderState(readStateRows(db, ev.sessionId), ev.turn ?? 0, undefined, row.toolNamePrefix);
 }
 
-async function sessionStart(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectContext): Promise<Decision> {
+async function sessionStart(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectContext, env: NodeJS.ProcessEnv): Promise<Decision> {
+  // D-1531-CC-RESUME-SID-1: startup, resume and clear name the session this host process works in from now on; the MCP
+  // server it spawned reads it (a compaction keeps the session id, so it writes nothing).
+  const pidKey = HOST_PID_ENV[ev.agent];
+  const hostPid = pidKey === undefined ? undefined : hostPidOf(env[pidKey]);
+  if (hostPid !== undefined && ev.source !== "compact" && ev.sessionId !== "") {
+    try {
+      writeHostSession(project.projectDir, hostPid, ev.sessionId);
+    } catch (err) {
+      // the server keeps the session id the host put in its env; the resume hint below still goes out
+      reportDetached(ev.agent, "session", err, "hooks: session record write failed: " + message(err) + "\n");
+    }
+  }
   if (ev.source === "compact" && hasRecall(row)) markCompacted(await hookDb(project), ev.sessionId);
   if (ev.source === "compact") endLostBets(await hookDb(project), ev.sessionId); // D-0027-LOSTBET-1
   if (ev.source === "compact" && row.compactDelivery === "sessionstart") {
@@ -245,31 +264,38 @@ async function userPromptSubmit(ev: CanonicalHookEvent, row: AdapterRow, project
   }
   // D-FU-GCH-2: decided before this turn's own prompt row is queued, so that row never counts as "something to resume".
   const resume = await firstTurnResume(ev, row, project);
-  // Antigravity fires PreInvocation before every model step inside a single user turn with the same lastUserInput.
-  // Skip blank or consecutive identical prompts so mid-turn tool steps do not flood ctx_resume.
-  if (ev.agent === "antigravity") {
-    if (body.trim() !== "") {
-      const db = await hookDb(project);
-      if (ev.sessionId === "" || readLastPrompt(db, ev.sessionId) !== body) {
-        writeOrSpool(project, db, {
-          t: "row",
-          at: Date.now(),
-          row: {
-            session_id: ev.sessionId, worktree: project.worktree, agent: ev.agent, kind: "prompt", tool: null, key: null,
-            path: null, ok: 1, exit_code: null, bytes: Buffer.byteLength(body), body, turn: ev.turn ?? 0,
-            sandbox_bytes: 0, returned_bytes: 0,
-          },
-        });
-        echoDetached(ev, project, body);
+  // D-1532-HOST-MESSAGE-1: a host message is not a user prompt (ADR-0009 §1): no prompt row, no option echo, no recall.
+  // Its whole text stays searchable as a session source named by its tag.
+  const hostTag = hostMessageTag(ev.agent, body);
+  if (hostTag === null) {
+    // Antigravity fires PreInvocation before every model step inside a single user turn with the same lastUserInput.
+    // Skip blank or consecutive identical prompts so mid-turn tool steps do not flood ctx_resume.
+    if (ev.agent === "antigravity") {
+      if (body.trim() !== "") {
+        const db = await hookDb(project);
+        if (ev.sessionId === "" || readLastPrompt(db, ev.sessionId) !== body) {
+          writeOrSpool(project, db, {
+            t: "row",
+            at: Date.now(),
+            row: {
+              session_id: ev.sessionId, worktree: project.worktree, agent: ev.agent, kind: "prompt", tool: null, key: null,
+              path: null, ok: 1, exit_code: null, bytes: Buffer.byteLength(body), body, turn: ev.turn ?? 0,
+              sandbox_bytes: 0, returned_bytes: 0,
+            },
+          });
+          echoDetached(ev, project, body);
+        }
       }
+    } else {
+      appendDetached(project, ev.sessionId, {
+        session_id: ev.sessionId, worktree: project.worktree, agent: ev.agent, kind: "prompt", tool: null, key: null,
+        path: null, ok: 1, exit_code: null, bytes: Buffer.byteLength(body), body, turn: ev.turn ?? 0,
+        sandbox_bytes: 0, returned_bytes: 0,
+      });
+      echoDetached(ev, project, body);
     }
   } else {
-    appendDetached(project, ev.sessionId, {
-      session_id: ev.sessionId, worktree: project.worktree, agent: ev.agent, kind: "prompt", tool: null, key: null,
-      path: null, ok: 1, exit_code: null, bytes: Buffer.byteLength(body), body, turn: ev.turn ?? 0,
-      sandbox_bytes: 0, returned_bytes: 0,
-    });
-    echoDetached(ev, project, body);
+    writeDetached(project, { t: "src", id: null, src: sourceRowOf(project, ev.sessionId, hostTag), text: body, max: MAX_CHUNK_BYTES, units: false }, "host message");
   }
   if (row.compactDelivery === "pending-flag" || (ev.agent === "antigravity" && ev.sessionId !== "")) {
     const db = await hookDb(project);
@@ -279,7 +305,23 @@ async function userPromptSubmit(ev: CanonicalHookEvent, row: AdapterRow, project
     }
   }
   if (resume !== null) return resume;
+  if (hostTag !== null) return ALLOW;
   return recall(ev, row, project, body);
+}
+
+// D-1532-HOST-MESSAGE-1: the tag when the trimmed text is one whole envelope of a host message tag of this agent:
+// it starts with "<tag" then ">" or a space, and ends with "</tag>". A prompt that only quotes a tag stays a prompt.
+export function hostMessageTag(agent: AgentId, text: string): string | null {
+  const tags = HOST_MESSAGE_TAGS[agent];
+  if (tags === undefined) return null;
+  const t = text.trim();
+  for (const tag of tags) {
+    const open = "<" + tag;
+    if (!t.startsWith(open) || !t.endsWith("</" + tag + ">")) continue;
+    const next = t.charAt(open.length);
+    if (next === ">" || next === " " || next === "\n" || next === "\t" || next === "\r") return tag;
+  }
+  return null;
 }
 
 // D-FU-GCH-2: a row with no SessionStart hook (Gemini: hooks/hooks.json drops it, D-FU-GCH-1) gets the
@@ -336,9 +378,10 @@ async function recall(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectC
   const unitsKey = RECALL_UNITS_SEEN_META_PREFIX + ev.sessionId;
   const seenUnits = readSeen(project, db, unitsKey).filter((k): k is string => typeof k === "string");
   // D-1504-RECALL-ROOM-1 (#1504): rows first; the unit ranking runs only when the bytes left can hold a unit line, and
-  // stops at a deadline inside the host's hook limit, so the rows always go out. RECALL_RANK_MARGIN_MS keeps the time
-  // before this call (process start, store open) and after the ranking (pick, reply) inside HOOK_TIMEOUT_MS.
-  const deadline = performance.now() + HOOK_TIMEOUT_MS - RECALL_RANK_MARGIN_MS;
+  // stops at a deadline inside the host's hook limit, so the rows always go out. D-1536-HOOK-RUN-1 (#1536): the deadline
+  // counts from the hook run's start (the hook process: its spawn), so the time before recall (node start, store opens,
+  // pending writes) is inside it; RECALL_RANK_MARGIN_MS keeps the time after the ranking (pick, reply) inside HOOK_TIMEOUT_MS.
+  const deadline = hookRun().start + HOOK_TIMEOUT_MS - RECALL_RANK_MARGIN_MS;
   const rows = readRecallRows(db, ev.sessionId, project.worktree, RECALL_MAX_ROWS, boundary.seq);
   const units = (room: number) =>
     queryUnits(db, ev.sessionId, recallQueryText(prompt), RECALL_UNIT_CANDIDATES, boundary.source, { room, deadline });
@@ -449,6 +492,9 @@ async function preToolUse(ev: CanonicalHookEvent, row: AdapterRow, project: Proj
     if (subCase === "B" && tool !== undefined && isShell(tool, row)) decision = caseB(ev, row, decision0, userDeny);
     else if (subCase !== "A" && runs) decision = ALLOW;
   }
+  // D-1558-NO-CTX-TOOLS-1 (#1558): a redirect names ctx_execute; a host that did not take it runs the call. The user's own
+  // rules stay (D-M3-H2-5).
+  if (decision.kind === "deny" && ev.ctxTools === false && !isUserPolicyDeny(decision.reason, row)) return ALLOW;
   return decision; // no PreToolUse hint, so no throttle marker and no DB touch (D-M7-RR-2)
 }
 
@@ -622,6 +668,9 @@ async function postReplace(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
   // ADR-0001: one path per row, no runtime fallback. A row with no replace channel gets no replace decision on
   // any path, the subagent one too (D-STATS-RET-2): its encoder drops it, so the model gets the whole output.
   if (!hasReplace(row)) return ALLOW;
+  // D-1558-NO-CTX-TOOLS-1 (#1558, as D-1382-NO-ROUTE-1): a host that did not take ctx_search has no call that opens the
+  // handle, so the replace is a dead end: the output reaches it whole.
+  if (ev.ctxTools === false) return ALLOW;
   // D-CC-POINTER-1 (#1342, ADR-0016 line 16): every caller keeps the same replace budget; case A is no passthrough.
   // The pointer names only what the caller can call: ctx_search for the main session and case A, the plain
   // SUBAGENT_HANDLE_LINE for case B and C. D-CC-POINTER-4: the subagent label carries the call id, as mainLabel does.
@@ -656,6 +705,7 @@ async function postReplace(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
   // D-CR3-HANDLE-1: the handle is the short id of the stored row. Up to SYNC_INDEX_MAX_BYTES the whole write
   // is sync; above it (F1) only the source row is written now (one small row, D-CR3-HANDLE-2) and the
   // chunks and line units follow detached under that id, so the handle never falls back to the long label.
+  // D-1545-AFTER-ANSWER-1 (#1545): they land after the answer, in pieces, from a spool file this run claims first.
   // D-1401-SPOOL-1 (#1401): under another process's write lock the write goes to the project spool and the next
   // hook write applies it. A source row not written yet has no id, so the handle is its label (pickSource reads both).
   const db = await hookDb(project);
@@ -674,8 +724,7 @@ async function postReplace(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
   if (result.bytes <= SYNC_INDEX_MAX_BYTES) {
     sourceId = writeOrSpool(project, db, op, chunks); // r3-ledger: chunks and line units
   } else {
-    sourceId = reserveOrSpool(project, db, op, chunks);
-    if (sourceId !== null) indexDetached(project, { ...op, id: sourceId }, chunks);
+    sourceId = indexAfterAnswer(project, db, op, chunks); // D-1545-AFTER-ANSWER-1
   }
   // D-1402-PLUGIN-CALL-1 (#1402): a plugin mod's MCP call (host id prefix toolu_plugin_) returns to the mod, not to the
   // model, so the mod gets the output whole (it may JSON.parse it). The text is indexed above; model calls stay replaced.
@@ -700,7 +749,7 @@ async function postReplace(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
   const wholeRead = RANGE_READ_TOOLS.includes(tool.canonicalName);
   const asked = caller.ctx ? askedWords(intent, prompt, text) : "";
   const handleLine = !caller.ctx ? SUBAGENT_HANDLE_LINE(handle, result.bytes, caller.read)
-    : wholeRead ? REPLACE_READ_LINE(handle, result.bytes, row.toolNamePrefix, asked)
+    : wholeRead ? REPLACE_READ_LINE(handle, lineCount(text), row.toolNamePrefix, asked)
     : REPLACE_HANDLE_LINE(intent, handle, result.bytes, row.toolNamePrefix, asked);
   // D-1480-STUB-READ-1: a whole Read keeps the selection budget of the path-query line, so the shown lines stay the same
   // and the stub changes by the line only.
@@ -719,6 +768,13 @@ async function postReplace(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
 }
 
 type Caller = { ctx: boolean; shell: boolean; read: boolean };
+
+// D-1526-READ-LINES-1: the lines of a stored output; a last line with no newline counts, a trailing newline adds none.
+function lineCount(text: string): number {
+  let n = 0;
+  for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) n += 1;
+  return text === "" || text.endsWith("\n") ? n : n + 1;
+}
 
 // D-0027-LOSTBET-1: the tool key of an output. A read-like tool: its path, resolved against the cwd, so the full and the
 // ranged Read of one file share it. Any other tool: the key its main-session source label carries (the command for a
@@ -908,23 +964,6 @@ function mainLabel(tool: ToolCall, ev: CanonicalHookEvent): string {
   const nl = cmd.indexOf("\n");
   const head = (tool.canonicalName + ":" + (nl < 0 ? cmd : cmd.slice(0, nl))).slice(0, SOURCE_LABEL_MAX_CHARS);
   return head + "#" + (tool.callId ?? String(ev.turn ?? 0));
-}
-
-// F1: above SYNC_INDEX_MAX_BYTES the FTS5 chunk write never blocks the decision; same rules as appendDetached.
-// The source row is already reserved (D-CR3-HANDLE-2); chunks and line units land under its id (D-1401-SPOOL-1).
-function indexDetached(project: ProjectContext, op: SpoolOp, chunks: Chunk[]): void {
-  writeDetached(project, op, "index", chunks);
-}
-
-// D-1401-SPOOL-1: reserve the source row now; a busy lock spools the whole write and gives no id.
-function reserveOrSpool(project: ProjectContext, db: DbHandle, op: SpoolOp & { t: "src" }, chunks: Chunk[]): number | null {
-  try {
-    return reserveSource(db, op.src, chunks);
-  } catch (err) {
-    if (!isBusy(err)) throw err;
-    spool(project, op);
-    return null;
-  }
 }
 
 // The source fields a hook output stores (kind "content"). reserveSource and finishReserved take these only;

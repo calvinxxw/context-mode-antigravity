@@ -182,6 +182,7 @@ describe("ADR-0015 repo: removed-file gate (allow-list)", () => {
     ".claude/settings.json": "{}", ".claude-plugin/plugin.json": "{}", ".codex-plugin/mcp.json": "{}",
     ".agents/plugins/marketplace.json": "{}",
     "README.md": "x", "CONTRIBUTING.md": "x", "LICENSE": "x", "tsconfig.json": "{}", ".gitignore": "x", ".gitattributes": "x",
+    "install.md": "x", // D-INSTALL-GUARD-1: the agent install file at the repo root
   };
 
   test("allow-list: the whole target tree passes (every allowed class)", () => {
@@ -207,6 +208,14 @@ describe("ADR-0015 repo: removed-file gate (allow-list)", () => {
       "docs/platform-support.md", "hooks/pretooluse.mjs", "scripts/heal-installed-plugins.mjs", "src/adapters/base.ts",
       "src/adapters/claude-code/index.ts", "src/store.ts", "stray.txt", "tests/adapters/a.test.ts",
     ].map((p) => OUT + p));
+  });
+
+  // D-INSTALL-GUARD-1: install.md is allowed at the root, but no instruction file is (GS5, ADR-0023 rule 5): the repo root is
+  // the Gemini and Qwen extension root, and Qwen loads a root AGENTS.md into every session of a non-marketplace install.
+  test("allow-list: a root AGENTS.md still fails (GS5, ADR-0023 rule 5, D-INSTALL-GUARD-1)", () => {
+    const r = run(fixture({ ...ALLOWED, "AGENTS.md": "x" }));
+    assert.equal(r.status, 1);
+    assert.deepEqual(r.lines.filter((l) => l.includes("AGENTS.md")), ["check-removed: still present: AGENTS.md"]);
   });
 
   test("allow-list: near-miss prefixes are not allowed (src/core-v1/, testsx/, scripts/gate.mjs.bak)", () => {
@@ -1167,6 +1176,60 @@ describe("ADR-0015 repo: doc facts", () => {
     assert.deepEqual(naming, [], "these docs still name CTX_REPLACE_TRIGGER_BYTES");
   });
 
+  // #1547 (D-1547-DOC-LINKS-1): docs/install linked tests/build/manifests.test.mjs and tests/e2e/qwen-fire.test.mjs after
+  // 971f1fbf rewrote tests/v2/ paths, but 1b3b29bd and 2b210da2 had already merged both files into ADR area files.
+  // The relative link targets of a Markdown text: each "](" up to the next ")", outside ``` fences. Like CommonMark, the
+  // destination ends at the first space and what follows must be a title ("...", '...' or (...)), else it is not a link.
+  // Web links (://), mailto: and #anchors are not files. No regex: plain string scans only.
+  function relativeLinks(md) {
+    const out = [];
+    let fence = false;
+    for (const line of md.split("\n")) {
+      if (line.trimStart().startsWith("```")) { fence = !fence; continue; }
+      if (fence) continue;
+      let at = line.indexOf("](");
+      while (at !== -1) {
+        const end = line.indexOf(")", at + 2);
+        if (end === -1) break;
+        let inner = line.slice(at + 2, end).trim();
+        at = line.indexOf("](", end);
+        let dest = inner;
+        if (inner.startsWith("<") && inner.includes(">")) dest = inner.slice(1, inner.indexOf(">"));
+        else if (inner.includes(" ")) {
+          dest = inner.slice(0, inner.indexOf(" "));
+          const title = inner.slice(dest.length).trim();
+          if (!title.startsWith('"') && !title.startsWith("'") && !title.startsWith("(")) continue;
+        }
+        if (dest === "" || dest.startsWith("#") || dest.includes("://") || dest.startsWith("mailto:")) continue;
+        const file = dest.includes("#") ? dest.slice(0, dest.indexOf("#")) : dest;
+        if (file !== "") out.push(file);
+      }
+    }
+    return out;
+  }
+
+  test("[#1547] every relative link in README.md and docs/ points at a tracked repo file or folder (D-1547-DOC-LINKS-1)", () => {
+    // Self-check of the scan: a fenced link, a web link, an anchor and prose like "[text](absolute url)" are not files.
+    const sample = "[a](x/a.md) [b](https://e.x/b.md) [c](#c) [d](absolute url) [e](y/e.md \"t\") [f](z/f.md#g)\n```\n[h](no/h.md)\n```";
+    assert.deepEqual(relativeLinks(sample), ["x/a.md", "y/e.md", "z/f.md"]);
+    const tracked = execFileSync("git", ["ls-files", "-z"], { cwd: ROOT, encoding: "utf8", maxBuffer: 1 << 28 }).split("\0").filter(Boolean);
+    const files = new Set(tracked);
+    const dirs = new Set(tracked.flatMap((f) => f.split("/").slice(0, -1).map((_, i, parts) => parts.slice(0, i + 1).join("/"))));
+    const docs = tracked.filter((f) => f === "README.md" || (f.startsWith("docs/") && f.endsWith(".md")));
+    assert.ok(docs.includes("README.md") && docs.includes("docs/install/README.md"), "the scan reads README.md and docs/");
+    const broken = [];
+    for (const doc of docs) {
+      for (const link of relativeLinks(readRoot(doc))) {
+        let rel = link.startsWith("/") ? link.slice(1) : path.posix.join(path.posix.dirname(doc), link);
+        try { rel = decodeURIComponent(rel); } catch {}
+        if (rel.endsWith("/")) rel = rel.slice(0, -1);
+        if (rel === "." || rel === "") continue;
+        if (!files.has(rel) && !dirs.has(rel)) broken.push(`${doc} -> ${link}`);
+      }
+    }
+    assert.deepEqual(broken, [], "these relative links point at no tracked file");
+  });
+
   test("docs/tools.md names the doctor check range from DOCTOR_CHECK_ORDER", () => {
     const md = read("docs/tools.md");
     const first = DOCTOR_CHECK_ORDER[0];
@@ -1248,6 +1311,66 @@ describe("ADR-0015 repo: doc facts", () => {
   test("both DEVIATIONS files say which file holds which rows", () => {
     assert.ok(read("docs/architecture/DEVIATIONS.md").includes("docs/architecture/modules/DEVIATIONS.md"));
     assert.ok(read("docs/architecture/modules/DEVIATIONS.md").includes("docs/architecture/DEVIATIONS.md"));
+  });
+
+  // D-OSS-GW-LINK-1 (handoff P0.1, Leak 1, Leak 7): an agent that installs the Local OSS Plugin reads these files. A link
+  // there to the contextmode.ai root or to a Private AI Gateway page (/docs/cli, /pricing) sends it to the Gateway setup.
+  // Plugin links go to /engine or /docs/engine/... instead. plugins/claude-code is the release snapshot: the next release
+  // copies src and the README into it. No regex: plain string scans only.
+  const INSTALL_PATH_FILES = ["README.md", "CONTRIBUTING.md", "package.json", "gemini-extension.json", "qwen-extension.json"];
+  const INSTALL_PATH_DIRS = [".claude-plugin/", ".codex-plugin/", ".agents/", "skills/", "hooks/", "src/", "docs/install/", ".github/ISSUE_TEMPLATE/"];
+  const GATEWAY_ONLY = ["/docs/cli", "/pricing"];
+  // Each contextmode.ai link in a text, as [host-relative path, line]. The path ends at a space, a quote, a bracket or a
+  // backtick; its query and anchor are dropped.
+  function siteLinks(text) {
+    const out = [];
+    const STOP = " \t\n\"'`()<>[],";
+    let at = text.indexOf("contextmode.ai");
+    while (at !== -1) {
+      const before = at === 0 ? "" : text[at - 1];
+      let end = at + "contextmode.ai".length;
+      // A subdomain (console.contextmode.ai) is a separate site; a word that ends in "contextmode.ai" is a separate host.
+      const own = before === "" || before === "/" || STOP.includes(before);
+      while (end < text.length && !STOP.includes(text[end])) end++;
+      if (own) {
+        let p = text.slice(at + "contextmode.ai".length, end);
+        for (const cut of ["?", "#"]) if (p.includes(cut)) p = p.slice(0, p.indexOf(cut));
+        out.push([p, text.slice(0, at).split("\n").length]);
+      }
+      at = text.indexOf("contextmode.ai", end);
+    }
+    return out;
+  }
+
+  test("siteLinks: finds the root, Gateway pages and plugin pages; drops query and anchor; skips subdomains (D-OSS-GW-LINK-1)", () => {
+    const text = 'a "https://contextmode.ai/?utm_source=x" b [d](https://contextmode.ai/docs/engine/doctor#checks)\n' +
+      "c https://console.contextmode.ai and contextmode.ai, then https://contextmode.ai/pricing) e `https://contextmode.ai/docs/cli?x=1`";
+    assert.deepEqual(siteLinks(text), [["/", 1], ["/docs/engine/doctor", 1], ["", 2], ["/pricing", 2], ["/docs/cli", 2]]);
+  });
+
+  test("[D-OSS-GW-LINK-1] no install-path file links the contextmode.ai root or a Gateway-only page", () => {
+    const files = execFileSync("git", ["ls-files"], { cwd: ROOT, encoding: "utf8" }).split("\n").filter((f) =>
+      f !== "" && existsSync(path.join(ROOT, f)) && (INSTALL_PATH_FILES.includes(f) || INSTALL_PATH_DIRS.some((d) => f.startsWith(d)) ||
+        (f.startsWith("docs/") && f.endsWith(".md") && f.indexOf("/", 5) === -1)));
+    assert.ok(files.includes("README.md") && files.includes("src/core/contracts/constants.ts") && files.includes("docs/tools.md"), "the scan covers the README, src and docs");
+    const hits = [];
+    for (const f of files) {
+      for (const [p, line] of siteLinks(readRoot(f))) {
+        const page = p.endsWith("/") ? p.slice(0, -1) : p;
+        if (page === "" || GATEWAY_ONLY.some((g) => page === g || page.startsWith(g + "/"))) hits.push(`${f}:${line}: contextmode.ai${p}`);
+      }
+    }
+    assert.deepEqual(hits, [], "link the plugin page (/engine or /docs/engine/...) or the repo");
+  });
+
+  test("[D-OSS-GW-LINK-1] the README line over the Gateway command tells agents to run it only if the user asks for the Private AI Gateway", () => {
+    const lines = readRoot("README.md").split("\n");
+    const fences = [];
+    for (let i = 1; i + 1 < lines.length; i++) if (lines[i] === "npx @context-mode/cli" && lines[i - 1].startsWith("```")) fences.push(i - 1);
+    assert.equal(fences.length, 1, "the README has one Gateway command fence");
+    let above = fences[0] - 1;
+    while (above > 0 && lines[above].trim() === "") above--;
+    assert.ok(lines[above].includes("only if the user asks for the Private AI Gateway"), `the line over the fence frames it for agents: ${lines[above]}`);
   });
 });
 
@@ -1790,7 +1913,8 @@ describe("ADR-0015 repo: README thesis, links and figures (D-README-THESIS-1)", 
     assert.ok(!readme.includes("#already-installed-from-github"), "no switch link: main is the only source");
     // Repo docs links: architecture records only (ADRs, the hook-run record); install guides live on contextmode.ai.
     // D-README-HOW-2: How it works ends with one link to docs/how-it-works.md, the long form of its steps.
-    for (const t of repoDocLinks(readme)) assert.ok(t.startsWith("docs/architecture/") || t === "docs/how-it-works.md", `README links a repo docs page outside docs/architecture: ${t}`);
+    // D-INSTALL-GUARD-1: the install guide and its Uninstall anchor stay in the repo, so an agent that reads the README keeps reading the repo.
+    for (const t of repoDocLinks(readme)) assert.ok(t.startsWith("docs/architecture/") || t === "docs/how-it-works.md" || t === "docs/install/README.md" || t === "docs/install/README.md#uninstall", `README links a repo docs page outside docs/architecture: ${t}`);
     assert.ok(repoDocLinks(readme).some((t) => t.startsWith("docs/architecture/adr/")), "README links an ADR");
     for (const need of ["](bench/README.md", "](CONTRIBUTING.md)"]) assert.ok(readme.includes(need), `README lacks ${need}`);
     assert.ok(out.length <= README_MAX_LINKS, `README has ${out.length} links out; the cap is ${README_MAX_LINKS}`);
@@ -1812,6 +1936,33 @@ describe("ADR-0015 repo: README thesis, links and figures (D-README-THESIS-1)", 
     datedRow("D-README-DWELL-1", "Readme linkleri, oruntulu olsun, organik olsun");
     // D-README-DWELL-1: every contextmode.ai link carries the README UTM source (funnel rule).
     for (const t of out.filter((x) => x.startsWith("https://contextmode.ai"))) assert.ok(t.includes("utm_source=github"), `${t}: lacks utm_source`);
+  });
+
+  test("README points agents at install.md, links the uninstall steps with the ~/.context-mode warning, and labels the Gateway setup (D-INSTALL-GUARD-1)", () => {
+    // Handoff Leak 5 / P1.2: an agent handed the GitHub link must install the Local OSS Plugin with the agent's own command.
+    const readme = readRepo("README.md");
+    const lines = readme.split("\n");
+    assert.ok(lines.slice(3, 6).includes("Agents installing this repo: read [install.md](install.md)."), "the agent line sits right after line 3");
+    const start = readme.indexOf("\n## Install\n");
+    const install = readme.slice(start, readme.indexOf("\n## ", start + 5));
+    const intro = install.slice(0, install.indexOf("<details"));
+    assert.ok(intro.includes("](docs/install/README.md)"), "the Install guide link stays in the repo");
+    assert.ok(!intro.includes("contextmode.ai/docs/engine/install"), "the Install intro has no website install guide link");
+    assert.ok(intro.includes("](docs/install/README.md#uninstall)"), "the Install intro links the Uninstall steps");
+    // Owner 2026-11-01 (positive wording, the NEG word list above): the README says keep, install.md and docs/install say never rm -rf.
+    assert.ok(intro.includes("Keep `~/.context-mode` when you uninstall"), "the Install intro says to keep ~/.context-mode");
+    assert.ok(!install.includes("npx @context-mode/cli"), "the Install section holds no Gateway command");
+    // Each fence that holds the Gateway command follows a line that names it as the Private AI Gateway setup.
+    let fences = 0;
+    lines.forEach((l, i) => {
+      if (l.trim() !== "npx @context-mode/cli" || !lines[i - 1].startsWith("```")) return;
+      fences++;
+      let j = i - 2;
+      while (j > 0 && lines[j].trim() === "") j--;
+      assert.ok(lines[j].includes("Private AI Gateway"), `README:${i + 1} Gateway command needs a Private AI Gateway label: ${lines[j]}`);
+    });
+    assert.ok(fences >= 1, "the README shows the Gateway setup once");
+    datedRow("D-INSTALL-GUARD-1", "bizim kurallarimiza gore fixleyelim");
   });
 
   test("README: Gateway screenshots gallery names six existing images and the README holds no email address (D-README-GW-SHOTS-1)", () => {
@@ -2953,20 +3104,56 @@ describe("ADR-0014 issue flow: fixed-on-main label on push, close on release (D-
     assert.equal(agentOf({ title: "OpenCode plugin does not load", body: "" }), "opencode");
     assert.equal(agentOf({ title: "x", body: "### Agent\n\ngemini\n\n### Problem\n\ny" }), "gemini");
     assert.equal(agentOf({ title: "ctx_search misses a file", body: "### Agent config\n\n_No response_" }), null);
+    // setup report titles (src/cli/commands.ts buildIssueReport): "<command> FAIL: <agents> (<fingerprint>)" (#1535 #1537 #1522)
+    assert.equal(agentOf({ title: "setup FAIL: qwen (de0a04974b61)", body: "" }), "qwen");
+    assert.equal(agentOf({ title: "setup FAIL: gemini (ca6a653dac82)", body: "" }), "gemini");
+    assert.equal(agentOf({ title: "setup FAIL: copilot-cli (2a12299fcb09)", body: "" }), "copilot-cli");
+    assert.equal(agentOf({ title: "setup FAIL: copilot-cli, zcode (698c8a2cc733)", body: "" }), null);
+    assert.equal(agentOf({ title: "setup FAIL: run (698c8a2cc733)", body: "" }), null);
   });
 
   test("release comment: version, the agent's own update command from UPGRADE_HOST_COMMAND, reopen line; unknown agent links the install guide", async () => {
     const { releaseComment, MARKER, INSTALL_GUIDE } = await bot();
     const { UPGRADE_HOST_COMMAND } = await import("../src/core/contracts/constants.ts");
     for (const [agent, cmd] of Object.entries(UPGRADE_HOST_COMMAND)) {
+      if (agent === "opencode") continue;
       const c = releaseComment("2.1.11", agent);
       assert.equal(c, `${MARKER}\nReleased in v2.1.11. Update with \`${cmd}\`. If it still happens on v2.1.11, please reopen this issue.`);
     }
+    // D-1482-OC1-UPDATE-1: on OpenCode 1.19 `opencode plugin update` installs the npm package `update`; the comment names both lines.
+    const { OPENCODE1_UPDATE_COMMAND } = await import("../src/core/contracts/constants.ts");
+    assert.equal(releaseComment("2.1.11", "opencode"),
+      `${MARKER}\nReleased in v2.1.11. Update with \`${UPGRADE_HOST_COMMAND.opencode}\` (OpenCode 1.19: \`${OPENCODE1_UPDATE_COMMAND}\`). If it still happens on v2.1.11, please reopen this issue.`);
     const u = releaseComment("v2.1.11", null);
     assert.ok(u.includes(INSTALL_GUIDE) && u.startsWith(MARKER + "\nReleased in v2.1.11."), u);
     const src = readRepo(".github/scripts/fixed-on-main.mjs");
     assert.ok(!src.includes("claude plugin update") && !src.includes("pi update"), "commands come from constants.ts only");
     for (const w of ["weekly", "next week", "Weekly"]) assert.ok(!(releaseComment("2.1.11", "pi") + u).includes(w), w);
+  });
+
+  // D-RELEASE-COMMENT-CLI-1 (v2.2.22 close run): a setup or doctor report ("<command> FAIL: <agents> (<fp>)") came from the
+  // context-mode CLI, so its fix reaches the reporter through the npm package, not the agent's plugin update. #1551
+  // (`context-mode setup`, codex) got `codex plugin marketplace upgrade context-mode`; #1557 (`context-mode doctor`, an
+  // opencode.exe that does not start) got `opencode plugin update`.
+  test("release comment for a setup or doctor report: update the CLI with npm, then run the same command again", async () => {
+    const { closePlan, MARKER } = await bot();
+    const { CLI_UPDATE_COMMAND } = await import("../src/core/contracts/constants.ts");
+    const L = ["bug", "fixed-on-main"];
+    const issues = [
+      { number: 1551, title: "setup FAIL: codex (f8de2c65a44f)", body: "command: context-mode setup", labels: L, comments: [] },
+      { number: 1557, title: "doctor FAIL: opencode (5d828cb4d20a)", body: "", labels: L, comments: [] },
+      { number: 1537, title: "setup FAIL: copilot-cli, zcode (698c8a2cc733)", body: "", labels: L, comments: [] },
+      { number: 1373, title: "[claude-code] hook fails", body: "", labels: L, comments: [] },
+    ];
+    const live = new Map(issues.map((i) => [i.number, ["abc"]]));
+    const bodies = closePlan({ version: "2.2.22", issues, live, inTag: () => true }).actions.filter((a) => a.op === "comment-create").map((a) => a.body);
+    const head = `${MARKER}\nReleased in v2.2.22. This report came from the context-mode CLI: update it with \`${CLI_UPDATE_COMMAND}\`, then run`;
+    const tail = " again. If it still happens on v2.2.22, please reopen this issue.";
+    assert.equal(CLI_UPDATE_COMMAND, "npm i -g context-mode");
+    assert.equal(bodies[0], head + " `context-mode setup --agents codex`" + tail);
+    assert.equal(bodies[1], head + " `context-mode doctor --agents opencode`" + tail);
+    assert.equal(bodies[2], head + " `context-mode setup`" + tail);
+    assert.ok(bodies[3].includes("claude plugin update context-mode@context-mode"), "an agent's own issue keeps its update command");
   });
 
   test("close plan against the v2.1.10 tag stub: in-tag fixes close with one comment; later fixes, maintainer comments, no fix skip", async () => {

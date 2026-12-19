@@ -5,7 +5,7 @@ import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import * as opencodePlugin from "../src/entries/opencode.ts";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, realpathSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readdirSync, readlinkSync, rmSync, realpathSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir, homedir } from "node:os";
 import { join } from "node:path";
 import piExtension from "../src/entries/pi.ts";
@@ -15,7 +15,7 @@ import { closeDb, openDb } from "../src/core/store/db.ts";
 import { DatabaseSync } from "node:sqlite";
 import { readSessionEvents } from "../src/core/journal/read.ts";
 import { INSTRUCTIONS } from "../src/entries/server.ts";
-import { RESUME_HINT } from "../src/core/contracts/constants.ts";
+import { RESUME_HINT, ECHO_MAX_BYTES } from "../src/core/contracts/constants.ts";
 import { setTimeout as sleep } from "node:timers/promises";
 
 // Serial: opencode-ported, pi-ops-ported and pi-search-whole-line set process.env.HOME in before()/after(); a concurrent describe would see the wrong HOME.
@@ -751,14 +751,14 @@ describe("ADR-0020 plugins", () => {
       assert.ok(out.systemPrompt.startsWith("base\n\n") && out.systemPrompt.includes(INSTRUCTIONS));
     });
 
+    // D-1558-NO-CTX-TOOLS-1: each tool registers on its own, so one refusal no longer drops the tools after it.
     test("before_agent_start: a registerTool failure is retried on the next turn (#1098)", async () => {
-      const { pi, handlers, tools } = fakePi({ failRegister: { n: 2 } }); // #1435: load and turn 1 both fail
+      const { TOOLS } = await import("../src/core/tools/registry.ts");
+      const { pi, handlers, tools } = fakePi({ failRegister: { n: 2 } }); // the first two registrations at load fail
       piExtension(pi);
-      assert.equal(tools.size, 0, "the load registration failed");
+      assert.equal(tools.size, TOOLS.length - 2, "the load registration left the two refused tools out");
       await handlers.get("before_agent_start")({ systemPrompt: "" }, ctxFor("s3"));
-      assert.equal(tools.size, 0);
-      await handlers.get("before_agent_start")({ systemPrompt: "" }, ctxFor("s3"));
-      assert.ok(tools.size > 0, "the next before_agent_start registers again");
+      assert.equal(tools.size, TOOLS.length, "the next before_agent_start registers the refused tools again");
     });
 
     test("tool_call: an ordinary bash command and a read are allowed (undefined, no block)", async () => {
@@ -776,6 +776,46 @@ describe("ADR-0020 plugins", () => {
       await handlers.get("tool_call")({}, ctxFor("s5"));
       await handlers.get("tool_result")({}, ctxFor("s5"));
       await handlers.get("tool_result")({ toolName: "bash", toolCallId: "t3", input: { command: "ls" }, content: [{ type: "text", text: "a b" }], isError: true }, ctxFor("s5"));
+    });
+
+    // #1516 (pi, 2.2.20, long-lived host process): every hookDb() call (before_agent_start, input, tool_call, tool_result)
+    // left one context.db handle open, and ownJournal kept its handle with no close on session_shutdown (Pi's own event
+    // when a session ends or reloads). 1,000 rounds left 270 open context.db fds; gc() closed none. The hook process
+    // exits (09-hooks A21), an in-process host does not: the open handles must not grow with calls, and
+    // session_shutdown closes every handle this instance opened.
+    function openDbFds(dbPath) {
+      if (process.platform === "linux") {
+        let n = 0;
+        for (const fd of readdirSync("/proc/self/fd")) {
+          try { if (readlinkSync(join("/proc/self/fd", fd)) === dbPath) n += 1; } catch { /* closed while read */ }
+        }
+        return n;
+      }
+      const out = execFileSync("lsof", ["-n", "-P", "-p", String(process.pid), "-Fn"], { encoding: "utf8" });
+      return out.split("\n").filter((l) => l === "n" + dbPath).length;
+    }
+    test("[#1516] in-process pi: open context.db handles do not grow with hook calls, and session_shutdown closes them all", { skip: process.platform === "win32" && "counts fds with /proc or lsof" }, async () => {
+      const own = join(root, "repo-1516");
+      mkdirSync(own);
+      execFileSync("git", ["init", "-q", own]);
+      const dbPath = resolveProject("pi", { env: process.env, argv: process.argv, cwd: own, piCwd: own }).dbPath;
+      const { pi, handlers, tools } = fakePi();
+      piExtension(pi);
+      const ctx = ctxFor("s-1516", own);
+      const round = async (i) => {
+        await handlers.get("input")({ text: "go " + i }, ctx);
+        await handlers.get("tool_call")({ toolName: "bash", toolCallId: "t" + i, input: { command: "ls" } }, ctx);
+        await handlers.get("tool_result")({ toolName: "bash", toolCallId: "t" + i, input: { command: "ls" }, content: [{ type: "text", text: "a b" }], isError: false }, ctx);
+      };
+      await handlers.get("before_agent_start")({ systemPrompt: "base" }, ctx);
+      await round(0);
+      await tools.get("ctx_execute").execute("x1", { language: "shell", code: "echo hi" });
+      const warm = openDbFds(realpathSync(dbPath));
+      for (let i = 1; i <= 300; i++) await round(i);
+      const later = openDbFds(realpathSync(dbPath));
+      assert.ok(later <= Math.max(warm, 2), `open context.db fds after 300 more rounds: ${later} (after 1 round: ${warm})`);
+      await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, ctx);
+      assert.equal(openDbFds(realpathSync(dbPath)), 0, "session_shutdown closes every context.db handle of this instance");
     });
 
     test("tool_result: a small result is journaled and nothing is replaced", async () => {
@@ -1067,6 +1107,115 @@ describe("ADR-0020 plugins", () => {
       }
       assert.ok(text.includes(FATAL), "the whole FATAL line comes back:\n" + text);
       assert.equal(text.split(FATAL).length - 1, 1, "one hit for one matching line:\n" + text);
+    });
+  });
+
+  describe("ADR-0016 Pi/OMP host that does not take the ctx_* tools (#1558)", () => {
+    // #1558 (Paseo-hosted Pi seat, 2.2.21): the host fixes the tool list, so pi.registerTool throws; the entry swallowed it and
+    // still replaced a 5116 B bash result with "Cut, ... Call ctx_search(...)", a tool the seat did not have: the output was
+    // gone. A large Read was blocked with "Call ctx_execute", the same dead end. A caller without ctx_* tools gets no replace
+    // and no redirect (D-1382-NO-ROUTE-1, D-SUB-NOCTX-1), and the failed registration is logged once.
+    let root;
+    let repo;
+    let oldHome;
+    before(() => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "cm-pi-notools-")));
+      repo = join(root, "repo");
+      mkdirSync(repo);
+      execFileSync("git", ["init", "-q", repo]);
+      writeFileSync(join(repo, "big.txt"), "line of the file\n".repeat(3000));
+      oldHome = process.env.HOME;
+      process.env.HOME = root; process.env.USERPROFILE = root;
+    });
+    after(() => {
+      process.env.HOME = oldHome;
+      try { rmSync(root, { recursive: true, force: true, maxRetries: 3 }); } catch (err) { if (process.platform !== "win32") throw err; }
+    });
+
+    for (const [name, refuses] of [["every tool", () => true], ["only ctx_search", (t) => t.name === "ctx_search"]]) {
+      for (const host of ["pi", "omp"]) {
+        test(`${host}: a host that refuses ${name} gets the bash output whole and its large Read runs; the refusal is logged (#1558)`, async () => {
+          const handlers = new Map();
+          const taken = [];
+          piEntry.hostExtension({ on: (n, f) => handlers.set(n, f), registerTool: (t) => { if (refuses(t)) throw new Error("the host fixes the tool list"); taken.push(t.name); } }, host);
+          const ctx = { cwd: repo, sessionManager: { getSessionId: () => `notools-${host}-${taken.length}` } };
+          await handlers.get("before_agent_start")({ systemPrompt: "" }, ctx);
+          const text = "row ".repeat(4500);
+          const out = await handlers.get("tool_result")({ toolName: "bash", toolCallId: "r1", input: { command: "cat big.log" }, content: [{ type: "text", text }], isError: false }, ctx);
+          assert.equal(out, undefined, "the output reaches the agent whole: " + JSON.stringify(out)?.slice(0, 200));
+          const read = await handlers.get("tool_call")({ toolName: "read", toolCallId: "c1", input: { path: join(repo, "big.txt") } }, ctx);
+          assert.equal(read, undefined, "the large Read runs: " + JSON.stringify(read)?.slice(0, 200));
+          const log = readFileSync(join(root, ".context-mode", "hook-errors.log"), "utf8");
+          assert.ok(log.includes('"stage":"register-tools"'), log.slice(-400));
+        });
+      }
+    }
+
+    test("pi: a host that takes the tools keeps the replace and the large-Read redirect (#1558 control)", async () => {
+      const handlers = new Map();
+      piEntry.hostExtension({ on: (n, f) => handlers.set(n, f), registerTool: () => {} }, "pi");
+      const ctx = { cwd: repo, sessionManager: { getSessionId: () => "notools-control" } };
+      await handlers.get("before_agent_start")({ systemPrompt: "" }, ctx);
+      const out = await handlers.get("tool_result")({ toolName: "bash", toolCallId: "r1", input: { command: "cat big.log" }, content: [{ type: "text", text: "row ".repeat(4500) }], isError: false }, ctx);
+      assert.ok(out.content[0].text.includes("ctx_search("), JSON.stringify(out));
+      const read = await handlers.get("tool_call")({ toolName: "read", toolCallId: "c1", input: { path: join(repo, "big.txt") } }, ctx);
+      assert.equal(read?.block, true, JSON.stringify(read));
+    });
+  });
+
+  describe("ADR-0027 replace stub of a long command (#1553)", () => {
+    // #1553 (omp 2.2.21, win32-x64): a multi-step Bash command over ECHO_MAX_BYTES (256 B) with a 6 KB output came back as
+    // the handle line alone: "Cut, 6094 B. Call ctx_search(...)", no output line. The handle line echoed the whole command
+    // as its query, while the more line it is budgeted against names a command over 256 B as "..." (D-NO-LOSSY-CUT-2), so
+    // the selection budget fell to 0. The search.mjs twin already names such a command by "" (the ordered read).
+    let root;
+    let repo;
+    let oldHome;
+    before(() => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "cm-omp-long-")));
+      repo = join(root, "repo");
+      mkdirSync(repo);
+      execFileSync("git", ["init", "-q", repo]);
+      oldHome = process.env.HOME;
+      process.env.HOME = root; process.env.USERPROFILE = root;
+    });
+    after(() => {
+      process.env.HOME = oldHome;
+      try { rmSync(root, { recursive: true, force: true, maxRetries: 3 }); } catch (err) { if (process.platform !== "win32") throw err; }
+    });
+
+    test("omp: a Bash command over 256 B keeps the selection of a short one; the handle line names the ordered read, not the command (#1553)", async () => {
+      const lines = ["api8000=000", "FAILED: curl api8000=000", "cap=0"];
+      for (let i = 0; lines.join("\n").length < 6000; i++) lines.push(`vite transforming (${i}) src/components/Widget${i}.tsx ok`);
+      lines.push("build=0");
+      const text = lines.join("\n");
+      const base = "cd /repo && curl -s -o /dev/null -w \"api8000=%{http_code}\\n\" http://127.0.0.1:8000/api/regs/functions; node script.cjs 2>&1 | tail -3; echo cap=$?; (cd app && npm run build) && node build.cjs; echo build=$?";
+      const stubOf = async (command, id) => {
+        const handlers = new Map();
+        const tools = new Map();
+        piEntry.hostExtension({ on: (n, f) => handlers.set(n, f), registerTool: (t) => tools.set(t.name, t) }, "omp");
+        const ctx = { cwd: repo, sessionManager: { getSessionId: () => "omp-long-" + id } };
+        await handlers.get("before_agent_start")({ systemPrompt: "" }, ctx);
+        const call = { toolName: "bash", toolCallId: "c-" + id, input: { command } };
+        await handlers.get("tool_call")(call, ctx);
+        const out = await handlers.get("tool_result")({ ...call, content: [{ type: "text", text }], isError: false }, ctx);
+        return { stub: out.content[0].text, search: tools.get("ctx_search") };
+      };
+      const short = (await stubOf(base, "short")).stub;
+      const long = base + "; echo " + "step-".repeat(30);
+      assert.ok(Buffer.byteLength(base) <= ECHO_MAX_BYTES && Buffer.byteLength(long) > ECHO_MAX_BYTES);
+      const { stub, search } = await stubOf(long, "long");
+      const cut = stub.lastIndexOf("Cut, ");
+      const body = stub.slice(0, cut);
+      assert.ok(body.trim() !== "", "the long command keeps a selection:\n" + stub);
+      assert.equal(body, short.slice(0, short.lastIndexOf("Cut, ")), "the same selection as the short command");
+      const line = stub.slice(cut);
+      assert.ok(!line.includes("step-step-"), "the command over 256 B is not echoed: " + line);
+      const source = JSON.parse(line.slice(line.indexOf("source:") + 7, line.indexOf("})")));
+      assert.ok(line.includes('ctx_search({queries:[""], source:' + JSON.stringify(source) + "})"), line);
+      assert.ok(Buffer.byteLength(stub) < Buffer.byteLength(long), "the stub is smaller than the command it no longer echoes");
+      const back = (await search.execute("c-read", { queries: [""], source })).content[0].text;
+      assert.ok(back.includes("FAILED: curl api8000=000\ncap=0"), "the ordered read gives the output back in order:\n" + back.slice(0, 400));
     });
   });
 

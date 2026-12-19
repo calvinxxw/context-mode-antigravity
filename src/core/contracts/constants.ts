@@ -60,10 +60,15 @@ export const REPLACE_CHUNK_BYTES = 48; // D-M7-SV-3: was 256; two whole chunks f
 // its own sentence, "Call" comes right before the call, and the ordered read is a note in brackets after it,
 // ([""] in order): the same call with queries:[""]. The line ends on the call, not on a fragment, and it is 2 B
 // shorter than the D-1454-CUT-CUE-1 line: the stub size stays the same or gets smaller.
+// D-1553-LONG-INTENT-1 (#1553): an intent over ECHO_MAX_BYTES is not echoed (D-NO-LOSSY-CUT-2, as the search.mjs twin):
+// the call is the ordered read, queries:[""] (with the asked words when there are some). The more line the selection is
+// budgeted against names such an intent as "...", so an echoed intent took the whole budget and left no output line.
 export function REPLACE_HANDLE_LINE(intent: string, handle: string, bytes: number, prefix = "", asked = ""): string {
-  const queries = asked === "" ? [intent] : [intent, asked];
+  const named = Buffer.byteLength(intent, "utf8") > ECHO_MAX_BYTES ? [] : [intent];
+  const queries = asked === "" ? named : [...named, asked];
   const source = JSON.stringify(handle);
-  return "Cut, " + bytes + " B. Call " + prefix + "ctx_search({queries:[" + queries.map((q) => JSON.stringify(q)).join(",") + "], source:" + source + "}) ([\"\"] in order)";
+  const list = queries.length === 0 ? '""' : queries.map((q) => JSON.stringify(q)).join(",");
+  return "Cut, " + bytes + " B. Call " + prefix + "ctx_search({queries:[" + list + "], source:" + source + "})" + (queries.length === 0 ? " (in order)" : " ([\"\"] in order)");
 }
 // D-1480-STUB-READ-1 (#1480, ADR-0027 FR2 and line 83): the handle line of a whole Read (RANGE_READ_TOOLS; a ranged Read
 // passes whole). It says the file is stored whole and names the ordered read as the one call: queries:[""] gives the
@@ -71,9 +76,13 @@ export function REPLACE_HANDLE_LINE(intent: string, handle: string, bytes: numbe
 // nothing, and JSON doubled every Windows backslash. Prompt words the file holds (D-HA-GEMINI-HINT-1) take the query,
 // with the ordered read as the note in brackets (D-1474-CALL-VERB-1). The selection keeps the budget of the path-query
 // line (dispatch), so the shown lines stay the same; the line is shorter than that line once the path is 9 B or more.
-export function REPLACE_READ_LINE(handle: string, bytes: number, prefix = "", asked = ""): string {
+// D-1526-READ-LINES-1 (#1526, ADR-0027 D2): the line names the file's line count, so the agent knows the shown lines are a
+// part of it: the ordered read gives all N lines. The count takes the place of the byte count and "in order", so the line
+// is never longer than the D-1480-STUB-READ-1 line (N has no more digits than the byte count).
+export function REPLACE_READ_LINE(handle: string, lines: number, prefix = "", asked = ""): string {
   const call = prefix + "ctx_search({queries:[" + JSON.stringify(asked) + "], source:" + JSON.stringify(handle) + "})";
-  return "Cut, " + bytes + " B, stored whole. Call " + call + (asked === "" ? " (in order)" : " ([\"\"] in order)");
+  const all = "all " + lines + (lines === 1 ? " line" : " lines");
+  return "Cut, stored whole. Call " + call + (asked === "" ? " (" + all + ")" : " ([\"\"]: " + all + ")");
 }
 // D-CC-POINTER-1 (#1342, ADR-0016 line 16): the handle line of a subagent replace in case B or C. It names no ctx
 // tool (the subagent cannot call one). It states the size and the short id; it names Read with offset and limit
@@ -187,7 +196,13 @@ export const HOOK_SPOOL_DIR = "pending"; // D-1401-SPOOL-1: <projectDir>/pending
 // D-1401-SPOOL-1: a claimed spool file older than this has no live drainer (the host killed it); another hook takes it.
 export const SPOOL_CLAIM_STALE_MS = 30000;
 // D-1401-SPOOL-1: the most time one hook spends writing spool files into the store; the rest waits for the next hook.
+// D-1536-HOOK-RUN-1: counted from the hook run's start, and one run always applies one piece.
 export const SPOOL_DRAIN_MS = 1000;
+// D-1536-SPOOL-PIECE-TIME-1: the most bytes one piece of a large spooled output writes (one transaction). A run writes
+// one piece even past its drain time, so this is the most work a late run does: an eighth of INDEX_WRITE_CHUNK.
+export const SPOOL_PIECE_BYTES = INDEX_WRITE_CHUNK / 8;
+// D-1536-SPOOL-PIECES-1: meta key + spool file name: a large spooled output's source id and how much of it landed.
+export const SPOOL_DONE_META_PREFIX = "spool_done:";
 export const DB_WAL_SUFFIX = "-wal"; // impl/02 §6.1 step 4, DEVIATIONS D-M1-T5-1: WAL sibling of context.db
 export const DB_SHM_SUFFIX = "-shm"; // impl/02 §6.1 step 4, DEVIATIONS D-M1-T5-1: shared-memory sibling of context.db
 export const DB_TMP_SUFFIX = ".tmp"; // DEVIATIONS D-M2-CI-3: private build name of a new context.db before linkSync publishes it
@@ -206,6 +221,9 @@ export const HOOK_COMBINED_P95_MS = 60; // GS6, A31: command hooks, wall
 export const HOOK_TIMEOUT_MS = 5000; // impl/10 A2: hookTimeoutMs for spawn-based agents
 export const EXIT_SIGTERM_MS = 2000; // GP9, #862
 export const EXIT_SIGKILL_MS = 5000; // GP9, #862
+// D-1561-EXIT-DRAIN-1 (#1561): after stdin EOF, the longest wait for the replies of requests read before it; under
+// EXIT_SIGTERM_MS, so GP9 (exit < 2 s) holds when a reply never comes.
+export const EXIT_DRAIN_MS = 1500;
 export const GP9_EXIT_MS = 2000; // impl/14 harness lifecycle budget; TECH-SPEC GP9 "exit < 2 s"
 export const COLD_START_MS = 1000; // GP4
 export const TOOLS_TTL_MS = 3600000; // ADR-0007 (A1)
@@ -234,6 +252,10 @@ export const EXEC_LANGUAGES = Object.freeze(["shell", "powershell", "javascript"
 // A9: runtimes that take code with `-c`. D-DENY-SHELL-LANG-1: a ctx_execute language of this family (or "shell") gets the Bash deny rules.
 export const SHELL_FAMILY: readonly string[] = Object.freeze(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
 export const PATHEXT_DEFAULT = ".COM;.EXE;.BAT;.CMD"; // impl/03 §2 step 3: Windows PATHEXT when the env var is unset
+// D-1543-ALIAS-1: the folder of the Microsoft Store app execution aliases (%LOCALAPPDATA%\Microsoft\WindowsApps), compared without case,
+// and the time one `<alias> --version` run gets (the Store installer stub answers in about 200 ms, a working alias in about 100 ms).
+export const WIN_APP_ALIAS_DIR = "windowsapps";
+export const APP_ALIAS_PROBE_TIMEOUT_MS = 5000;
 export const FETCH_MAX_HOPS = 5; // impl/03 §6 step 5: redirect hops; one more is FETCH_FAILED
 export const SOURCE_LABEL_MAX_CHARS = 80; // impl/04 §2.3 step 15, §4 step 7: label = "<tool>:" + first line of the code, at most 80 chars
 // D-1337-EXIT-SETTLE-1: appended to a ctx_execute reply when the command exited but a background process still held its output pipes.
@@ -258,6 +280,18 @@ export const HOST_SESSION_ENV: Readonly<Partial<Record<string, string>>> = Objec
 // D-1411-ZCODE-SID-1: the _meta key a host uses for the session id its hooks receive, when it is not sessionId.
 // ZCode (zai-org/ZCode fec97590 mcpRequestMeta) sends _meta.session_id on every tools/call and sets no session env.
 export const HOST_SESSION_META: Readonly<Partial<Record<string, string>>> = Object.freeze({ zcode: "session_id" });
+// D-1531-CC-RESUME-SID-1 (#1531): the env var a host sets in its hook processes to its own pid, which is the MCP server's
+// parent (Claude Code 2.1.347: CLAUDE_PID, live probe). SessionStart records pid -> session under
+// <projectDir>/HOST_SESSIONS_DIR_NAME/<pid>HOST_SESSION_FILE_EXT (store/host-session.ts); the server reads its parent's record.
+// D-1532-HOST-MESSAGE-1 (#1532): the envelopes a host sends through its prompt hook as a message of its own, not one the
+// user typed (Claude Code 2.1.347 binary list; live: a background Bash or Agent end arrives as a whole <task-notification>).
+// A prompt that is one whole envelope of these tags is kept as a session source under the tag name, never a `prompt` row.
+export const HOST_MESSAGE_TAGS: Readonly<Partial<Record<string, readonly string[]>>> = Object.freeze({
+  "claude-code": Object.freeze(["task-notification", "agent-message", "cross-session-message", "system-reminder", "system-note", "relay", "wake"]),
+});
+export const HOST_PID_ENV: Readonly<Partial<Record<string, string>>> = Object.freeze({ "claude-code": "CLAUDE_PID" });
+export const HOST_SESSIONS_DIR_NAME = "hosts";
+export const HOST_SESSION_FILE_EXT = ".json";
 
 // Runtime
 export const NODE_MIN = "24.15.0"; // S-NODE
@@ -273,6 +307,10 @@ export const AGENT_FILE_EXT = ".md";
 export const SYNCED_PLUGINS_DIR_NAME = "synced"; // D-CC-POINTER-3 (#1342): <claude dir>/plugins/synced/<id>/<plugin>/agents
 export const HOST_PLUGINS_DIR_NAME = "plugins"; // ~/.claude/plugins/installed_plugins.json
 export const INSTALLED_PLUGINS_FILE = "installed_plugins.json";
+// #1519 D-1519-CC-MARKET-UNDO-1: `claude plugin marketplace add` keeps a marketplace in settings.json extraKnownMarketplaces
+// and in plugins/known_marketplaces.json (Claude Code 2.1.346); setup reads the user's context-mode one before it runs.
+export const CLAUDE_MARKETPLACES_KEY = "extraKnownMarketplaces";
+export const KNOWN_MARKETPLACES_FILE = "known_marketplaces.json";
 export const PLUGIN_AGENT_SEPARATOR = ":"; // plugin agent type "<plugin>:<agent>"
 export const PLUGIN_KEY_SEPARATOR = "@"; // installed_plugins.json key "<plugin>@<marketplace>"
 // D-DOC-D3-SCOPE-1: Claude Code 2.1.274 writes scope + projectPath per installed_plugins.json entry and counts an
@@ -341,6 +379,9 @@ export const DENY_RUN_HERE_LINE = "Run it here instead; the full output is index
 export const DENY_TOOL_LABEL = "Tool: ";
 export const DENY_INTENT_DEFAULT = "state what you need";
 export const DENY_EXEC_TOOL = "ctx_execute"; // curl/http/build alternative
+// D-1558-NO-CTX-TOOLS-1 (#1558): the tools a replace (ctx_search) and a redirect (ctx_execute) send the caller to. An
+// in-process host that did not take both gets neither: the output reaches it whole and the call runs.
+export const ROUTE_TOOLS = Object.freeze(["ctx_search", DENY_EXEC_TOOL] as const);
 // WebFetch alternative: index the URL, then search it. impl/08 B1: v2 names only (ctx_index absorbs the retired v1 fetch tool).
 export const DENY_WEBFETCH_TOOLS = Object.freeze(["ctx_index", "ctx_search"] as const);
 
@@ -368,10 +409,12 @@ export const HOOK_FAIL_TOOLS = Object.freeze({
   fetch: Object.freeze(["WebFetch", "web_fetch", "fetch", "read_url_content"]),
 });
 export function HOOK_FAIL_LINE(label: string, prefix: string): string { return `${DENY_PREFIX}the hook failed (${label}). Fix: run ${prefix}ctx_doctor.`; } // prefix: the host's own tool prefix (D-HL-NAMES-1)
+// D-1538-LITERAL-CALL-1 (#1538): each redirect shows one literal ctx_execute call that passes the schema as is, not the
+// signature form, which small models copied into the language field. Each text is no longer than before.
 export const HOOK_FAIL_REDIRECT = Object.freeze({
-  read: "Read the file in parts with offset and limit, or process it with ctx_execute(language, code); only what you print comes back.",
-  shell: "Run the command with ctx_execute(language, code) or ctx_batch instead; only the part that matches your intent comes back.",
-  grep: "Search with ctx_execute(language, code), or index the files with ctx_index and query them with ctx_search.",
+  read: 'Read it in parts with offset and limit, or call ctx_execute({language:"shell",code:"head -50 FILE"}); print only the answer.',
+  shell: 'Call ctx_execute({language:"shell",code:"ls"}) or ctx_batch instead; only the part that matches your intent comes back.',
+  grep: 'Call ctx_execute({language:"shell",code:"grep -rn x ."}), or ctx_index the files and query ctx_search.',
   fetch: "Index the URL with ctx_index and query it with ctx_search.",
 });
 export function D5_LAST_HOOK_ERROR(ts: string, stage: string, label: string): string { return `; last hook error ${ts} at ${stage} (${label}), stack in ${HOOK_ERROR_LOG_FILE}`; }
@@ -421,6 +464,8 @@ export const INLINE_HTTP_CALLS = Object.freeze(["requests.get(", "requests.post(
 export const SHELL_DUMP_COMMANDS = Object.freeze(["cat", "head", "tail", "sed", "less", "jq", "bat", "more"] as const);
 export const DUMP_COUNT_COMMANDS = Object.freeze(["head", "tail"] as const); // bound by a count flag
 export const DUMP_COUNT_FLAGS = Object.freeze(["-n", "-c", "--lines", "--bytes"] as const); // also "-n20", "--lines=20", "-20"
+// #1517 D-1517-BYTE-COUNT-1: a byte count bounds a dump only as an unsigned integer <= OUTPUT_CAP (as headBounded for a pipe sink).
+export const DUMP_BYTE_FLAGS = Object.freeze(["-c", "--bytes"] as const);
 export const SED_COMMAND = "sed";
 export const SED_QUIET_FLAGS = Object.freeze(["-n", "--quiet", "--silent"] as const); // "sed -n" only
 export const JQ_COMMAND = "jq"; // a dump only with the identity filter (D-M3-E4-7)
@@ -483,7 +528,7 @@ export const UNITS_ANCESTOR_FACTOR = 8; // D-UNITS-BOUND-1: ancestor copies per 
 // count, so a long prompt costs the same as a 64-word one (aron-intframe: prompt only 1 ms, 31/40 found).
 export const RECALL_QUERY_MAX_TERMS = 64;
 export const RECALL_UNIT_CANDIDATES = 64; // r3-ledger: line units read per recall query (one ranked FTS query)
-export const RECALL_RANK_MARGIN_MS = 1500; // D-1504-RECALL-ROOM-1: the unit ranking stops this long before HOOK_TIMEOUT_MS, counted from recall's start
+export const RECALL_RANK_MARGIN_MS = 1500; // D-1504-RECALL-ROOM-1: the unit ranking stops this long before HOOK_TIMEOUT_MS, counted from the hook run's start (D-1536-HOOK-RUN-1)
 export const RECALL_SEEN_META_PREFIX = "recall_seen:"; // meta key + session id: JSON seq list already injected
 export const RECALL_OPEN_TAG = "<context_mode_recall>";
 export const RECALL_CLOSE_TAG = "</context_mode_recall>";
@@ -577,7 +622,8 @@ export const STATS_WAYS = Object.freeze([
 ] as const);
 export const STATS_INDEX_TOOLS: readonly string[] = Object.freeze(["ctx_index", "ctx_search"]);
 // D-STATS-FIX-1 (11): the funnel link carries UTM; the repo line reads ISSUE_REPO_SLUG (one place for the org move).
-export const STATS_FOOTER_URL = "https://contextmode.ai/?utm_source=ctx_stats&utm_medium=stats&utm_content=footer";
+// D-OSS-GW-LINK-1: the link opens the plugin page (/engine), not the site root, and fits the 80-column report.
+export const STATS_FOOTER_URL = "https://contextmode.ai/engine?utm_source=ctx_stats&utm_medium=stats";
 
 // ctx_purge (impl/06 §6)
 export const PURGE_SCOPES = Object.freeze(["session", "source", "project"] as const);
@@ -663,8 +709,10 @@ export const D1_PRERELEASE_SEP = "-"; // 2.0.0-next.26: the text after "-" up to
 export const D1_DEFAULT_TAG = "latest"; // a version with no prerelease part
 export const GIT_LS_REMOTE = "ls-remote"; // git ls-remote --tags --refs <RELEASE_REPO_URL> v*
 // #1328 D-NODE-OLD-1: one text for cli, server (ctx_doctor D2), hook and setup; errors.ts NODE_TOO_OLD is the same line.
-export const D2_NODE_FIX = `nvm install ${NODE_MIN.split(".")[0]}, or install it from https://nodejs.org`;
-export function D2_NODE_DETAIL(version: string): string { return `Context Mode needs Node ${NODE_MIN} or newer; you have ${version}`; }
+// #1530 D-1530-NODE-FILE-1: the detail names the node file that runs; the fix names the steps that take effect (the server
+// and the hooks run on the node first on PATH, and a running server keeps its node until the agent starts it again).
+export const D2_NODE_FIX = `nvm install ${NODE_MIN.split(".")[0]}, or install it from https://nodejs.org; put it first on PATH, then restart the agent`;
+export function D2_NODE_DETAIL(version: string, file: string): string { return `Context Mode needs Node ${NODE_MIN} or newer; you have ${version} (${file})`; }
 export const D2_SQLITE_DETAIL = "node:sqlite failed to load";
 export const D2_SQLITE_FIX = "run ctx_doctor";
 export function D2_BUN_DETAIL(version: string): string { return `running under Bun ${version}`; }
@@ -869,6 +917,8 @@ export const KIRO_TRIGGER_FIELD = "trigger";
 export const KIRO_TOOL_MATCHERS: readonly (readonly [matcher: string, tag: string])[] = Object.freeze([["@mcp", "mcp"], ["shell", "shell"]] as const);
 export const KIRO_ACTION_FIELD = "action";
 export const HOOK_COMMAND_FIELD = "command";
+// D-1555-EXEC-FORM-1 (#1555): Claude Code exec form, "command" is the executable and "args" the argument vector (no shell).
+export const HOOK_ARGS_FIELD = "args";
 export const HOOK_GROUP_HOOKS_FIELD = "hooks"; // nested shape: {matcher, hooks:[{command, timeout}]}
 export const HOOK_COMMAND_SEP = " "; // hook command: node <dir>/hook.mjs --agent <id>
 export const SHELL_QUOTE = '"'; // claude-code quotes "${CLAUDE_PLUGIN_ROOT}/hook.mjs"
@@ -964,9 +1014,13 @@ export const UPGRADE_HOST_COMMAND: Readonly<Record<AgentId, string>> = Object.fr
   zcode: "npm i -g context-mode && context-mode setup --agents zcode",
   antigravity: "agy plugin uninstall context-mode && agy plugin install https://github.com/calvinxxw/context-mode-antigravity",
 });
+// D-RELEASE-COMMENT-CLI-1: the update of the context-mode CLI itself (setup, doctor and their issue reports run from it).
+export const CLI_UPDATE_COMMAND = "npm i -g context-mode";
 // D-1482-OC1-UPDATE-1 (#1482): OpenCode 1.19 (opencode-ai 1.19.6) updates a plugin with `plugin <module> --global --force`;
 // its `plugin update` installs the npm package `update`. The 1.19 loader calls `server`, so the entry knows the line.
 export const OPENCODE1_UPDATE_COMMAND = "opencode plugin context-mode --global --force";
+// D-1549-OC1-INSTALL-1 (#1549): OpenCode 1.19 installs a plugin with `plugin <module> --global`; it has no `plugin add`.
+export const OPENCODE1_INSTALL_COMMAND = "opencode plugin context-mode --global";
 // Old install forms, kept so uninstall and doctor still find and remove them (ADR-0011 Pi and OpenCode rows).
 export const PI_GIT_PACKAGE = "git:github.com/mksglu/context-mode@release"; // old Pi git entry (uninstall removes it)
 export const OPENCODE_GIT_SPEC = "git+https://github.com/mksglu/context-mode.git#release"; // old OpenCode git entry (uninstall removes it)

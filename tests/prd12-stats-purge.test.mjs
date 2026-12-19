@@ -376,7 +376,8 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
         [top("ctx_index", "216.8 KB", "300 B"), top("hook Bash", "156.3 KB", "421 B"), top("ctx_batch", "117.2 KB", "2.0 KB")].join("\n") + "\n\n"), rep);
       assert.ok(rep.includes("\n  Index and search     3 sources · 144 chunks · 297.9 KB · 1 ctx_search call\n"), rep);
       // D-STATS-FIX-1 (11): the funnel link carries UTM; the repo slug comes from ISSUE_REPO_SLUG.
-      assert.deepEqual(rep.split("\n").slice(-2), ["https://contextmode.ai/?utm_source=ctx_stats&utm_medium=stats&utm_content=footer", "github.com/" + ISSUE_REPO_SLUG]);
+      // D-OSS-GW-LINK-1: the link opens the plugin page (/engine), not the site root that sets up the Private AI Gateway.
+      assert.deepEqual(rep.split("\n").slice(-2), ["https://contextmode.ai/engine?utm_source=ctx_stats&utm_medium=stats", "github.com/" + ISSUE_REPO_SLUG]);
     }));
 
     test("[R8] stats/last-7-days: four cards with spark lines, then one stacked bar per UTC day by way of saving", () => withRoot(async (root) => {
@@ -528,13 +529,38 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
       const ctx = ctxFor(root);
       await addEvents(ctx, "s1", 3);
       await addEvents(ctx, "s2", 2);
-      await ctxIndex.handler({ content: "alpha beta", source: "note" }, ctx);
+      await ctxIndex.handler({ content: "alpha beta", source: "note" }, ctxFor(root, "s2")); // #1527: s2's source, so s1's purge keeps it
       const before = await counts(ctx);
       const out = await ctxPurge.handler({ session: "s1" }, ctx);
       assert.deepEqual([out.isError, out.text], [false, PURGE_SUMMARY(3, "session")]);
       const after = await counts(ctx);
       assert.equal(after.events, before.events - 3);
       assert.deepEqual([after.sources, after.chunks], [before.sources, before.chunks]);
+    }));
+
+    // #1527 (@MCPObservatory): "ctx_purge deletes it by session" (README, docs/tools.md). v1.0.169 purgeSession deleted the
+    // session's FTS5 chunks with its events (ADR-0017 R5: no v1 feature disappears), so a session purge also deletes the
+    // sources and chunks that session indexed, and keeps every other session's.
+    test("#1527 purge/session: deletes that session's indexed sources and chunks too, and keeps other sessions'", () => withRoot(async (root) => {
+      const s1 = ctxFor(root, "s1");
+      const s2 = ctxFor(root, "s2");
+      await addEvents(s1, "s1", 2);
+      await ctxIndex.handler({ content: "# one\nthe zebra-marker value is 42\n\n# two\nzebra-marker again", source: "mine" }, s1);
+      await ctxIndex.handler({ content: "the okapi-marker value is 7", source: "theirs" }, s2);
+      const db = await openDb(s1.project);
+      const own = Number(db.raw.prepare("SELECT COUNT(*) AS n FROM chunks WHERE session_id = 's1'").get().n);
+      closeDb(db);
+      assert.ok(own >= 1);
+      const before = await counts(s1);
+      const out = await ctxPurge.handler({ session: "s1" }, s1);
+      assert.deepEqual([out.isError, out.text], [false, PURGE_SUMMARY(2 + own + 1, "session")], "2 events, the chunks and 1 source");
+      assert.deepEqual(await counts(s1), { events: before.events - 2, sources: before.sources - 1, chunks: before.chunks - own });
+      for (const ctx of [s1, s2]) {
+        const gone = await ctxSearch.handler({ queries: ["zebra-marker"], scope: "project" }, ctx);
+        assert.equal(gone.text.includes("value is 42"), false, gone.text);
+      }
+      const kept = await ctxSearch.handler({ queries: ["okapi-marker"], scope: "project" }, s2);
+      assert.ok(kept.text.includes("the okapi-marker value is 7"), kept.text);
     }));
 
     test("[M4] purge/session-empty: a session with nothing journaled is not an error", () => withRoot(async (root) => {

@@ -9,6 +9,7 @@
 import "./e2e/_parity-net-shim.mjs";
 import { test, before, after, describe } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
+import { quietMs, spin } from "./_lib/timing.mjs";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, readFileSync, realpathSync, existsSync, unlinkSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -36,6 +37,7 @@ import { ctxPurge } from "../src/core/tools/purge.ts";
 import { buildReport, buildReportHead } from "../src/core/ops/report.ts";
 import http, { createServer } from "node:http";
 import https from "node:https";
+import { createServer as createTcpServer } from "node:net";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { safeFetch } from "../src/core/sandbox/fetch.ts";
@@ -673,13 +675,24 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         assert.deepEqual(units, [{ ord: 0, body: "a 1" }, { ord: 2, body: "b 2" }, { ord: 3, body: "c 3" }]);
       });
 
-      test("[r3] units/222KB: one pass stays linear (2000-line log under 50 ms)", () => {
+      test("[r3] units/222KB: one pass stays linear (2000-line log under 50 ms)", async () => {
         const text = Array.from({ length: 2000 }, (_, i) => `2026-10-04T03:03:${i} INFO svc=gateway req=${i.toString(16)} latency=${i}ms GET /v1/users 200 ` + "x".repeat(80)).join("\n");
-        const t0 = process.hrtime.bigint();
-        const units = buildUnits(text);
-        const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+        // D-CI-TIMING-QUIET-1: the lowest of 3 passes, so one runner burst does not decide the bound.
+        const { ms, value: units } = await quietMs(() => buildUnits(text));
         assert.equal(units.length, 2000);
         assert.ok(ms < 50, String(ms));
+      });
+
+      // The one CI red of the test above (Windows node 26: 74.7 ms; green Windows runs p50 3.6-5.2 ms, local 0.33 ms) was CPU
+      // preemption or GC on a loaded 4-core runner during its one pass. Seam: the time measure (tests/_lib/timing.mjs
+      // quietMs), with a pass of a known cost (1 ms) and a runner burst of 60 ms on one of the first 3 passes. A linear pass
+      // stays under 50 ms wherever the burst lands; a quadratic one (hundreds of ms on every pass) still fails.
+      test("[r3] units/222KB measure: a load burst on one pass does not decide the 50 ms bound", async () => {
+        for (let at = 0; at < 3; at++) {
+          let k = 0;
+          const { ms } = await quietMs(() => { spin(1 + (k++ === at ? 60 : 0)); });
+          assert.ok(ms < 50, `burst on pass ${at}: ${ms.toFixed(1)} ms`);
+        }
       });
 
       test("D-UNITS-BOUND-1: units stay linear when one long line parents many short ones", () => {
@@ -1424,6 +1437,27 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         }
       });
 
+      // #1554: SQLite length() counts code points, JS .length counts UTF-16 units; a word of letters outside the BMP
+      // (Deseret, Gothic, CJK Extension B) got a length window twice its size and one swapped letter cost 2 edits.
+      test("[search-L4] typo correction counts code points: a one-letter typo in a word outside the BMP finds the chunk (#1554)", async () => {
+        const { db, root, project } = await freshDb("1554".repeat(4));
+        try {
+          const cases = [
+            ["\u{10428}\u{10429}\u{1042A}\u{1042B}\u{1042C}\u{1042D}", "\u{10428}\u{10429}\u{1042A}\u{1042B}\u{1042C}\u{1042E}"], // Deseret
+            ["\u{10330}\u{10331}\u{10332}\u{10333}\u{10334}\u{10335}", "\u{10330}\u{10331}\u{10332}\u{10339}\u{10334}\u{10335}"], // Gothic
+            ["\u{20001}\u{20002}\u{20003}\u{20004}\u{20005}", "\u{20001}\u{20002}\u{20009}\u{20004}\u{20005}"], // CJK Extension B
+            ["\u0434\u0435\u043B\u044C\u0444\u0438\u043D", "\u0434\u0435\u043B\u044C\u0444\u043E\u043D"], // Cyrillic (BMP)
+          ];
+          const ids = cases.map(([word]) => ftsInsert(db, src({ sessionId: "s1", worktree: project.worktree }), [{ ord: 0, text: `alpha ${word} omega`, bytes: 64 }]));
+          cases.forEach(([word, typo], i) => {
+            assert.deepEqual(ftsQuery(db, typo, "session", project, "s1", 10, 0).map((h) => h.sourceId), [ids[i]], `${[...word].length}-letter word, typo ${typo}`);
+          });
+        } finally {
+          closeDb(db);
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
       test("ftsQuery and rankTexts treat a NUL character as a word break, never an FTS5 error (D-SEARCH-6)", async () => {
         const { db, root, project } = await freshDb("9a".repeat(8));
         try {
@@ -1597,6 +1631,64 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         const body = filler("lead", 30) + "\n\n" + target + "\n\n" + filler("tail", 30);
         const out = highlight(body, "postgress", C.SNIPPET_MAX_BYTES);
         assert.ok(out.includes(target), out.slice(0, 200));
+      });
+
+      // #1523: the store matches with porter + unicode61 remove_diacritics 2 (D-SEARCH-3, V24). The window
+      // must sit on the row word the tokenizer matched, as v1 did from FTS5 highlight() offsets.
+      const buildLog = (n) => Array.from({ length: n }, (_, i) => `[10:00:${String(i).padStart(2, "0")}] INFO step ${i} ok: compiled module m${i}.js in ${10 + i} ms`).join("\n");
+
+      test("[search-L5] a stem hit places the window on the stemmed row word (failing finds failed) (#1523)", () => {
+        const target = "[10:00:41] ERROR step 41 failed: module m41.js exited 1";
+        const body = buildLog(40) + "\n" + target;
+        assert.ok(bytes(body) > C.SNIPPET_MAX_BYTES);
+        const out = highlight(body, "failing", C.SNIPPET_MAX_BYTES);
+        assert.ok(out.includes(target), out.slice(0, 200));
+        assert.ok(bytes(out) <= C.SNIPPET_MAX_BYTES);
+        assert.ok(body.includes(out), "snippet is one contiguous slice of the stored text");
+      });
+
+      test("[search-L5] an accent-folded hit places the window on the accented row word, both ways (#1523)", () => {
+        const target = "[10:00:41] ERREUR étape 41: échec du déploiement";
+        const body = buildLog(40) + "\n" + target;
+        const out = highlight(body, "deploiement", C.SNIPPET_MAX_BYTES);
+        assert.ok(out.includes(target), out.slice(0, 200));
+        assert.ok(bytes(out) <= C.SNIPPET_MAX_BYTES);
+        const plain = "[10:00:41] ERREUR etape 41: echec du deploiement";
+        const out2 = highlight(buildLog(40) + "\n" + plain, "déploiement", C.SNIPPET_MAX_BYTES);
+        assert.ok(out2.includes(plain), out2.slice(0, 200));
+      });
+
+      test("[search-L5] one query word as typed and one by stem: the line with both wins (#1523)", () => {
+        const target = "[10:00:41] ERROR build step 41 failed: module m41.js exited 1";
+        const body = "build ok\n" + buildLog(40) + "\n" + target;
+        const out = highlight(body, "build failing", C.SNIPPET_MAX_BYTES);
+        assert.ok(out.includes(target), out.slice(0, 200));
+        assert.ok(bytes(out) <= C.SNIPPET_MAX_BYTES);
+      });
+
+      test("[search-L5] ftsQuery: a stem or accent hit returns the matched line in its snippet (#1523)", async () => {
+        const root = mkdtempSync(join(tmpdir(), "cm-snip-stem-"));
+        const projectKey = "d".repeat(16);
+        const project = { projectKey, projectDir: join(root, "projects", projectKey), dbPath: join(root, "projects", projectKey, "context.db"),
+          worktree: root, containmentRoot: root, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR" };
+        const db = await openDb(project);
+        try {
+          const stem = "[10:00:41] ERROR step 41 failed: module m41.js exited 1";
+          const accent = "[10:00:42] ERREUR étape 42: échec du déploiement";
+          const text = buildLog(25) + "\n" + stem + "\n" + buildLog(25) + "\n" + accent;
+          assert.ok(bytes(text) <= C.MAX_CHUNK_BYTES, String(bytes(text)));
+          ftsInsert(db, { projectKey: project.projectKey, sessionId: "s1", worktree: root, agent: "claude-code", kind: "content", label: "build.log", bytes: 0, chunkCount: 1, createdAt: Date.now() },
+            [{ ord: 0, text, bytes: bytes(text) }]);
+          for (const [q, want] of [["failing", stem], ["deploiement", accent]]) {
+            const hits = ftsQuery(db, q, "project", project, "s1", 10, 0);
+            assert.equal(hits.length, 1, q);
+            assert.ok(hits[0].snippet.includes(want), `${q}: ${hits[0].snippet.slice(0, 200)}`);
+            assert.ok(bytes(hits[0].snippet) <= C.SNIPPET_MAX_BYTES, q);
+          }
+        } finally {
+          closeDb(db);
+          rmSync(root, { recursive: true, force: true });
+        }
       });
     });
 
@@ -1889,13 +1981,6 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
 
 
 
-      function ctxFor(root) {
-        return {
-          project: { projectKey: "1".repeat(16), projectDir: join(root, "projects", "1".repeat(16)), dbPath: join(root, "projects", "1".repeat(16), "context.db"), worktree: root, containmentRoot: root, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR" },
-          sessionId: "s1", turn: 1, signal: new AbortController().signal,
-        };
-      }
-
       test("ctx_search is readOnly:true", () => {
         assert.equal(ctxSearch.name, "ctx_search");
         assert.equal(ctxSearch.readOnly, true);
@@ -2072,21 +2157,6 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         return { ...base, project: { ...base.project, worktree, containmentRoot: root }, sessionId };
       }
 
-      // One sources row + one chunk per item, written straight into the project's one context.db.
-      async function seed(ctx, items) {
-        const db = await openDb(ctx.project);
-        try {
-          for (const it of items) {
-            ftsInsert(db, {
-              projectKey: ctx.project.projectKey, sessionId: it.sessionId, worktree: it.worktree, agent: "claude-code",
-              kind: "content", label: it.label, bytes: 0, chunkCount: 1, createdAt: it.createdAt ?? Date.now(),
-            }, [{ ord: 0, text: it.text, bytes: Buffer.byteLength(it.text, "utf8") }]);
-          }
-        } finally {
-          closeDb(db);
-        }
-      }
-
       function hitLabels(text) {
         const out = [];
         for (const line of text.split("\n")) {
@@ -2168,31 +2238,6 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
           const out = await ctxSearch.handler({ queries: ["alpha", "beta", "alpha"] }, ctx);
           assert.equal(out.isError, false);
           assert.deepEqual(hitLabels(out.text), ["both"]);
-        } finally {
-          rmSync(root, { recursive: true, force: true });
-        }
-      });
-
-      test("[M2] GP5/fts-highlight-bytecap", async () => {
-        const root = mkdtempSync(join(tmpdir(), "cm-r6d-"));
-        try {
-          const ctx = ctxFor(root);
-          const row = ("needle <b>&</b> 😀 " + "x".repeat(80) + " ").repeat(52000);
-          assert.ok(Buffer.byteLength(row, "utf8") >= 5 * 1024 * 1024);
-          await seed(ctx, [{ sessionId: "s1", worktree: root, label: "big", text: row }]);
-          const t0 = performance.now();
-          const out = await ctxSearch.handler({ queries: ["needle"] }, ctx);
-          const ms = performance.now() - t0;
-          assert.ok(ms < 1000, "ctx_search took " + ms + " ms");
-          assert.equal(out.isError, false);
-          assert.ok(Buffer.byteLength(out.text, "utf8") <= C.OUTPUT_CAP);
-          const line = out.text.split("\n").find((l) => l.startsWith("big #0: "));
-          const snippet = line.slice("big #0: ".length);
-          assert.ok(Buffer.byteLength(snippet, "utf8") <= C.SNIPPET_MAX_BYTES);
-          assert.ok(snippet.includes("needle <b>&</b> 😀"), "D-SEARCH-7: stored text, no entity encoding");
-          assert.ok(row.includes(snippet), "one contiguous slice of the stored row");
-          assert.ok(snippet.isWellFormed());
-          assert.equal(snippet, highlight(row, "needle", C.SNIPPET_MAX_BYTES));
         } finally {
           rmSync(root, { recursive: true, force: true });
         }
@@ -3378,6 +3423,77 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
   });
 });
 
+// ctx_search helpers of stage 1, shared with the timed block below.
+function ctxFor(root) {
+  return {
+    project: { projectKey: "1".repeat(16), projectDir: join(root, "projects", "1".repeat(16)), dbPath: join(root, "projects", "1".repeat(16), "context.db"), worktree: root, containmentRoot: root, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR" },
+    sessionId: "s1", turn: 1, signal: new AbortController().signal,
+  };
+}
+
+// One sources row + one chunk per item, written straight into the project's one context.db.
+async function seed(ctx, items) {
+  const db = await openDb(ctx.project);
+  try {
+    for (const it of items) {
+      ftsInsert(db, {
+        projectKey: ctx.project.projectKey, sessionId: it.sessionId, worktree: it.worktree, agent: "claude-code",
+        kind: "content", label: it.label, bytes: 0, chunkCount: 1, createdAt: it.createdAt ?? Date.now(),
+      }, [{ ord: 0, text: it.text, bytes: Buffer.byteLength(it.text, "utf8") }]);
+    }
+  } finally {
+    closeDb(db);
+  }
+}
+
+// D-CI-TIMING-SERIAL-1: timed ctx_search calls run here, after stage 1 and alone. With CONC=true the stage 1 blocks run their
+// sync work inside the awaits of a ctx_search call, and the call's timer counts that work: the fts-highlight-bytecap call took
+// 260-550 ms there and 32-43 ms alone (local, macOS), and 1016.7, 1011.7 and 1699.4 ms on macOS CI against 1000. win32 runs
+// stage 1 in order (CONC=1) and was never red.
+describe("PRD-v2 section 8 / ctx_search timed calls (serial)", () => {
+  test("[M2] GP5/fts-highlight-bytecap", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-r6d-"));
+    try {
+      const ctx = ctxFor(root);
+      const row = ("needle <b>&</b> 😀 " + "x".repeat(80) + " ").repeat(52000);
+      assert.ok(Buffer.byteLength(row, "utf8") >= 5 * 1024 * 1024);
+      await seed(ctx, [{ sessionId: "s1", worktree: root, label: "big", text: row }]);
+      // The lowest of 3 calls on the same store (a GC pass on the 5 MB row lands on one call); the asserts read the first reply.
+      const { ms, value: out } = await quietMs(() => ctxSearch.handler({ queries: ["needle"] }, ctx));
+      assert.ok(ms < 1000, "ctx_search took " + ms + " ms");
+      assert.equal(out.isError, false);
+      assert.ok(Buffer.byteLength(out.text, "utf8") <= C.OUTPUT_CAP);
+      const line = out.text.split("\n").find((l) => l.startsWith("big #0: "));
+      const snippet = line.slice("big #0: ".length);
+      assert.ok(Buffer.byteLength(snippet, "utf8") <= C.SNIPPET_MAX_BYTES);
+      assert.ok(snippet.includes("needle <b>&</b> 😀"), "D-SEARCH-7: stored text, no entity encoding");
+      assert.ok(row.includes(snippet), "one contiguous slice of the stored row");
+      assert.ok(snippet.isWellFormed());
+      assert.equal(snippet, highlight(row, "needle", C.SNIPPET_MAX_BYTES));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // The 3 CI reds of the test above (macOS node 26: 1016.7, 1011.7 and 1699.4 ms; ctx_search on this row 22.7-23.4 ms
+  // on 4 builds) were sibling blocks of this file: with CONC=true their sync work ran inside the awaits of
+  // ctxSearch.handler (openDb, the journal write), and the timer counted it. Windows (CONC=1) was never red. The test now
+  // runs in this serial block; for a burst that is left (GC, the runner), seam: the time measure (tests/_lib/timing.mjs
+  // quietMs), with an async call of a known cost (2 ms after one await) and a burst of 60 ms inside the await of one of
+  // the first 3 calls, against a 50 ms bound (the same shape as 1000 ms against 1.7 s).
+  test("[M2] GP5/fts-highlight-bytecap measure: sibling work inside one call's await does not decide the bound", async () => {
+    for (let at = 0; at < 3; at++) {
+      let k = 0;
+      const { ms } = await quietMs(async () => {
+        const i = k++;
+        await new Promise((r) => setImmediate(r));
+        spin(2 + (i === at ? 60 : 0));
+      });
+      assert.ok(ms < 50, `sibling burst in call ${at}: ${ms.toFixed(1)} ms`);
+    }
+  });
+});
+
 // #1403 (D-1403-PROXY-NOT-TARGET-1) seams for stage 2. withDns maps names to addresses for one call, so a test can give
 // gateway.docker.internal or an internal name a private address with no real DNS. recordingProxy is a local proxy that
 // logs every request and CONNECT it gets: a forward request answers 200 "proxied", a CONNECT answers 403.
@@ -3833,6 +3949,49 @@ describe("PRD-v2 section 8 / safeFetch", () => {
         assert.ok(!err.message.includes("127.0.0.1"), err.message);
         return true;
       }));
+  });
+
+  // #1518: NO_PROXY=* and NO_PROXY=example.com:443 still sent the request to the proxy; so did a CIDR entry for an IP
+  // literal. The common NO_PROXY forms (curl, Node's own env proxy): "*" matches every host, "host:port" matches that
+  // host on that port only, a "*." or "." prefix matches the subdomains, an a.b.c.d/n entry matches an IP literal in
+  // that range. The target's SSRF check runs on the direct path as on every hop (D-1403-PROXY-NOT-TARGET-1).
+  test("[#1518] NO_PROXY *, host:port, *.suffix and CIDR skip the proxy; a host:port entry for another port does not", async () => {
+    const direct = createServer((req, res) => { res.writeHead(200, { "content-type": "text/plain" }); res.end("direct"); });
+    await new Promise((r) => direct.listen(0, "127.0.0.1", r));
+    const port = direct.address().port;
+    const p = await recordingProxy();
+    try {
+      const page = `http://docs.parity.test:${port}/page`;
+      const literal = `http://203.0.113.7:${port}/page`; // _parity-net-shim: 203.0.113.7 (TEST-NET-3) connects to 127.0.0.1
+      for (const [no, url] of [["*", page], [` *, other.example`, page], [`docs.parity.test:${port}`, page], ["*.parity.test", page], ["203.0.113.0/24", literal]]) {
+        const out = await withEnv({ HTTP_PROXY: `http://127.0.0.1:${p.port}`, NO_PROXY: no }, () => safeFetch(url, AbortSignal.timeout(5000)));
+        assert.equal(out.body.toString("utf8"), "direct", `NO_PROXY=${no} ${url}`);
+      }
+      assert.deepEqual(p.seen, [], "no request reached the proxy");
+      const out = await withEnv({ HTTP_PROXY: `http://127.0.0.1:${p.port}`, NO_PROXY: "docs.parity.test:1" }, () => safeFetch(page, AbortSignal.timeout(5000)));
+      assert.equal(out.body.toString("utf8"), "proxied");
+      assert.deepEqual(p.seen, [{ method: "GET", url: page }]);
+    } finally {
+      await p.close();
+      direct.closeAllConnections();
+      await new Promise((r) => direct.close(r));
+    }
+  });
+
+  // #1518: HTTPS_PROXY=https://proxy:8443 failed at once with FETCH_FAILED ERR_INVALID_PROTOCOL. An https:// proxy URL
+  // means TLS to the proxy: the first bytes on the proxy socket are a TLS handshake record (content type 0x16).
+  test("[#1518] an https:// proxy URL opens TLS to the proxy, never ERR_INVALID_PROTOCOL", async () => {
+    let first;
+    const tlsProxy = createTcpServer((sock) => sock.once("data", (b) => { first ??= b[0]; sock.destroy(); }));
+    await new Promise((r) => tlsProxy.listen(0, "127.0.0.1", r));
+    try {
+      await withEnv({ HTTPS_PROXY: `https://127.0.0.1:${tlsProxy.address().port}` }, () =>
+        assert.rejects(safeFetch("https://docs.parity.test/page", AbortSignal.timeout(5000)), (err) => {
+          assert.ok(!err.message.includes("ERR_INVALID_PROTOCOL"), err.message);
+          return true;
+        }));
+      assert.equal(first, 0x16, "the proxy got a TLS handshake record");
+    } finally { await new Promise((r) => tlsProxy.close(r)); }
   });
 
   test("SSRF covers private, IPv6 and IPv4-mapped targets", async () => {

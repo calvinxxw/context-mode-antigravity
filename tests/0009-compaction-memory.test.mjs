@@ -26,6 +26,7 @@ import { ftsInsert, insertUnits, queryUnits } from "../src/core/store/fts.ts";
 import { indexText } from "../src/core/index/text.ts";
 import { createHash } from "node:crypto";
 import { getAdapter } from "../src/adapters/table.ts";
+import { pairMs, spin } from "./_lib/timing.mjs";
 
 describe("ADR-0009 section 1: journal, ported v1 session-journal cases", { concurrency: CONC }, () => {
   // [W1-session-journal] Ported from tests/session/{extract-git-commit,parse-git-invocation}.test.ts.
@@ -1130,13 +1131,13 @@ describe("ADR-0009 section 7: memory recall", { concurrency: CONC }, () => {
       const alone = median(() => queryUnits(db, "mine", ASK, 64));
       for (let k = 0; k < 40; k++) store("other" + k, "Bash:cat other" + k + ".log#toolu_o" + k, 1000);
       const after = queryUnits(db, "mine", ASK, 64);
-      const withOthers = median(() => queryUnits(db, "mine", ASK, 64));
       const noUnits = median(() => queryUnits(db, "nobody", ASK, 64));
       // The store-wide form (2.2.2): MATCH over every session's units, then the session filter on each match.
       const match = ASK.split(" ").filter((w) => !["did", "the", "on"].includes(w)).map((w) => '"' + w + '"*').join(" OR "); // ASK minus its stopwords
       const storeWideSql = "SELECT u.source_id AS sourceId, u.ord AS ord, -bm25(line_units) AS score FROM line_units u JOIN sources s ON s.id = u.source_id " +
         "WHERE line_units MATCH ? AND u.session_id = ? ORDER BY bm25(line_units) LIMIT 64";
-      const storeWide = median(() => db.raw.prepare(storeWideSql).all(match, "mine"));
+      // D-CI-TIMING-PAIR-1: the two forms alternate and each gives its lowest call, so a runner burst lands on both.
+      const { a: withOthers, b: storeWide } = pairMs(() => queryUnits(db, "mine", ASK, 64), () => db.raw.prepare(storeWideSql).all(match, "mine"), 15);
       // Recall quality holds: the asked-for line is first, the result is full, holds only this session's units, and is
       // the store-wide result row for row (bm25 keeps its whole-table statistics).
       assert.equal(after[0].body, PLANTED);
@@ -1156,6 +1157,22 @@ describe("ADR-0009 section 7: memory recall", { concurrency: CONC }, () => {
       closeDb(db);
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  // The two CI reds of the test above (ubuntu node 26: 82.07 / 47.79 ms = 1.72, and 25.18 / 35.73 ms = 0.705; CI ratio
+  // 0.52-0.58, local 0.29-0.31) were load bursts on the withOthers calls alone: the two series of 15 ran one after the
+  // other. Seam: the ratio measure (tests/_lib/timing.mjs pairMs), with calls of a known cost (this session 1 ms,
+  // store-wide 2 ms: ratio 0.5, the CI ratio) and a runner burst of 8 ms on 8 calls in a row, at every place in the run.
+  // A session-scoped query keeps its ratio under 0.7 wherever the burst lands; a store-wide scan (1.0) still fails.
+  test("#1401 recall/session-scoped-units measure: a load burst on 8 calls in a row does not decide the this-session/store-wide ratio", () => {
+    const red = [];
+    for (let from = 0; from <= 22; from += 4) {
+      let k = 0;
+      const call = (ms) => () => { const i = k++; spin(ms + (i >= from && i < from + 8 ? 8 : 0)); };
+      const { a: withOthers, b: storeWide } = pairMs(call(1), call(2), 15);
+      if (!(withOthers < storeWide * 0.7)) red.push(`burst on calls ${from}-${from + 7}: this session ${withOthers.toFixed(2)} ms, store-wide ${storeWide.toFixed(2)} ms`);
+    }
+    assert.deepEqual(red, []);
   });
 
   // #1455 (@Lcstyle): a long session on a large store (700k-940k units of one session) waited 4-15 s per prompt for the
@@ -1293,13 +1310,22 @@ describe("ADR-0009 section 7: memory recall", { concurrency: CONC }, () => {
       const want = queryUnits(db, "long", ASK, 64);
       assert.equal(want.length, 64);
       assert.equal(want[0].body, PLANTED);
-      const full = median(() => queryUnits(db, "long", ASK, 64));
+      // The deadline below is a tenth of this estimate; the ratio check measures the full ranking again, next to the bounded one.
+      const estimate = median(() => queryUnits(db, "long", ASK, 64));
       // Golden: a deadline that is not reached changes nothing.
       assert.deepEqual(queryUnits(db, "long", ASK, 64, ALL, { deadline: performance.now() + 60_000 }), want);
       assert.deepEqual(queryUnits(db, "long", ASK, 64, ALL, { room: RECALL_BUDGET_BYTES, deadline: performance.now() + 60_000 }), want);
       // A deadline a tenth of the way into the ranking: no units, and the call returns well before a full ranking would.
       const got = [];
-      const bounded = median(() => { got.push(queryUnits(db, "long", ASK, 64, ALL, { deadline: performance.now() + full / 10 })); });
+      // D-CI-TIMING-PAIR-1: the two rankings alternate and each gives its lowest call, so a runner burst lands on both.
+      // D-1504-DEADLINE-PAIR-1: each bounded call takes its deadline from the full ranking just before it, so the
+      // deadline and the ratio come from the same runner window (a burst over the estimate moved only the deadline).
+      let last = estimate;
+      const { a: full, b: bounded } = pairMs(() => {
+        const t = performance.now();
+        queryUnits(db, "long", ASK, 64);
+        last = performance.now() - t;
+      }, () => { got.push(queryUnits(db, "long", ASK, 64, ALL, { deadline: performance.now() + last / 10 })); }, 5);
       assert.ok(got.every((g) => Array.isArray(g) && g.length === 0), "a ranking past its deadline gave units: " + got.map((g) => g.length).join(","));
       assert.ok(bounded < full / 2, `bounded ${bounded.toFixed(1)} ms, full ranking ${full.toFixed(1)} ms`);
       assert.deepEqual(queryUnits(db, "long", ASK, 64, ALL, { deadline: performance.now() - 1 }), []);
@@ -1309,6 +1335,60 @@ describe("ADR-0009 section 7: memory recall", { concurrency: CONC }, () => {
       closeDb(db);
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  // The one CI red of the test above (macOS node 24: bounded 234.9 ms, full ranking 118.4 ms; local ratio 0.18-0.22) was a
+  // load burst on the bounded calls alone: the two series ran one after the other, so a burst over a few calls in a row
+  // moved one median and not the other. Seam: the ratio measure (tests/_lib/timing.mjs pairMs), with calls of a known
+  // cost (full 6 ms, bounded 1.5 ms: ratio 0.25, the local ratio) and a runner burst of 30 ms on 4 calls in a row, at
+  // every place in the run. A correct ranking keeps its ratio under 1/2 wherever the burst lands.
+  test("#1504 recall/rank-deadline measure: a load burst on 4 calls in a row does not decide the bounded/full ratio", () => {
+    const red = [];
+    for (let from = 0; from <= 6; from += 2) {
+      let k = 0;
+      const call = (ms) => () => { const i = k++; spin(ms + (i >= from && i < from + 4 ? 30 : 0)); };
+      const { a: full, b: bounded } = pairMs(call(6), call(1.5), 5);
+      if (!(bounded < full / 2)) red.push(`burst on calls ${from}-${from + 3}: bounded ${bounded.toFixed(1)} ms, full ranking ${full.toFixed(1)} ms`);
+    }
+    assert.deepEqual(red, []);
+  });
+
+  // #1544: the hook ranks up to RECALL_MAX_ROWS rows on every prompt of a compacted session. A row too large for the
+  // recall block never goes out (large outputs come back as line units), yet the whole body went to BM25: 2 outputs of
+  // 16 MB cost ~455 ms per prompt, and words deep in such a body changed which other rows went out. Such a row is ranked
+  // on the part the recall block could hold, so the cost follows RECALL_BUDGET_BYTES, not the body size. A row that fits
+  // is ranked whole, as before (GOLDEN_1505 below holds rows of 2-5 KB).
+  const ASK_1544 = "why did the zebraquux migration fail with ETIMEDOUT";
+  const ERR_1544 = row({ seq: 2, kind: "toolerr", tool: "Bash", key: "npm run migrate", ok: 0, exit_code: 1,
+    body: "Exit code 1\nzebraquux migration failed: connect ETIMEDOUT 10.0.0.7:5432" });
+  const HEAD_1544 = "Exit code 0\n" + "lexer parser token stream ".repeat(Math.ceil(16 * RECALL_BUDGET_BYTES / 26));
+  const big1544 = (seq, tail) => row({ seq, kind: "cmd", tool: "Bash", key: "npm run build " + seq, body: HEAD_1544 + tail });
+
+  test("#1544 recall/rank-bound: words past what the recall block can hold of a large row do not change the block", () => {
+    // Same token count in both tails, so only the words differ: the asked words, or other words.
+    const asked = "zebraquux migration ETIMEDOUT failed ".repeat(400);
+    const other = "router config schema index ".repeat(400);
+    const bigs = (tail) => [3, 4, 5, 6, 7, 8, 9, 10].map((seq) => big1544(seq, tail));
+    const withAsked = pickRecall([...filler(), ERR_1544, ...bigs(asked)], ASK_1544, new Set());
+    const withOther = pickRecall([...filler(), ERR_1544, ...bigs(other)], ASK_1544, new Set());
+    const want = [RECALL_OPEN_TAG, recallLine(ERR_1544), RECALL_CLOSE_TAG].join("\n");
+    assert.deepEqual({ seqs: withOther.seqs, text: withOther.text }, { seqs: [2], text: want });
+    assert.deepEqual({ seqs: withAsked.seqs, text: withAsked.text }, { seqs: [2], text: want }, "the asked words deep in rows 3-10 changed the block");
+  });
+
+  test("#1544 recall/rank-cost: rows of 16 MB rank in about the time of rows of 64 KB, with the same block", () => {
+    // 300 rows of a long session, the failing row, and 2 outputs too large for the recall block.
+    const rows = [];
+    for (let k = 0; k < 25; k++) rows.push(...filler().map((r) => ({ ...r, seq: 1000 + 100 * k + r.seq })));
+    const store = (bytes) => [...rows, ERR_1544,
+      ...[3, 4].map((seq) => row({ seq, kind: "cmd", tool: "Bash", key: "npm run build " + seq,
+        body: "Exit code 0\n" + "router config schema index ".repeat(Math.ceil(bytes / 27)) }))];
+    const huge = store(16 * 1024 * 1024);
+    const small = store(64 * 1024);
+    assert.equal(pickRecall(huge, ASK_1544, new Set()).text, pickRecall(small, ASK_1544, new Set()).text);
+    assert.deepEqual(pickRecall(huge, ASK_1544, new Set()).seqs, [2]);
+    const { a: hugeMs, b: smallMs } = pairMs(() => pickRecall(huge, ASK_1544, new Set()), () => pickRecall(small, ASK_1544, new Set()), 5);
+    assert.ok(hugeMs < smallMs * 2, `2 x 16 MB rows ${hugeMs.toFixed(1)} ms, 2 x 64 KB rows ${smallMs.toFixed(1)} ms`);
   });
 });
 

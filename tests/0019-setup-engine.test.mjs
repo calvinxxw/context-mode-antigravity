@@ -266,7 +266,7 @@ rl.on("line", (l) => {
     const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"], runId: "r1", nodeVersion: "v23.9.0" });
     assert.equal(res.exitCode, 1);
     assert.deepEqual(res.agents, []);
-    assert.equal(res.error, "Context Mode needs Node 24.15.0 or newer; you have v23.9.0. Fix: nvm install 24, or install it from https://nodejs.org.");
+    assert.equal(res.error, `Context Mode needs Node 24.15.0 or newer; you have v23.9.0 (${process.execPath}). Fix: nvm install 24, or install it from https://nodejs.org; put it first on PATH, then restart the agent.`);
     assert.equal(readFileSync(codexToml, "utf8"), CODEX_V1);
     assert.equal(existsSync(path.join(s.home, ".context-mode")), false, "no backup, no lock");
   });
@@ -281,7 +281,7 @@ rl.on("line", (l) => {
     const res = await runSetup({ home: s.home, pkgDir, env, agents: ["codex"], runId: "r1" });
     const codex = res.agents.find((a) => a.id === "codex");
     assert.equal(codex.status, "FAIL", JSON.stringify(res, null, 2));
-    assert.ok(codex.reason.includes("mcp: Node too old: Context Mode needs Node 24.15.0 or newer; you have v23.9.0. Fix: nvm install 24"), codex.reason);
+    assert.ok(codex.reason.includes(`mcp: Node too old: Context Mode needs Node 24.15.0 or newer; you have v23.9.0 (${NODE}). Fix: nvm install 24, or install it from https://nodejs.org; put it first on PATH, then restart the agent`), codex.reason);
     assert.ok(!codex.reason.includes("tools/list returned"), codex.reason);
   });
 
@@ -337,6 +337,47 @@ rl.on("line", (l) => {
     const rm = runRemove({ home: s.home, env: s.env });
     assert.equal(rm.exitCode, 0, JSON.stringify(rm));
     assert.equal(readFileSync(codexToml, "utf8"), `model = "o3"\napproval_policy = "never"\n`);
+  });
+
+  // D-R144-GW-KEEP-1 (r144 safety lane): the Private AI Gateway CLI keeps credentials.json, setup-state.json, install-id
+  // and <file>.cm-setup-bak-<ts> in ~/.context-mode, and writes env.ANTHROPIC_BASE_URL, env.ANTHROPIC_CUSTOM_HEADERS,
+  // env.ENABLE_TOOL_SEARCH and idleCompaction into ~/.claude/settings.json. A setup that dropped a v1 hook from that file
+  // wrote the whole file and kept no key record, so --remove wrote the pre-setup backup back and lost the Gateway keys.
+  // ADR-0019: --remove undoes only setup's own change (the hooks key) and keeps every key and file someone added later.
+  test("[D-R144-GW-KEEP-1] setup --remove after the Gateway wrote its keys to ~/.claude/settings.json keeps them, and keeps the Gateway files in ~/.context-mode", { skip: process.platform === "win32" && "fake agent binaries are sh scripts" }, async (t) => {
+    const s = sandbox(t);
+    const state = path.join(s.root, "claude.state");
+    fakeClaude(s.root, s.bin, `case "$1 $2" in
+  "plugin list") if [ -f "${state}" ]; then echo "context-mode@context-mode 2.0.0"; fi ;;
+  "plugin install") touch "${state}" ;;
+esac
+exit 0`);
+    const v1Hooks = { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "context-mode hook claude-code pretooluse" }] }] };
+    const settings = put(path.join(s.home, ".claude", "settings.json"), JSON.stringify({ model: "opus", hooks: v1Hooks }, null, 2) + "\n");
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["claude-code"], runId: "r1" });
+    assert.equal(res.exitCode, 0, JSON.stringify(res.agents, null, 2));
+    assert.equal(JSON.stringify(JSON.parse(readFileSync(settings, "utf8")).hooks).includes("context-mode hook"), false, "setup dropped the v1 hook");
+    // Then the Gateway CLI connects: its files in ~/.context-mode and its keys in ~/.claude/settings.json.
+    const gwEnv = { ANTHROPIC_BASE_URL: "https://gateway.example.test", ANTHROPIC_CUSTOM_HEADERS: "x-cm-device-key: FAKE_TEST_ONLY", ENABLE_TOOL_SEARCH: "true" };
+    const cm = path.join(s.home, ".context-mode");
+    const gwFiles = {
+      [path.join(cm, "credentials.json")]: JSON.stringify({ gateway: "https://gateway.example.test", deviceKey: "FAKE_TEST_ONLY" }) + "\n",
+      [path.join(cm, "setup-state.json")]: JSON.stringify({ version: 1, claude: { [settings]: { idleCompaction: { had: false } } } }) + "\n",
+      [path.join(cm, "install-id")]: "0f1e2d3c-test\n",
+      [path.join(cm, "credentials.json.cm-setup-bak-20261217T230000Z")]: "{}\n",
+      [`${settings}.cm-setup-bak-20261217T230000Z`]: readFileSync(settings, "utf8"),
+    };
+    for (const [f, text] of Object.entries(gwFiles)) put(f, text);
+    const set = JSON.parse(readFileSync(settings, "utf8"));
+    writeFileSync(settings, JSON.stringify({ ...set, env: gwEnv, idleCompaction: false }, null, 2) + "\n");
+    const rm = runRemove({ home: s.home, env: s.env });
+    assert.equal(rm.exitCode, 0, JSON.stringify(rm));
+    const after = JSON.parse(readFileSync(settings, "utf8"));
+    assert.deepEqual(after.env, gwEnv, "the Gateway env keys stay");
+    assert.equal(after.idleCompaction, false, "the Gateway idleCompaction key stays");
+    assert.equal(after.model, "opus", "a key from before setup stays");
+    assert.deepEqual(after.hooks, v1Hooks, "--remove undoes setup's own change to hooks");
+    for (const [f, text] of Object.entries(gwFiles)) assert.equal(readFileSync(f, "utf8"), text, `${f} is byte-equal`);
   });
 
   test("setup: host files with a BOM and CRLF (PowerShell 5 UTF8) parse, are edited, and keep their layout; the backup holds the original bytes (CC-WIN-3)", async (t) => {
@@ -1258,6 +1299,105 @@ exit 0`);
     assert.equal(gone.status, "FAIL", JSON.stringify(gone, null, 2));
   });
 
+  // #1519 (real Claude Code 2.1.346, temp HOME, 2.2.20 and main): a setup that rolled back left the context-mode
+  // marketplace behind: settings.json kept extraKnownMarketplaces.context-mode and known_marketplaces.json kept it.
+  // `claude plugin marketplace add <dir>` writes both; over a context-mode marketplace with another source it points it at
+  // the new one ("To undo, add the previous source again"); `claude plugin marketplace remove context-mode` clears both.
+  // ADR-0019 s3 step 7: a failed agent is rolled back, with the host's own commands (D-1476-PI-UNDO-1). Each install
+  // command gets its own undo, so a rollback after `marketplace add` puts the marketplace back as the user had it.
+  const CC_KNOWN_1519 = (s) => path.join(s.home, ".claude", "plugins", "known_marketplaces.json");
+  /** Claude Code's plugin and marketplace commands as 2.1.346 keeps them on disk; `install` exits 1 when `failInstall`. */
+  function fakeClaude1519(s, log, failInstall) {
+    const st = CC_SETTINGS_1508(s);
+    const ip = CC_PLUGINS_1508(s);
+    const js = path.join(s.root, "claude1519.mjs");
+    writeFileSync(js, `import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+const a = process.argv.slice(2);
+appendFileSync(${JSON.stringify(log)}, a.join(" ") + "\\n");
+const read = (f, d) => { try { return JSON.parse(readFileSync(f, "utf8")); } catch { return d; } };
+const put = (f, v) => { mkdirSync(path.dirname(f), { recursive: true }); writeFileSync(f, JSON.stringify(v, null, 2)); };
+const st = ${JSON.stringify(st)}, ip = ${JSON.stringify(ip)}, km = ${JSON.stringify(CC_KNOWN_1519(s))};
+const cmd = a.slice(0, 3).join(" ");
+if (a[0] === "plugin" && a[1] === "list") {
+  if (existsSync(ip) && JSON.stringify(read(ip, {})).includes("context-mode@context-mode")) console.log(["Installed plugins:", "", "  ❯ context-mode@context-mode", "    Version: 2.0.0", "    Scope: user", "    Status: ✔ enabled"].join("\\n"));
+} else if (cmd === "plugin marketplace add") {
+  const s = read(st, {}); const k = read(km, {});
+  s.extraKnownMarketplaces = { ...(s.extraKnownMarketplaces ?? {}), "context-mode": { source: { source: "directory", path: a[3] } } };
+  k["context-mode"] = { source: { source: "directory", path: a[3] }, installLocation: a[3], lastUpdated: "2026-01-01T00:00:00.000Z" };
+  put(st, s); put(km, k);
+} else if (cmd === "plugin marketplace remove") {
+  const s = read(st, {}); const k = read(km, {});
+  if (s.extraKnownMarketplaces) delete s.extraKnownMarketplaces[a[3]];
+  delete k[a[3]];
+  put(st, s); put(km, k);
+} else if (a[0] === "plugin" && a[1] === "install") {
+  if (${failInstall ? "true" : "false"}) { console.error("Failed to install plugin"); process.exit(1); }
+  mkdirSync(${JSON.stringify(CC_CACHE_1508(s))}, { recursive: true });
+  put(ip, JSON.parse(${JSON.stringify(ccRecord1508(s))}));
+  const s = read(st, {}); s.enabledPlugins = { ...(s.enabledPlugins ?? {}), "context-mode@context-mode": true }; put(st, s);
+} else if (a[0] === "plugin" && a[1] === "uninstall") {
+  put(ip, { version: 2, plugins: {} });
+  const s = read(st, {}); if (s.enabledPlugins) delete s.enabledPlugins["context-mode@context-mode"]; put(st, s);
+}
+`);
+    fakeClaude(s.root, s.bin, `exec "${process.execPath}" "${js}" "$@"`);
+    return st;
+  }
+  const ccMarket1519 = (file) => JSON.parse(readFileSync(file, "utf8")).extraKnownMarketplaces?.["context-mode"];
+
+  test("[#1519] setup: a claude plugin install that fails rolls back the context-mode marketplace setup added; the user's own settings stay (ADR-0019 s3 step 7, D-1476-PI-UNDO-1)", SKIP_SH_1413, async (t) => {
+    const s = sandbox(t);
+    const log = path.join(s.root, "claude.log");
+    const st = fakeClaude1519(s, log, true);
+    put(st, JSON.stringify({ theme: "dark" }, null, 2));
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["claude-code"], runId: "r1519" });
+    const a = res.agents[0];
+    assert.equal(a.status, "FAIL", JSON.stringify(a, null, 2));
+    assert.ok(a.rolledBack, JSON.stringify(a, null, 2));
+    const ran = readFileSync(log, "utf8");
+    assert.ok(ran.includes(`plugin marketplace add ${s.pkgDir}`), ran);
+    assert.ok(ran.includes("plugin marketplace remove context-mode"), ran);
+    assert.equal(ccMarket1519(st), undefined, readFileSync(st, "utf8"));
+    assert.equal(JSON.parse(readFileSync(st, "utf8")).theme, "dark");
+    assert.equal(JSON.parse(readFileSync(CC_KNOWN_1519(s), "utf8"))["context-mode"], undefined);
+  });
+
+  test("[#1519] setup: a rollback puts back the context-mode marketplace the user had before; one that already had our source is left as it was (ADR-0019 s3 step 7)", SKIP_SH_1413, async (t) => {
+    for (const which of ["other", "same"]) {
+      const s = sandbox(t);
+      const log = path.join(s.root, "claude.log");
+      const st = fakeClaude1519(s, log, true);
+      const before = which === "same" ? s.pkgDir : path.join(s.root, "my-checkout");
+      mkdirSync(before, { recursive: true });
+      const entry = { source: { source: "directory", path: before } };
+      put(st, JSON.stringify({ extraKnownMarketplaces: { "context-mode": entry } }, null, 2));
+      const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["claude-code"], runId: "r1519b" });
+      const a = res.agents[0];
+      assert.equal(a.status, "FAIL", `${which} ${JSON.stringify(a, null, 2)}`);
+      assert.ok(a.rolledBack, `${which} ${JSON.stringify(a, null, 2)}`);
+      assert.deepEqual(ccMarket1519(st), entry, `${which} ${readFileSync(st, "utf8")}`);
+      const ran = readFileSync(log, "utf8");
+      assert.ok(!ran.includes("plugin marketplace remove"), `${which} ${ran}`);
+      if (which === "other") assert.ok(ran.trimEnd().endsWith(`plugin marketplace add ${before}`), ran);
+    }
+  });
+
+  test("[#1519] setup --remove after a good setup removes the context-mode marketplace setup added and keeps the user's own settings", SKIP_SH_1413, async (t) => {
+    const s = sandbox(t);
+    const log = path.join(s.root, "claude.log");
+    const st = fakeClaude1519(s, log, false);
+    put(st, JSON.stringify({ theme: "dark" }, null, 2));
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["claude-code"], runId: "r1519c" });
+    assert.equal(res.agents[0].status, "PASS", JSON.stringify(res.agents[0], null, 2));
+    assert.deepEqual(ccMarket1519(st), { source: { source: "directory", path: s.pkgDir } });
+    assert.equal(runRemove({ home: s.home, env: s.env }).exitCode, 0);
+    const ran = readFileSync(log, "utf8");
+    assert.ok(ran.includes("plugin uninstall context-mode@context-mode") && ran.includes("plugin marketplace remove context-mode"), ran);
+    assert.equal(ccMarket1519(st), undefined, readFileSync(st, "utf8"));
+    assert.equal(JSON.parse(readFileSync(st, "utf8")).theme, "dark");
+  });
+
   // D-OC2-LIST-1 (#1308, Raidan-Ai, Windows, OpenCode 2): "list: opencode mcp list --standalone does not list
   // context-mode" (rolled back). OpenCode 2.2.5 --standalone prints the list before its private server has connected
   // the MCP servers, so it says "No MCP servers configured" for a correct entry. The list check on OpenCode 2 reads
@@ -1283,6 +1423,43 @@ exit 0`);
     const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["opencode"] });
     assert.equal(doc.agents[0].status, "FAIL", JSON.stringify(doc.agents[0], null, 2));
     assert.match(doc.agents[0].reason, /mcp\.servers\.context-mode.*\/elsewhere\/opencode/);
+  });
+
+  // #1515 (OpenCode 2.5.1, linux-arm64, 2.2.18 and 2.2.20, 2 of 2): OpenCode 2 loads mcp.servers.context-mode (opencode
+  // debug config --standalone lists it), but doctor said "not set up, run context-mode setup" and `setup --dry-run`
+  // proposed a second entry at mcp.context-mode. Setup owns the V1 key only. On a V2 map setup checks and updates
+  // mcp.servers.context-mode: only the command of a local server, the user's other options stay.
+  test("[#1515] setup and doctor: an OpenCode 2 entry in the mcp.servers map is set up: dry run proposes nothing, doctor passes, a stale command is updated in place and the other options stay", SKIP_SH_1413, async (t) => {
+    const s = sandbox(t);
+    const file = path.join(s.home, ".config", "opencode", "opencode.json");
+    const norm = path.join(s.root, "norm.mjs");
+    writeFileSync(norm, `import { readFileSync } from "node:fs"; const f = ${JSON.stringify(file)}; let d = {}; try { d = JSON.parse(readFileSync(f, "utf8")); } catch {}
+const servers = { ...(d.mcp?.servers ?? {}) }; for (const [k, v] of Object.entries(d.mcp ?? {})) if (k !== "servers") servers[k] = v;
+process.stdout.write(JSON.stringify([{ type: "document", path: f, info: { mcp: { servers } } }, { type: "directory", path: ${JSON.stringify(path.dirname(file))} }], null, 2));\n`);
+    fakeBin(s.root, "opencode", `case "$1 $2" in
+  "--version ") echo "opencode v2.5.1" ;;
+  "debug config") "${NODE}" "${norm}" ;;
+esac
+exit 0`);
+    const opts = { home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["opencode"] };
+    assert.equal((await runSetup({ ...opts, runId: "r1" })).agents[0].status, "PASS");
+    // The reporter's step 2: move the entry setup wrote to the V2 map, same command.
+    const config = JSON.parse(readFileSync(file, "utf8"));
+    const { type, command } = config.mcp["context-mode"];
+    config.mcp = { servers: { "context-mode": { type, command, disabled: false, pool: true } } };
+    writeFileSync(file, JSON.stringify(config, null, 2));
+    const dry = (await runSetup({ ...opts, runId: "d", dryRun: true })).agents[0];
+    assert.deepEqual(dry.changes, [], JSON.stringify(dry, null, 2));
+    const doc = (await runDoctor(opts)).agents[0];
+    assert.equal(doc.status, "PASS", JSON.stringify(doc, null, 2));
+    // A stale command (an older package path) is updated in the V2 entry; disabled and pool stay, no V1 key is added.
+    config.mcp.servers["context-mode"].command = [command[0], path.join(s.root, "old", "context-mode", "server.mjs"), "--agent", "opencode"];
+    writeFileSync(file, JSON.stringify(config, null, 2));
+    assert.notEqual((await runDoctor(opts)).agents[0].status, "PASS", "a stale command is no PASS");
+    const res = (await runSetup({ ...opts, runId: "r2" })).agents[0];
+    assert.equal(res.status, "PASS", JSON.stringify(res, null, 2));
+    const after = JSON.parse(readFileSync(file, "utf8"));
+    assert.deepEqual(after.mcp, { servers: { "context-mode": { type, command, disabled: false, pool: true } } });
   });
 
   // #1386 (Android arm64, Termux, OpenCode 2): "list: opencode debug config --standalone exited 1: ERROR" (rolled back),
@@ -1346,6 +1523,112 @@ exit 1`);
     const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["copilot-cli"] });
     assert.equal(doc.agents[0].status, "SKIPPED", JSON.stringify(doc.agents[0], null, 2));
   });
+
+  // #1514 (win32-x64, 2.2.20): "copilot mcp add ... exited 1: error: Invalid command format. Did you mean: copilot -p ..."
+  // (rolled back), host "copilot.cmd 0.0.353". The real Copilot CLI 0.0.353 has no `mcp` subcommand: `copilot mcp list`
+  // exits 1 with the text below (live, temp HOME), and `copilot --version` prints "0.0.353". The host is older than the
+  // `copilot mcp add` install (ADR-0023); its own update is the fix (D-SETUP-HOST-BROKEN-1).
+  const COPILOT_0_0_353 = (args) => `error: Invalid command format.\n\nDid you mean: copilot -p "${args}"\n\nFor non-interactive mode, use the -p or --prompt option.\nTry 'copilot --help' for more information.`;
+  test("[#1514] setup and doctor: a Copilot CLI with no mcp subcommand (0.0.353) is SKIPPED with npm install -g @github/copilot and its own line, nothing written, no mcp add, run exit 0 (D-SETUP-HOST-BROKEN-1)", SKIP_SH_1413, async (t) => {
+    const s = sandbox(t);
+    const log = path.join(s.root, "copilot.log");
+    const said = put(path.join(s.root, "copilot-0.0.353.txt"), COPILOT_0_0_353("mcp list") + "\n");
+    fakeBin(s.root, "copilot", `echo "$@" >> "${log}"
+if [ "$1" = "--version" ]; then printf '0.0.353\\nCommit: f8fd3e3\\n'; exit 0; fi
+cat "${said}" >&2
+exit 1`);
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["copilot-cli"], runId: "r" });
+    const a = res.agents[0];
+    assert.equal(a.status, "SKIPPED", JSON.stringify(a, null, 2));
+    assert.equal(a.rolledBack, undefined, JSON.stringify(a, null, 2));
+    assert.ok(a.reason.includes("npm install -g @github/copilot") && a.reason.includes("Invalid command format"), a.reason);
+    assert.equal(res.exitCode, 0);
+    assert.equal(existsSync(path.join(s.home, ".copilot")), false, "nothing written for a host with no mcp subcommand");
+    assert.equal(readFileSync(log, "utf8").includes("mcp add"), false, readFileSync(log, "utf8"));
+    const doc = (await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["copilot-cli"] })).agents[0];
+    assert.equal(doc.status, "SKIPPED", JSON.stringify(doc, null, 2));
+    assert.ok(doc.reason.includes("npm install -g @github/copilot"), doc.reason);
+  });
+
+  // #1537 (darwin-arm64, 2.2.20): "gemini extensions link <pkg> --consent exited 1: Options: ..." (rolled back), host
+  // /opt/homebrew/bin/gemini 0.1.9. Live in a temp HOME (npm pack, yargs builder of commands/extensions/link.js): Gemini
+  // CLI 0.1.9 has no `extensions` command (every subcommand gets its top-level usage and "Unknown arguments", exit 1, and
+  // `extensions link --help` prints that top-level help, exit 0); 0.4.0 adds `extensions link`, 0.20.0 adds its --consent
+  // (0.19.4: "Unknown argument: consent" and the link usage, exit 1). Extension hooks load from 0.21.0, so a link
+  // without --consent on an older Gemini is MCP only. Setup keeps --consent, reads the host's own `extensions link --help`
+  // Options list after the link exit, and names Gemini's update in its own installer (Homebrew: brew upgrade gemini-cli).
+  // Text below: the real 0.1.9 and 0.19.4 output under LANG=C (D-SETUP-HOST-BROKEN-1).
+  const GEMINI_0_1_9_HELP = ["Options:", "  -m, --model                    Model      [string] [default: \"gemini-2.5-pro\"]",
+    "  -p, --prompt                   Prompt. Appended to input on stdin (if any).", "                                                                        [string]",
+    "  -s, --sandbox                  Run in sandbox?                       [boolean]", "      --sandbox-image            Sandbox image URI.                     [string]",
+    "  -d, --debug                    Run in debug mode?   [boolean] [default: false]", "  -a, --all_files                Include ALL files in context?",
+    "                                                      [boolean] [default: false]", "      --show_memory_usage        Show memory usage in status bar",
+    "                                                      [boolean] [default: false]", "  -y, --yolo                     Automatically accept all actions (aka YOLO",
+    "                                 mode, see", "                                 https://www.youtube.com/watch?v=xvFZjo5PgG0 for",
+    "                                 more details)?       [boolean] [default: false]", "      --telemetry                Enable telemetry? This flag specifically",
+    "                                 controls if telemetry is sent. Other", "                                 --telemetry-* flags set specific values but do",
+    "                                 not enable telemetry on their own.    [boolean]", "      --telemetry-target         Set the telemetry target (local or gcp).",
+    "                                 Overrides settings files.", "                                              [string] [choices: \"local\", \"gcp\"]",
+    "      --telemetry-otlp-endpoint  Set the OTLP endpoint for telemetry. Overrides", "                                 environment variables and settings files.",
+    "                                                                        [string]", "      --telemetry-log-prompts    Enable or disable logging of user prompts for",
+    "                                 telemetry. Overrides settings files.  [boolean]", "  -c, --checkpointing            Enables checkpointing of file edits",
+    "                                                      [boolean] [default: false]", "  -v, --version                  Show version number                   [boolean]",
+    "  -h, --help                     Show help                             [boolean]"].join("\n");
+  const GEMINI_0_19_4_LINK_HELP = ["gemini extensions link <path>", "", "Links an extension from a local path. Updates made to the local path will always be reflected.", "",
+    "Positionals:", "  path  The name of the extension to link.  [string] [required]", "", "Options:",
+    "  -d, --debug  Run in debug mode?  [boolean] [default: false]", "  -h, --help   Show help  [boolean]"].join("\n");
+  /** A Gemini CLI of `version` that answers as the real one did; `link --help` and `link --consent` per its version. */
+  function oldGemini(s, version, dir, log) {
+    const said = (name, text) => put(path.join(s.root, `gemini-${version}.${name}`), text + "\n");
+    const old = version === "0.1.9";
+    const help = said("help", old ? GEMINI_0_1_9_HELP : GEMINI_0_19_4_LINK_HELP);
+    const link = said("link", old ? `${GEMINI_0_1_9_HELP}\n\nUnknown arguments: consent, extensions, link, ${s.pkgDir}` : `Unknown argument: consent\n${GEMINI_0_19_4_LINK_HELP}`);
+    const list = old ? said("list", `${GEMINI_0_1_9_HELP}\n\nUnknown arguments: extensions, list`) : undefined;
+    const file = put(path.join(s.root, ...dir), `#!/bin/sh
+echo "$@" >> "${log}"
+case "$*" in
+  "--version") echo "${version}" ;;
+  "extensions link --help") cat "${help}" ;;
+  "extensions link "*) cat "${link}" >&2; exit 1 ;;
+  "extensions list") ${list ? `cat "${list}" >&2; exit 1` : `echo "No extensions installed."`} ;;
+esac
+exit 0
+`);
+    chmodSync(file, 0o755);
+    const bin = path.join(s.root, "launch");
+    mkdirSync(bin, { recursive: true });
+    symlinkSync(file, path.join(bin, "gemini")); // Homebrew: <prefix>/bin/gemini -> ../Cellar/gemini-cli/<v>/...
+    return { ...s.env, PATH: [bin, s.env.PATH].join(path.delimiter) };
+  }
+  const HOMEBREW_GEMINI = (v) => ["homebrew", "Cellar", "gemini-cli", v, "libexec", "lib", "node_modules", "@google", "gemini-cli", "dist", "index.js"];
+  const NPM_GEMINI = ["npm", "lib", "node_modules", "@google", "gemini-cli", "dist", "index.js"];
+  const OLD_GEMINIS = [
+    ["0.1.9", "Homebrew", HOMEBREW_GEMINI("0.1.9"), "brew upgrade gemini-cli"],
+    ["0.1.9", "npm", NPM_GEMINI, "npm install -g @google/gemini-cli@latest"],
+    ["0.19.4", "npm", NPM_GEMINI, "npm install -g @google/gemini-cli@latest"],
+  ];
+  for (const [version, via, dir, fix] of OLD_GEMINIS) {
+    test(`[#1537] setup: a Gemini CLI ${version} (${via}) with no extensions link --consent is SKIPPED with ${fix}, its version named, --consent kept, nothing written (D-SETUP-HOST-BROKEN-1)`, SKIP_SH_1413, async (t) => {
+      const s = sandbox(t);
+      const log = path.join(s.root, "gemini.log");
+      const env = oldGemini(s, version, dir, log);
+      const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env, agents: ["gemini"], runId: "r" });
+      const a = res.agents[0];
+      assert.equal(a.status, "SKIPPED", JSON.stringify(a, null, 2));
+      assert.equal(a.rolledBack, undefined, JSON.stringify(a, null, 2));
+      assert.ok(a.reason.startsWith(`gemini needs an update for gemini extensions link --consent: run ${fix}`), a.reason);
+      assert.ok(a.reason.includes(`gemini ${version}`), `the reason names the Gemini version: ${a.reason}`);
+      assert.equal(res.exitCode, 0);
+      assert.equal(existsSync(path.join(s.home, ".gemini")), false, "nothing written for a Gemini with no extensions link --consent");
+      const links = readFileSync(log, "utf8").split("\n").filter((l) => l.startsWith("extensions link ") && l !== "extensions link --help");
+      // 0.1.9: its list already shows no extensions command, so setup stops there; 0.19.4 lists, so setup links once.
+      assert.deepEqual(links, version === "0.1.9" ? [] : [`extensions link ${s.pkgDir} --consent`], "setup keeps --consent: a link without it loads no extension hooks on that Gemini");
+      if (version !== "0.1.9") return; // 0.19.4 lists its extensions; doctor says "not set up" and setup names the update
+      const doc = (await runDoctor({ home: s.home, pkgDir: s.pkgDir, env, agents: ["gemini"] })).agents[0];
+      assert.equal(doc.status, "SKIPPED", JSON.stringify(doc, null, 2));
+      assert.ok(doc.reason.startsWith(`gemini needs an update for gemini extensions link --consent: run ${fix}`), doc.reason);
+    });
+  }
 
   // D-SETUP-COPILOT-SHIM-1 (#1360, dup #1361): VS Code puts its own `copilot` launcher on PATH (microsoft/vscode
   // copilot_shim, Linux /usr/bin/copilot). With no Copilot CLI installed and no terminal it prints "GitHub Copilot CLI
@@ -1456,6 +1739,105 @@ exit 0`);
     }
   });
 
+  // #1535 (qwen 1.0.0-preview.2, win32-x64, 2.2.20, fingerprint de0a04974b61): setup said "qwen FAIL (rolled back) | qwen
+  // extensions link <pkg> exited 1: Main model "qfmodel" of provider "qoder" not found in its catalog. ... Run /auth to
+  // sign in again, or /model to choose another model.", and its fix line was setup again (a loop). qwen's harness checks its
+  // own model settings before the command runs (ModelNotAvailableError, QwenLM/qwen-code packages/harness/core/src/provider/
+  // impl/modelProviderManager.ts) and names its own fix. That is a host requirement with the host's own fix, so setup and
+  // doctor report SKIPPED with that fix first and the host's line (D-SETUP-HOST-BROKEN-1, as D-1467-OMP-BUN-1), and write
+  // nothing. Both shapes: every qwen command stops on the check, or only `extensions link` does (the reporter's run).
+  test("[#1535] setup and doctor: a qwen whose model is not in its catalog is SKIPPED with qwen's own /model fix and its line, nothing written (D-SETUP-HOST-BROKEN-1)", SKIP_SH_1413, async (t) => {
+    const CATALOG = 'Main model "qfmodel" of provider "qoder" not found in its catalog. Current settings: security.auth.selectedType="qoder-oauth", model.name="qfmodel". Run /auth to sign in again, or /model to choose another model.';
+    const crash = (s) => { const f = path.join(s.root, "qwen.catalog"); writeFileSync(f, CATALOG + "\n"); return `cat "${f}" >&2; exit 1`; };
+    for (const list of ["crash", "empty"]) {
+      const s = sandbox(t);
+      const log = path.join(s.root, "qwen.log");
+      const stop = crash(s);
+      for (const f of ["qwen-extension.json", path.join("hooks", "qwen.json")]) put(path.join(s.pkgDir, f), readFileSync(path.join(import.meta.dirname, "..", f), "utf8"));
+      fakeBin(s.root, "qwen", `echo "$@" >> "${log}"
+case "$1 $2" in
+  "--version ") echo "1.0.0-preview.2" ;;
+  "extensions list") ${list === "crash" ? stop : 'echo "No extensions installed."'} ;;
+  *) ${stop} ;;
+esac
+exit 0`);
+      const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["qwen"], runId: "r" });
+      const a = res.agents[0];
+      assert.equal(a.status, "SKIPPED", `${list}: ${JSON.stringify(a, null, 2)}`);
+      assert.equal(a.rolledBack, undefined, JSON.stringify(a, null, 2));
+      assert.ok(a.reason.startsWith("qwen needs a model from its catalog: run qwen, then /model"), a.reason);
+      assert.ok(a.reason.includes('Main model "qfmodel" of provider "qoder" not found in its catalog'), `the reason holds qwen's own line: ${a.reason}`);
+      assert.equal(a.fix, undefined, `no setup fix line, setup again would loop: ${a.fix}`);
+      assert.equal(res.exitCode, 0);
+      assert.equal(existsSync(path.join(s.home, ".qwen", "extensions", "context-mode")), false, "nothing written for a host that stops on its own settings");
+      if (list === "empty") continue;
+      const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["qwen"] });
+      assert.equal(doc.agents[0].status, "SKIPPED", JSON.stringify(doc.agents[0], null, 2));
+      assert.ok(doc.agents[0].reason.startsWith("qwen needs a model from its catalog: run qwen, then /model"), doc.agents[0].reason);
+    }
+  });
+
+  // #1551 (codex, linux-x64, 2.2.21, fingerprint f8de2c65a44f): setup said "codex FAIL (rolled back) | list: codex mcp get
+  // context-mode --json does not find context-mode: Error: failed to load bootstrap configuration Caused by: model_providers
+  // contains reserved built-in provider IDs: `openai`. ... Rename your custom provider (for example, `openai-custom`).", and
+  // its fix line was setup again (a loop). Real @openai/codex 0.178.0 in a temp HOME with [model_providers.openai] in
+  // config.toml: --version exits 0; mcp get, mcp list and mcp add print the text below and exit 1. codex reads its own
+  // config.toml before any command and names the setting, so setup and doctor report SKIPPED with codex's own cause line
+  // (D-SETUP-HOST-BROKEN-1, as #1535) and write nothing.
+  test("[#1551] setup and doctor: a codex that cannot load its own config.toml is SKIPPED with codex's cause line, nothing written (D-SETUP-HOST-BROKEN-1)", SKIP_SH_1413, async (t) => {
+    const BOOT = ["Error: failed to load bootstrap configuration", "", "Caused by:",
+      "    model_providers contains reserved built-in provider IDs: `openai`. Built-in providers cannot be overridden. Rename your custom provider (for example, `openai-custom`).",
+      "    in `model_providers`"].join("\n");
+    const s = sandbox(t);
+    const f = path.join(s.root, "codex.boot");
+    writeFileSync(f, BOOT + "\n");
+    fakeBin(s.root, "codex", `case "$1" in
+  --version) echo "codex-cli 0.178.0" ;;
+  *) cat "${f}" >&2; exit 1 ;;
+esac
+exit 0`);
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"], runId: "r" });
+    const a = res.agents[0];
+    assert.equal(a.status, "SKIPPED", JSON.stringify(a, null, 2));
+    assert.equal(a.rolledBack, undefined, JSON.stringify(a, null, 2));
+    assert.ok(a.reason.startsWith("codex cannot load its config.toml: fix the setting codex names"), a.reason);
+    assert.ok(a.reason.includes("model_providers contains reserved built-in provider IDs: `openai`"), `the reason holds codex's own cause line: ${a.reason}`);
+    assert.equal(a.fix, undefined, `no setup fix line, setup again would loop: ${a.fix}`);
+    assert.equal(res.exitCode, 0);
+    assert.equal(existsSync(path.join(s.home, ".codex", "config.toml")), false, "nothing written for a host that stops on its own config");
+    const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"] });
+    assert.equal(doc.agents[0].status, "SKIPPED", JSON.stringify(doc.agents[0], null, 2));
+    assert.ok(doc.agents[0].reason.startsWith("codex cannot load its config.toml: fix the setting codex names"), doc.agents[0].reason);
+  });
+
+  // #1557 (opencode, win32-x64, 2.2.21, fingerprint 5d828cb4d20a): "opencode FAIL (rolled back) | list: opencode --version
+  // printed no version: This version of ~\\AppData\\Roaming\\npm\\node_modules\\opencode-ai\\bin\\opencode.exe is not compatible with
+  // the version of Windows you're running. ...". That is Windows' own text for an exe it cannot run (ERROR_EXE_MACHINE_TYPE_
+  // MISMATCH): the OpenCode binary itself does not start, so no opencode command works. SKIPPED with the reinstall of the
+  // package the path names (opencode-ai is 1.19, @opencode/cli is 2.x), the host's line, nothing written.
+  const WIN_NOT_COMPATIBLE = (exe) => `This version of ${exe} is not compatible with the version of Windows you're running. Check your computer's system information and then contact the software publisher.`;
+  for (const [pkg, fix] of [["opencode-ai", "npm install -g opencode-ai@latest"], ["@opencode\\cli", "npm install -g @opencode/cli@latest"]]) {
+    test(`[#1557] setup and doctor: an opencode whose ${pkg} exe Windows cannot run is SKIPPED with ${fix} and Windows' line, nothing written (D-SETUP-HOST-BROKEN-1)`, SKIP_SH_1413, async (t) => {
+      const s = sandbox(t);
+      const exe = `C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\${pkg}\\bin\\opencode.exe`;
+      const f = path.join(s.root, "opencode.win");
+      writeFileSync(f, WIN_NOT_COMPATIBLE(exe) + "\n");
+      fakeBin(s.root, "opencode", `cat "${f}"; exit 1`);
+      const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["opencode"], runId: "r" });
+      const a = res.agents[0];
+      assert.equal(a.status, "SKIPPED", JSON.stringify(a, null, 2));
+      assert.equal(a.rolledBack, undefined, JSON.stringify(a, null, 2));
+      assert.ok(a.reason.startsWith(`host broken: run ${fix} (`), a.reason);
+      assert.ok(a.reason.includes("is not compatible with the version of Windows"), `the reason holds Windows' own line: ${a.reason}`);
+      assert.equal(a.fix, undefined, `no setup fix line, setup again would loop: ${a.fix}`);
+      assert.equal(res.exitCode, 0);
+      assert.equal(existsSync(path.join(s.home, ".config", "opencode", "opencode.json")), false, "nothing written for a host that cannot start");
+      const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["opencode"] });
+      assert.equal(doc.agents[0].status, "SKIPPED", JSON.stringify(doc.agents[0], null, 2));
+      assert.ok(doc.agents[0].reason.startsWith(`host broken: run ${fix} (`), doc.agents[0].reason);
+    });
+  }
+
   // #1475 (Windows, node 24.20.0, @openai/codex 0.175.0, @google/gemini-cli 0.73.0): setup said "codex FAIL list: codex
   // mcp get context-mode --json does not find context-mode: file:///C:/.../codex.js:108 throw new Error( ^ (rolled back)"
   // and "gemini FAIL gemini extensions link <pkg> --consent exited 1: node:internal/modules/cjs/loader:1568 ...", each
@@ -1535,6 +1917,16 @@ exit 0`);
     `Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'get-ripgrep' imported from ${from}`,
     "    at Object.getPackageJSONURL (node:internal/modules/package_json_reader:343:9)", "    at packageResolve (node:internal/modules/esm/resolve:751:25)",
     "    at ModuleJob.syncLink (node:internal/modules/esm/module_job:277:33) {", "  code: 'ERR_MODULE_NOT_FOUND'", "}", "", "Node.js v26.13.1"].join(eol);
+  // #1522 (codex 2.2.20, darwin-arm64): setup said "codex FAIL list: codex mcp get context-mode --json does not find
+  // context-mode: Error: spawn .../@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/codex/codex ENOENT" (rolled
+  // back). The @openai/codex launchers before the "Missing optional dependency" check (0.130.0 here) spawn
+  // vendor/<triple>/codex/codex without a look first; with the binary gone, Node's spawn fails and the launcher prints the
+  // error object to stderr and exits 1. Codex never ran. Text as @openai/codex 0.130.0 bin/codex.js printed it on node
+  // v26.8.1 in a temp prefix with an empty vendor dir, path as the reporter's Homebrew prefix.
+  const SPAWN_NO_BINARY = (eol, file) => [`Error: spawn ${file} ENOENT`, "    at ChildProcess._handle.onexit (node:internal/child_process:286:19)",
+    "    at onErrorNT (node:internal/child_process:524:16)", "    at process.processTicksAndRejections (node:internal/process/task_queues:90:21) {",
+    "  errno: -2,", "  code: 'ENOENT',", `  syscall: 'spawn ${file}',`, `  path: '${file}',`, "  spawnargs: [ 'mcp', 'get', 'context-mode', '--json' ]", "}"].join(eol);
+  const CODEX_DARWIN_BIN = "/opt/homebrew/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/codex/codex";
   /** A host launcher that Node stops before the host runs, in its own dir (dir: path parts under the sandbox root). */
   const crashAt = (s, dir, name, log, text) => {
     const d = path.join(s.root, ...dir);
@@ -1554,6 +1946,8 @@ exit 0`);
       "npm install -g @google/gemini-cli@latest", "Cannot find package 'get-ripgrep'", [".gemini"]],
     ["#1488", "gemini", ["home", ".bun", "bin"], "\n", ESM_NO_PACKAGE("\n", "/home/u/.bun/install/global/node_modules/@google/gemini-cli-core/dist/src/tools/ripGrep.js"),
       "bun add -g @google/gemini-cli@latest", "Cannot find package 'get-ripgrep'", [".gemini"]],
+    ["#1522", "codex", ["npm", "bin"], "\n", SPAWN_NO_BINARY("\n", CODEX_DARWIN_BIN),
+      "npm install -g @openai/codex@latest", `Error: spawn ${CODEX_DARWIN_BIN} ENOENT`, [".codex", "config.toml"]],
   ];
   for (const [issue, id, dir, eol, text, fix, cause, written] of HOST_NO_START) {
     test(`[${issue}] setup and doctor: a ${id} that Node stops before it runs (${dir.join("/")}) is SKIPPED with ${fix} and the host's own line, nothing written (D-SETUP-HOST-BROKEN-1)`, SKIP_SH_1413, async (t) => {
@@ -2282,6 +2676,36 @@ exit 0`);
     assert.ok(!readFileSync(log, "utf8").includes("extensions uninstall"), readFileSync(log, "utf8"));
   });
 
+  // #1512 (dup #1513; android-arm64, 2.2.20): "gemini FAIL (rolled back) | list: gemini extensions list did not answer in
+  // 10 s (timeout); run it in a terminal; hook-registered: gemini extensions list did not answer in 10 s (timeout)". The
+  // link ran, then the list ran past the budget and setup removed a good link. As D-R129-QWEN-LIST-DISK-1 (qwen) and
+  // D-1428-GEMINI-LINK-LIST-1: `gemini extensions link` writes <gemini dir>/extensions/context-mode/
+  // .gemini-extension-install.json { source: <pkgDir>, type: "link" }, the record gemini loads. A list killed at the
+  // budget reads it: with our link the list check is a WARN that names the timeout and that file; without it, red.
+  test("[#1512] setup and doctor: a gemini extensions list killed at the budget keeps the link setup made; the list check is a WARN that names the timeout and the link record (D-R129-QWEN-LIST-DISK-1)", geminiDiskSkip, async (t) => {
+    const s = sandbox(t);
+    const rec = path.join(s.home, ".gemini", "extensions", "context-mode", ".gemini-extension-install.json");
+    const { log } = geminiLinkFake(s, `sleep 12; if [ -f "${rec}" ]; then printf '\\342\\234\\223 context-mode (2.0.0)\\n Enabled (User): true\\n Enabled (Workspace): true\\n' >&2; else echo "No extensions installed." >&2; fi`);
+    const before = (await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["gemini"] })).agents[0];
+    assert.equal(before.status, "FAIL", JSON.stringify(before, null, 2));
+    assert.ok(before.reason.startsWith("not set up, run context-mode setup"), before.reason);
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["gemini"], runId: "r" });
+    const a = res.agents[0];
+    assert.equal(a.status, "PASS", JSON.stringify(a, null, 2));
+    assert.equal(a.rolledBack, undefined, JSON.stringify(a, null, 2));
+    assert.ok(readFileSync(log, "utf8").includes(`extensions link ${s.pkgDir}`), readFileSync(log, "utf8"));
+    assert.ok(!readFileSync(log, "utf8").includes("extensions uninstall"), readFileSync(log, "utf8"));
+    assert.ok(existsSync(rec), "the link setup made stays on disk");
+    const list = a.checks.find((c) => c.name === "list");
+    assert.ok(list && list.ok && list.warn, JSON.stringify(a.checks, null, 2));
+    assert.ok(list.detail.includes("gemini extensions list did not answer in 10 s") && list.detail.includes(rec), list.detail);
+    assert.ok(a.checks.find((c) => c.name === "hook-registered")?.ok, JSON.stringify(a.checks, null, 2));
+    const after = (await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["gemini"] })).agents[0];
+    assert.equal(after.status, "PASS", JSON.stringify(after, null, 2));
+    const docList = after.checks.find((c) => c.name === "list");
+    assert.ok(docList && docList.ok && docList.warn && docList.detail.includes(rec), JSON.stringify(after.checks, null, 2));
+  });
+
   // D-R44-ZCODE-NATIVE-1 (host audit zcode-1/2): `zcode plugins install` lists as JSON; setup writes nothing, doctor passes.
   const ZC_LIST = (enabled, agent) => JSON.stringify([{ id: "context-mode@context-mode", enabled, hookDetails: [{ event: "PreToolUse", command: `node "\${CLAUDE_PLUGIN_ROOT}/hook.mjs" --agent ${agent}` }] }]);
   const ZC_FAKE = (json, log) => `echo "$@" >> "${log}"\ncase "$1 $2" in\n  "plugins list") printf '%s' '${json}' ;;\nesac\nexit 0`;
@@ -2310,6 +2734,55 @@ exit 0`);
     doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["zcode"] });
     assert.equal(doc.agents[0].status, "FAIL", JSON.stringify(doc.agents[0], null, 2));
     assert.ok(doc.agents[0].reason.includes("zcode plugins update context-mode@context-mode"), doc.agents[0].reason);
+  });
+
+  // #1510 (linux-x64, 2.2.20): "zcode FAIL | zcode plugins list --json did not answer in 10 s (timeout); run it in a
+  // terminal", and the fix line ran setup again. ZCode's `plugins list` also prepares its builtin plugins, so it can run
+  // past the budget. ZCode keeps its own install record on disk: <zcode dir>/cli/plugins/installed_plugins.json
+  // { plugins: [{ id, installPath, marketplace }] } (zai-org/ZCode packages/services/src/plugins/installedPluginRoots.ts:
+  // a record counts only with all three strings and an absolute installPath). As D-1508-CC-LIST-DISK-1 and
+  // D-R129-QWEN-LIST-DISK-1: a list killed at the budget reads that record. No record of ours: nothing native to hide,
+  // setup takes the setup path. Our record with installPath on disk: the list check is a WARN that names the timeout and
+  // the file, and setup writes nothing over the native install. A timeout alone is never a PASS.
+  const ZC_RECORD_1510 = (s) => path.join(s.home, ".zcode", "cli", "plugins", "installed_plugins.json");
+  const ZC_SLOW_1510 = (log) => `echo "$@" >> "${log}"\ncase "$1 $2" in\n  "plugins list") sleep 12; printf '%s' '${ZC_LIST(true, "zcode")}' ;;\nesac\nexit 0`;
+  function zcodeInstalled1510(s) {
+    const installPath = path.join(s.home, ".zcode", "cli", "plugins", "cache", "context-mode", "context-mode", "2.0.0");
+    cpSync(s.pkgDir, installPath, { recursive: true });
+    generateManifests(installPath);
+    put(ZC_RECORD_1510(s), JSON.stringify({ plugins: [{ id: "context-mode@context-mode", installPath, marketplace: "context-mode" }] }, null, 2));
+    return installPath;
+  }
+
+  test("[#1510] setup: a fresh HOME whose zcode plugins list is killed at the budget takes the setup path and passes; no FAIL whose fix is setup again", SKIP_SH_1413, async (t) => {
+    const s = sandbox(t);
+    const log = path.join(s.root, "zcode.log");
+    fakeBin(s.root, "zcode", ZC_SLOW_1510(log));
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["zcode"], runId: "r" });
+    const a = res.agents[0];
+    assert.equal(a.status, "PASS", JSON.stringify(a, null, 2));
+    assert.equal(res.exitCode, 0);
+    assert.ok(existsSync(path.join(s.home, ".zcode", "cli", "config.json")), "setup wrote the zcode config");
+  });
+
+  test("[#1510] doctor and setup: a zcode plugins list killed at the budget over ZCode's own install record: list WARN names the timeout and installed_plugins.json, setup writes nothing; a record whose installPath is gone stays red", SKIP_SH_1413, async (t) => {
+    const s = sandbox(t);
+    const log = path.join(s.root, "zcode.log");
+    fakeBin(s.root, "zcode", ZC_SLOW_1510(log));
+    const installPath = zcodeInstalled1510(s);
+    const opts = { home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["zcode"] };
+    const doc = (await runDoctor(opts)).agents[0];
+    assert.equal(doc.status, "PASS", JSON.stringify(doc, null, 2));
+    const list = doc.checks.find((c) => c.name === "list");
+    assert.ok(list && list.ok && list.warn, JSON.stringify(doc.checks, null, 2));
+    assert.ok(list.detail.includes("zcode plugins list --json did not answer in 10 s") && list.detail.includes(ZC_RECORD_1510(s)), list.detail);
+    const res = await runSetup({ ...opts, runId: "r" });
+    assert.equal(res.agents[0].status, "PASS", JSON.stringify(res.agents[0], null, 2));
+    assert.deepEqual(res.agents[0].changes, []);
+    assert.equal(existsSync(path.join(s.home, ".zcode", "cli", "config.json")), false, "no second hook copy over the native install");
+    rmSync(installPath, { recursive: true, force: true });
+    const gone = (await runDoctor(opts)).agents[0];
+    assert.equal(gone.status, "FAIL", JSON.stringify(gone, null, 2));
   });
 
   // D-R44-OVERHEAD-WARN-1 (host audit zcode-3): a hook slower than the 15 ms budget is a warning, not a failed install.
@@ -2374,6 +2847,94 @@ exit 0`);
     assert.equal(qwenHooksOff({ ...s.env, QWEN_HOME: path.join(s.root, "qh") }, s.home, s.root), `qwen runs no hook: "disableAllHooks" is true in ${qh}; set it to false`);
     put(path.join(s.home, ".qwen", "settings.json"), "{ not json");
     assert.equal(qwenHooksOff(s.env, s.home, s.root), undefined, "a file qwen itself cannot read is not our finding");
+  });
+
+  // #1546: the real Qwen Code 0.30.2 (temp HOME, one turn against a fake provider that asks for `cat big.log`, 192 KB): with
+  // "disableAllHooks": true in the user settings, the first `context-mode setup --agents qwen` said PASS (it links through
+  // setupRow -> verifyRow, which ran no qwen gate), doctor then said FAIL with "Fix: context-mode setup --agents qwen", and
+  // that setup said FAIL again: the model saw the full output. Qwen 0.30.0 and later turn the key off with their own command,
+  // `qwen hooks enable --all [--scope user|workspace]`; 0.29.x has no `hooks` command. Qwen 0.30.2 mergeSettings merges
+  // system defaults, user, the workspace (trusted), then system, so the last scope that sets the key wins: user true with
+  // project false ran our hook (the model saw the 234-byte ctx_execute redirect).
+  // The npm layout: bin/qwen links to @qwen-code/qwen-code/cli-entry.js beside its package.json.
+  function qwenAt(s, version) {
+    const pkg = path.join(s.root, "npm", "lib", "node_modules", "@qwen-code", "qwen-code");
+    const link = path.join(s.root, "bin", "qwen");
+    const entry = path.join(pkg, "cli-entry.js");
+    put(path.join(pkg, "package.json"), JSON.stringify({ name: "@qwen-code/qwen-code", version, bin: { qwen: "cli-entry.js" } }));
+    put(entry, readFileSync(link, "utf8"));
+    chmodSync(entry, 0o755);
+    rmSync(link);
+    symlinkSync(entry, link);
+    return s;
+  }
+  const OFF = '{\n  "disableAllHooks": true\n}\n';
+  const setToFalse = (file) => [`qwen runs no hook: "disableAllHooks" is true in ${file}; set it to false`, `set "disableAllHooks" to false in ${file}`];
+
+  for (const where of ["user", "system"]) {
+    test(`[#1546] setup: a first qwen setup with disableAllHooks true in the ${where} settings links, then FAILs with doctor's detail and fix, takes the link back and keeps the file`, { skip: process.platform === "win32" && "fake agent binaries are sh scripts" }, async (t) => {
+      const s = sandbox(t);
+      const log = path.join(s.root, "qwen.log");
+      const record = fakeQwenR129(s, log, { slow: "none" });
+      const file = put(where === "user" ? path.join(s.home, ".qwen", "settings.json") : path.join(s.root, "sys", "settings.json"), OFF);
+      const env = where === "user" ? s.env : { ...s.env, QWEN_CODE_SYSTEM_SETTINGS_PATH: file };
+      const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env, agents: ["qwen"], runId: "first" });
+      const a = res.agents[0];
+      assert.equal(a.status, "FAIL", JSON.stringify(a, null, 2));
+      const [detail, fix] = setToFalse(file);
+      assert.equal(a.checks.find((c) => c.name === "hook-registered")?.detail, detail, JSON.stringify(a.checks));
+      assert.equal(a.fix, fix, "the fix is the setting, not a setup that gives the same FAIL");
+      assert.ok(readFileSync(log, "utf8").includes(`extensions link ${s.pkgDir}`), "the first setup links");
+      assert.equal(existsSync(record), false, "the rollback takes the link back");
+      assert.equal(readFileSync(file, "utf8"), OFF, "the user's settings file is never edited");
+    });
+  }
+
+  test("[#1546] doctor and a first setup: Qwen 0.30.0 and later name qwen hooks enable --all for the scope; the system file and Qwen 0.29.10 name the setting in that file", { skip: process.platform === "win32" && "fake agent binaries are sh scripts" }, async (t) => {
+    const ON = (scope) => [`run qwen hooks enable --all${scope}`, `qwen hooks enable --all${scope}`];
+    for (const [version, where, tail] of [
+      ["0.30.0", "user", ON("")], ["0.30.2", "user", ON("")], ["0.30.2", "project", ON(" --scope workspace")],
+      ["0.30.2", "system", undefined], ["0.29.10", "user", undefined], ["0.29.10", "project", undefined],
+    ]) {
+      for (const id of ["doctor", "setup"]) {
+        const s = sandbox(t);
+        if (id === "doctor") fakeBin(s.root, "qwen", QWEN_FAKE("true")); else fakeQwenR129(s, path.join(s.root, "qwen.log"), { slow: "none" });
+        qwenAt(s, version);
+        const proj = path.join(s.root, "proj");
+        mkdirSync(proj, { recursive: true });
+        const file = put({ user: path.join(s.home, ".qwen", "settings.json"), project: path.join(proj, ".qwen", "settings.json"), system: path.join(s.root, "sys", "settings.json") }[where], OFF);
+        const env = where === "system" ? { ...s.env, QWEN_CODE_SYSTEM_SETTINGS_PATH: file } : s.env;
+        const o = { home: s.home, pkgDir: s.pkgDir, env, cwd: proj, agents: ["qwen"], runId: "v" };
+        const a = (id === "setup" ? await runSetup(o) : await runDoctor(o)).agents[0];
+        const at = `${id} ${version} ${where}`;
+        assert.equal(a.status, "FAIL", `${at}: ${JSON.stringify(a, null, 2)}`);
+        const [detail, fix] = tail ? [`qwen runs no hook: "disableAllHooks" is true in ${file}; ${tail[0]}`, tail[1]] : setToFalse(file);
+        assert.equal(a.checks.find((c) => c.name === "hook-registered")?.detail, detail, `${at}: ${JSON.stringify(a.checks)}`);
+        assert.equal(a.fix, fix, at);
+        assert.equal(readFileSync(file, "utf8"), OFF, `${at}: the user's settings file is never edited`);
+      }
+    }
+  });
+
+  test("[#1546] qwenHooksOff: the last qwen scope that sets disableAllHooks wins (system defaults, user, project, system), as Qwen Code 0.30.2 mergeSettings", (t) => {
+    const s = sandbox(t);
+    const proj = path.join(s.root, "proj");
+    const files = { defaults: path.join(s.root, "sys", "system-defaults.json"), user: path.join(s.home, ".qwen", "settings.json"),
+      project: path.join(proj, ".qwen", "settings.json"), system: path.join(s.root, "sys", "settings.json") };
+    const env = { ...s.env, QWEN_CODE_SYSTEM_SETTINGS_PATH: files.system };
+    for (const [set, wins] of [
+      [{ user: true, project: false }, undefined], // live 0.30.2: the hook ran
+      [{ user: false, project: true }, "project"],
+      [{ user: true, system: false }, undefined],
+      [{ project: false, system: true }, "system"],
+      [{ defaults: true }, "defaults"],
+      [{ defaults: true, user: false }, undefined],
+      [{ defaults: false, user: true }, "user"],
+    ]) {
+      for (const f of Object.values(files)) rmSync(f, { force: true });
+      for (const [k, v] of Object.entries(set)) put(files[k], JSON.stringify({ disableAllHooks: v }));
+      assert.equal(qwenHooksOff(env, s.home, proj), wins && setToFalse(files[wins])[0], JSON.stringify(set));
+    }
   });
 
   // GEM-WIN-1, CP-WIN-4 (D-WIN-BOM-2): the BOM + CRLF fixture for the two JSON hook files that are not codex's:

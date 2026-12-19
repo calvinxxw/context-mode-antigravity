@@ -23,6 +23,7 @@ import { ctxPurge } from "../src/core/tools/purge.ts";
 import { ctxDoctor } from "../src/core/tools/doctor.ts";
 import { ctxUpgrade } from "../src/core/tools/upgrade.ts";
 import { installExitGuard } from "../src/core/lifecycle/exit.ts";
+import * as lifecycle from "../src/core/lifecycle/exit.ts";
 import { INSTRUCTIONS } from "../src/entries/server.ts";
 import { AGENT_IDS } from "../src/core/contracts/agents.ts";
 import piExtension from "../src/entries/pi.ts";
@@ -131,6 +132,36 @@ describe("ADR-0004 server entry and exit guard", () => {
     assert.deepEqual(kills, [[process.pid, "SIGTERM"]]);
     t.mock.timers.tick(1);
     assert.deepEqual(kills, [[process.pid, "SIGTERM"], [process.pid, "SIGKILL"]]);
+  });
+
+  // D-1561-EXIT-DRAIN-1: the drain waits for the replies of the requests read before EOF; a cancelled request needs none,
+  // and a reply that never comes holds the exit EXIT_DRAIN_MS at most (under EXIT_SIGTERM_MS: GP9).
+  test("requestDrain: idle at once, waits for each read request's reply, drops a cancelled one, gives up after EXIT_DRAIN_MS", (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { requestDrain } = lifecycle;
+    const calls = [];
+    const d = requestDrain();
+    d.whenIdle(() => calls.push("idle-0"));
+    d.read({ jsonrpc: "2.0", id: 1, method: "initialize" });
+    d.read({ jsonrpc: "2.0", method: "notifications/initialized" });
+    d.read({ jsonrpc: "2.0", id: 2, method: "tools/call" });
+    d.read({ jsonrpc: "2.0", id: 3, method: "tools/call" });
+    d.whenIdle(() => calls.push("idle-1"));
+    d.sent({ jsonrpc: "2.0", id: 1, result: {} });
+    d.sent({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
+    d.read({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 3 } });
+    assert.deepEqual(calls, ["idle-0"]);
+    d.sent({ jsonrpc: "2.0", id: 2, result: {} });
+    assert.deepEqual(calls, ["idle-0", "idle-1"]);
+    d.read({ jsonrpc: "2.0", id: 4, method: "tools/call" });
+    d.whenIdle(() => calls.push("idle-2"));
+    t.mock.timers.tick(C.EXIT_DRAIN_MS - 1);
+    assert.deepEqual(calls, ["idle-0", "idle-1"]);
+    t.mock.timers.tick(1);
+    assert.deepEqual(calls, ["idle-0", "idle-1", "idle-2"]);
+    d.sent({ jsonrpc: "2.0", id: 4, result: {} });
+    assert.equal(calls.length, 3, "done runs once");
+    assert.ok(C.EXIT_DRAIN_MS < C.EXIT_SIGTERM_MS);
   });
 
   // D-CR2-SID-1: the MCP server uses the session id the hooks journal under, when the host exposes it.
@@ -580,6 +611,66 @@ describe("ADR-0007 call shape on every host", () => {
     await client.close();
   });
 
+  // #1531 (@BBQ4ever, Claude Code 2.1.347): on `claude --continue` (and `--resume` when the picker switches), Claude Code
+  // spawns the MCP server with CLAUDE_CODE_SESSION_ID set to a new, empty session id, then switches to the resumed one.
+  // Every hook of that process (SessionStart source "resume", UserPromptSubmit, PostToolUse) carries the resumed id in its
+  // payload and env, and CLAUDE_PID = the claude process, which is the MCP server's parent (live probe, 2.1.347). The
+  // tools/call _meta holds only claudecode/toolUseId and progressToken. ctx_resume({}) and ctx_search scope "session" read
+  // the session the hooks journal under; another Claude Code process in the same project keeps its own session.
+  test("#1531 claude-code: after --continue the server reads the session the hooks journal under, not the new empty one", async (t) => {
+    const home = join(root, "h1531");
+    const dir = join(home, "repo");
+    mkdirSync(dir, { recursive: true });
+    execFileSync("git", ["init", "-q", dir]);
+    const resumed = "eaf33cc9-6a19-4488-9f30-1271d0326a15";
+    const fresh = "fc288c84-40c2-458e-ae5d-0e537dd6daac";
+    const other = "6b1d0f3e-2c4a-4e9b-9a51-0d7c3e2f1a77";
+    const transcript = (sid) => join(home, ".claude", "projects", "-repo", sid + ".jsonl");
+    const hook = (claudePid, payload) => {
+      const r = spawnSync(process.execPath, [join(bundleDir, "hook.mjs"), "--agent", "claude-code"], {
+        cwd: dir, encoding: "utf8", input: JSON.stringify({ transcript_path: transcript(payload.session_id), cwd: dir, ...payload }),
+        env: { HOME: home, USERPROFILE: home, CLAUDE_PROJECT_DIR: dir, PATH: process.env.PATH ?? "", CLAUDECODE: "1",
+          CLAUDE_PID: String(claudePid), CLAUDE_CODE_SESSION_ID: payload.session_id, CLAUDE_CODE_ENTRYPOINT: "cli" },
+      });
+      assert.equal(r.status, 0, r.stderr);
+    };
+    // run 1: a first claude process (another pid) starts the session and journals one prompt
+    const firstPid = process.pid + 1;
+    hook(firstPid, { session_id: resumed, hook_event_name: "SessionStart", source: "startup" });
+    hook(firstPid, { session_id: resumed, prompt_id: "p-1", permission_mode: "default", hook_event_name: "UserPromptSubmit", prompt: "rewrite the yakshaver parser" });
+    // run 2, `claude --continue`: this process is the claude process; its server env holds the new empty id
+    const client = spawnBundle(join(bundleDir, "server.mjs"), {
+      HOME: home, USERPROFILE: home, CLAUDE_PROJECT_DIR: dir, PATH: process.env.PATH ?? "", CLAUDECODE: "1",
+      CLAUDE_CODE_SESSION_ID: fresh, CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS: fresh, CLAUDE_CODE_ENTRYPOINT: "cli",
+    }, ["--agent", "claude-code"], { cwd: dir });
+    t.after(() => client.kill());
+    await client.request("server/discover", { _meta: CC_ENVELOPE });
+    hook(process.pid, { session_id: resumed, hook_event_name: "SessionStart", source: "resume", seconds_since_last_response: 1, context_tokens: 15, prompt_cache_likely_expired: false, estimated_cache_write_usd: 0.0001 });
+    hook(process.pid, { session_id: resumed, prompt_id: "p-2", permission_mode: "default", hook_event_name: "UserPromptSubmit", prompt: "now add the wombat fixtures" });
+    const big = Array.from({ length: 300 }, (_, i) => `commit ${i.toString(16).padStart(40, "0")} r1531 line ${i}`).join("\n");
+    hook(process.pid, { session_id: resumed, permission_mode: "default", hook_event_name: "PostToolUse", tool_name: "Bash",
+      tool_input: { command: "git log" }, tool_use_id: "toolu_3", tool_response: { stdout: big, stderr: "", interrupted: false, isImage: false } });
+    // a second Claude Code process in the same project starts its own session
+    hook(process.ppid, { session_id: other, hook_event_name: "SessionStart", source: "startup" });
+    hook(process.ppid, { session_id: other, prompt_id: "p-3", permission_mode: "default", hook_event_name: "UserPromptSubmit", prompt: "bump the kestrel dependency" });
+    let n = 4;
+    const call = (name, args) => client.request("tools/call", { name, arguments: args, _meta: { "claudecode/toolUseId": "toolu_" + n++, progressToken: n } });
+    let text = "";
+    for (const end = Date.now() + 5000; ;) {
+      text = (await call("ctx_resume", {})).content[0].text;
+      if (text.includes("wombat fixtures") || Date.now() > end) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.notEqual(text, C.RESUME_EMPTY_LINE, "ctx_resume({}) read the new empty session");
+    assert.ok(text.includes('session="' + resumed + '"'), text);
+    assert.ok(text.includes("now add the wombat fixtures") && text.includes("rewrite the yakshaver parser"), text);
+    assert.ok(!text.includes("kestrel"), "another process's session: " + text);
+    const hit = await call("ctx_search", { queries: ["r1531 line 255"], scope: "session" });
+    assert.notEqual(hit.isError, true, hit.content[0].text);
+    assert.ok(hit.content[0].text.includes("r1531 line 255"), hit.content[0].text);
+    await client.close();
+  });
+
   // #1457 follow-up 2, reported by @Lcstyle: the hooks leave a store from <= 2.2.13 at version 9 (D-1457-HOOK-DEFER-3),
   // and the server ran the v10 step (CREATE INDEX idx_events_session_seq_state, about 30 s once on a 113k-row store) in
   // the journal open of its first ctx_* call, on its main thread: that reply and every other request waited, and the
@@ -683,6 +774,98 @@ describe("ADR-0007 call shape on every host", () => {
     assert.deepEqual(done.rows.slice(at.rows.length).map((row) => row.body), ["r1457 hook row"], "the writer's row is kept");
     const second = await client.request("tools/call", { name: "ctx_search", arguments: { queries: ["line"] }, _meta: CC_ENVELOPE });
     assert.notEqual(second.isError, true, second.content[0].text);
+    await client.close();
+  });
+
+  // #1524, reported by @Lcstyle: the first ctx_* call took 12-18 minutes, all of it retention (one scan of the chunks,
+  // trigram and line_units tables per expired source, inside the first call's store open). Retention is heavy store work,
+  // so it runs after the reply (D-1457-AFTER-REPLY-1), and it still deletes the same sources: the expired ones, no row of
+  // a recent source, and no chunk, trigram row or line unit left without its source.
+  function seed1524(live, expired, rows) {
+    const home = join(root, "h1524");
+    const dir = join(home, "repo");
+    mkdirSync(dir, { recursive: true });
+    execFileSync("git", ["init", "-q", dir]);
+    const env = { HOME: home, USERPROFILE: home, CLAUDE_PROJECT_DIR: dir, PATH: process.env.PATH ?? "" };
+    const boot = { session_id: "boot", transcript_path: join(home, "t.jsonl"), cwd: dir, permission_mode: "default", hook_event_name: "SessionStart", source: "startup" };
+    const hook = spawnSync(process.execPath, [join(bundleDir, "hook.mjs"), "--agent", "claude-code"], { cwd: dir, env, encoding: "utf8", input: JSON.stringify(boot) });
+    assert.equal(hook.status, 0, hook.stderr);
+    const base = join(home, ".context-mode", "projects");
+    const dbPath = join(base, readdirSync(base)[0], "context.db");
+    const db = new DatabaseSync(dbPath);
+    try {
+      const now = Date.now();
+      const old = now - (C.RETENTION_IDLE_DAYS + 10) * C.MS_PER_DAY;
+      const src = db.prepare("INSERT INTO sources(session_id, worktree, agent, kind, label, bytes_total, chunk_count, created_ts, created_at, accessed_ts) VALUES ('s-1524', ?, 'claude-code', 'content', ?, ?, ?, ?, '1970-01-01T00:00:00Z', ?)");
+      const chunk = db.prepare("INSERT INTO chunks(source_id, session_id, worktree, agent, ord, body, title) VALUES (?, 's-1524', ?, 'claude-code', ?, ?, ?)");
+      const tri = db.prepare("INSERT INTO chunks_tri(rowid, body, title) VALUES (?, ?, ?)");
+      const unit = db.prepare("INSERT INTO line_units(body, source_id, session_id, ord) VALUES (?, ?, 's-1524', ?)");
+      const span = db.prepare("UPDATE sources SET unit_lo = ?, unit_hi = ? WHERE id = ?");
+      db.exec("BEGIN");
+      for (let i = 0; i < live + expired; i++) {
+        // Expired sources sit between the recent ones, as real retention finds them.
+        const gone = i < 2 * Math.min(live, expired) ? i % 2 === 0 : expired > live;
+        const label = (gone ? "gone-" : "live-") + i;
+        const word = gone ? "expiredword" : "keptword";
+        const ts = gone ? old - i : now - i;
+        const id = Number(src.run(dir, label, rows * 300, rows, ts, ts).lastInsertRowid);
+        let lo = null;
+        let hi = null;
+        for (let k = 0; k < rows; k++) {
+          const body = (word + " " + label + " row " + k + " ").padEnd(300, "lorem ipsum dolor sit amet ");
+          const rid = Number(chunk.run(id, dir, k, body, "Heading " + k).lastInsertRowid);
+          tri.run(rid, body, "Heading " + k);
+          hi = Number(unit.run(body.slice(0, 120), id, k).lastInsertRowid);
+          lo ??= hi;
+        }
+        span.run(lo, hi, id);
+      }
+      db.exec("COMMIT");
+    } finally {
+      db.close();
+    }
+    return { env, dir, dbPath };
+  }
+  const read1524 = (dbPath) => {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const n = (sql) => db.prepare(sql).get().n;
+      return {
+        expired: n("SELECT COUNT(*) AS n FROM sources WHERE label LIKE 'gone-%'"),
+        live: n("SELECT COUNT(*) AS n FROM sources WHERE label LIKE 'live-%'"),
+        liveChunks: n("SELECT COUNT(*) AS n FROM chunks WHERE chunks MATCH 'keptword'"),
+        liveUnits: n("SELECT COUNT(*) AS n FROM line_units WHERE line_units MATCH 'keptword'"),
+        liveTri: n("SELECT COUNT(*) AS n FROM chunks_tri WHERE chunks_tri MATCH 'keptword'"),
+        orphanChunks: n("SELECT COUNT(*) AS n FROM chunks WHERE source_id NOT IN (SELECT id FROM sources)"),
+        orphanUnits: n("SELECT COUNT(*) AS n FROM line_units WHERE source_id NOT IN (SELECT id FROM sources)"),
+        goneTri: n("SELECT COUNT(*) AS n FROM chunks_tri WHERE chunks_tri MATCH 'expiredword'"),
+      };
+    } finally {
+      db.close();
+    }
+  };
+
+  test("#1524 claude-code: the first ctx_execute on a store with many expired sources replies before retention; the server deletes the same expired sources after the reply and keeps every recent row", { timeout: 60000 }, async (t) => {
+    const [live, expired, rows] = [40, 60, 20];
+    const s = seed1524(live, expired, rows);
+    const kept = { live, liveChunks: live * rows, liveUnits: live * rows, liveTri: live * rows, orphanChunks: 0, orphanUnits: 0 };
+    assert.deepEqual(read1524(s.dbPath), { expired, ...kept, goneTri: expired * rows });
+    const client = spawnBundle(join(bundleDir, "server.mjs"), s.env, ["--agent", "claude-code"], { cwd: s.dir });
+    t.after(() => client.kill());
+    await client.request("server/discover", { _meta: CC_ENVELOPE });
+    const r = await client.request("tools/call", { name: "ctx_execute", arguments: { language: "javascript", code: "console.log('r1524 first call')" }, _meta: CC_ENVELOPE });
+    assert.notEqual(r.isError, true, r.content[0].text);
+    assert.ok(r.content[0].text.includes("r1524 first call"), r.content[0].text);
+    assert.equal(read1524(s.dbPath).expired, expired, "the first reply came back before retention: no expired source is deleted inside the call");
+    let done = read1524(s.dbPath);
+    for (const end = Date.now() + 4 * C.DB_TIMEOUT_MS; done.expired > 0 && Date.now() < end; ) {
+      await new Promise((res) => setTimeout(res, 50));
+      done = read1524(s.dbPath);
+    }
+    assert.deepEqual(done, { expired: 0, ...kept, goneTri: 0 }, "after the reply the expired sources and all their rows go, every recent row stays");
+    const found = await client.request("tools/call", { name: "ctx_search", arguments: { queries: ["keptword"] }, _meta: CC_ENVELOPE });
+    assert.notEqual(found.isError, true, found.content[0].text);
+    assert.ok(found.content[0].text.includes("keptword"), found.content[0].text);
     await client.close();
   });
 
@@ -891,6 +1074,45 @@ describe("ADR-0007 call shape on every host", () => {
     await client.close();
   });
 
+  // #1529 (@GratefulDave, 2.2.20, darwin-arm64): `context-mode server --agent omp` (and --agent pi), started in the git
+  // workspace, answered every tool call with "Project source pi:ctx.cwd is missing. Fix: run ctx_doctor." (58 B), and
+  // ctx_doctor D7 said FAIL. pi and omp declare pi:ctx.cwd (ADR-0026; docs/architecture/modules/02-store.md project source
+  // table). On the MCP route the dir the server works in is workspaceCwdOf (the host's _meta workspace, else the spawn cwd,
+  // never the bundle dir), the same one source the hook path passes as piCwd (D-HA-PI-PROJECT-1); D7 compares the project
+  // worktree against it (D-R38-PI-D7-1). A server spawned in its own bundle dir still has no project.
+  const hello1529 = async (client, agent) => {
+    await client.request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: agent, version: "0" } });
+    client.notify("notifications/initialized");
+  };
+  for (const agent of ["omp", "pi"]) {
+    test(`[#1529] ${agent}: a server started in the workspace resolves the project: ctx_doctor D7 PASS and ctx_index answers`, { timeout: 60000 }, async (t) => {
+      const work = join(root, `ws-1529-${agent}`);
+      mkdirSync(work);
+      execFileSync("git", ["init", "-q", work]);
+      writeFileSync(join(work, "notes-1529.md"), "# Notes\nthe workspace file of #1529\n");
+      const client = spawnBundle(join(bundleDir, "server.mjs"), { HOME: root, USERPROFILE: root, PATH: process.env.PATH ?? "" }, ["--agent", agent], { cwd: work });
+      t.after(() => client.kill());
+      await hello1529(client, agent);
+      const doc = await client.request("tools/call", { name: "ctx_doctor", arguments: {} });
+      const report = doc.content[0].text;
+      assert.ok(report.includes("| D7 project and worktree | PASS |"), `D7 passes for the workspace the server runs in:\n${report}`);
+      assert.ok(!report.includes("pi:ctx.cwd is missing"), report);
+      const idx = await client.request("tools/call", { name: "ctx_index", arguments: { path: "notes-1529.md" } });
+      assert.notEqual(idx.isError, true, idx.content[0].text);
+      await client.close();
+    });
+  }
+
+  test("[#1529] omp: a server spawned in its own bundle dir has no project: NO_PROJECT, never the plugin dir as a project", { timeout: 60000 }, async (t) => {
+    const client = spawnBundle(join(bundleDir, "server.mjs"), { HOME: root, USERPROFILE: root, PATH: process.env.PATH ?? "" }, ["--agent", "omp"], { cwd: bundleDir });
+    t.after(() => client.kill());
+    await hello1529(client, "omp");
+    const idx = await client.request("tools/call", { name: "ctx_index", arguments: { content: "one line", source: "t-1529" } });
+    assert.equal(idx.isError, true, idx.content[0].text);
+    assert.equal(idx.content[0].text, ERROR_TEXT.NO_PROJECT.replace("<kind>", "pi:ctx.cwd"));
+    await client.close();
+  });
+
   // D-WIN-EXIT-1 (CI runs 48820781929, 48527793063: "bundle did not exit in 2000ms" on windows-latest). The trace of all 31
   // red probe runs: stdin EOF, then shutdown's closeDb ran PRAGMA wal_checkpoint(PASSIVE) and the last-connection close,
   // each a sync fsync on the main thread; a throttled runner disk took 0.38-4.9 s, past GP9 "exit < 2 s"
@@ -926,6 +1148,81 @@ describe("ADR-0007 call shape on every host", () => {
     try {
       const row = db.prepare("SELECT count(*) AS n FROM events WHERE tool = 'ctx_index'").get();
       assert.equal(row.n, 1, "the journal row of the call survives the exit (WAL replay)");
+    } finally {
+      db.close();
+    }
+  });
+
+  // #1561 D-1561-EXIT-DRAIN-1 (DeepSeek Harness batch client, 2.2.21 regression from 2.2.20): a client writes initialize,
+  // notifications/initialized and a tools/call, then closes stdin. Since the own-call journal row went to a writer thread
+  // (f9c55474), the call awaits a thread round trip, so stdin 'end' ran first: the transport closed and the guard sent
+  // SIGTERM before the accepted call's reply was written. Every request read before EOF gets its reply, then the exit.
+  test("[D-1561-EXIT-DRAIN-1] a request read before stdin EOF gets its reply before the exit (write, then close stdin)", { timeout: 60000 }, () => {
+    const work = join(root, "eof-drain");
+    mkdirSync(work);
+    execFileSync("git", ["init", "-q", work]);
+    const input = [
+      { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "eof-drain", version: "0" } } },
+      { jsonrpc: "2.0", method: "notifications/initialized" },
+      { jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "ctx_search", arguments: { queries: ["marker"] } } },
+      { jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "ctx_index", arguments: { content: "EOF_DRAIN_CANARY", source: "eof-drain" } } },
+    ].map((m) => JSON.stringify(m) + "\n").join("");
+    for (let run = 0; run < 3; run++) {
+      const t0 = Date.now();
+      const r = spawnSync(process.execPath, [join(bundleDir, "server.mjs"), "--agent", "opencode"], {
+        input, cwd: work, encoding: "utf8", timeout: 30000, env: { ...process.env, HOME: root, USERPROFILE: root },
+      });
+      const ms = Date.now() - t0;
+      const ids = r.stdout.split("\n").filter(Boolean).map((l) => JSON.parse(l).id).filter((id) => id !== undefined);
+      assert.deepEqual(ids.sort((a, b) => a - b), [1, 10, 11], `run ${run}: replies ${ids} (stderr ${r.stderr})`);
+      assert.ok(ms < 1000 + C.EXIT_SIGTERM_MS, `run ${run}: exit took ${ms} ms`);
+    }
+  });
+
+  // D-WIN-EXIT-1 open item, T-F5 (CI probe run 49312616594: 1 in 350 Windows closes over 2000 ms). The trace of all 4 slow
+  // closes: the own-call journal row of a cancelled ctx_execute was in its COMMIT (one WAL fsync, synchronous FULL) when
+  // stdin EOF came; that COMMIT took 1.6-4.6 s on the main thread, so 'end' and SIGTERM waited for it. The preload stands
+  // in for that disk on every OS: the COMMIT of the ctx_execute journal row sleeps 3 s. GP9 holds with the write in
+  // flight, and a row committed before it survives (ADR-0002 transaction model: a COMMIT that has not ended leaves no row).
+  test("[D-WIN-EXIT-1] GP9: a journal COMMIT in flight at stdin EOF on a 3 s disk still exits in 2 s; the committed row survives", { timeout: 60000 }, async (t) => {
+    const work = join(root, "win-exit-inflight");
+    mkdirSync(work);
+    execFileSync("git", ["init", "-q", work]);
+    const mark = join(root, "inflight-commit-started");
+    const preload = join(root, "slow-journal-commit.mjs");
+    writeFileSync(preload, [
+      "import { DatabaseSync, StatementSync } from 'node:sqlite';",
+      "import { writeFileSync } from 'node:fs';",
+      "let row = false;",
+      "const nap = new Int32Array(new SharedArrayBuffer(4));",
+      "const run = StatementSync.prototype.run;",
+      "StatementSync.prototype.run = function (...a) { if (this.sourceSQL.startsWith('INSERT INTO events') && a[4] === 'ctx_execute') row = true; return run.apply(this, a); };",
+      "const exec = DatabaseSync.prototype.exec;",
+      "DatabaseSync.prototype.exec = function (sql) { if (row && sql === 'COMMIT') { row = false; writeFileSync(" + JSON.stringify(mark) + ", 'x'); Atomics.wait(nap, 0, 0, 3000); } return exec.call(this, sql); };",
+    ].join("\n"));
+    const env = { HOME: root, USERPROFILE: root, NODE_OPTIONS: "--import=" + pathToFileURL(preload).href };
+    const projects = join(root, ".context-mode", "projects");
+    const had = existsSync(projects) ? readdirSync(projects) : [];
+    const client = spawnBundle(join(bundleDir, "server.mjs"), env, ["--agent", "opencode"], { cwd: work });
+    t.after(() => client.kill());
+    await client.request("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "win-exit-inflight", version: "0" } }); // id 1
+    const r = await client.request("tools/call", { name: "ctx_index", arguments: { content: "WIN_INFLIGHT_CANARY value=1457", source: "win-exit" } }); // id 2
+    assert.notEqual(r.isError, true, r.content[0].text);
+    // T-F5: a ctx_execute with a live child, cancelled; its journal row is written after the tree kill. id 3.
+    client.request("tools/call", { name: "ctx_execute", arguments: { language: "javascript", code: "setInterval(() => {}, 1000)" } }).catch(() => {});
+    await new Promise((res) => setTimeout(res, 300));
+    client.notify("notifications/cancelled", { requestId: 3 });
+    const t0 = Date.now();
+    while (!existsSync(mark) && Date.now() - t0 < 15000) await new Promise((res) => setTimeout(res, 5));
+    assert.ok(existsSync(mark), "the ctx_execute journal COMMIT is in flight when stdin ends");
+    await client.close(); // throws "bundle did not exit in 2000ms" when the exit waits on the in-flight COMMIT
+    const key = readdirSync(projects).filter((d) => !had.includes(d));
+    assert.equal(key.length, 1, key.join(","));
+    const db = new DatabaseSync(join(projects, key[0], "context.db"));
+    try {
+      assert.equal(db.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
+      const row = db.prepare("SELECT count(*) AS n FROM events WHERE tool = 'ctx_index'").get();
+      assert.equal(row.n, 1, "the row committed before EOF survives the exit");
     } finally {
       db.close();
     }

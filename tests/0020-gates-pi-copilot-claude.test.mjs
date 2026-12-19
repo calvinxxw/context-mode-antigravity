@@ -3,17 +3,22 @@
 // Merged by ADR-0024 from 7 files (see docs/architecture/TEST-LAYOUT.md). One describe block per old file; test names are unchanged.
 // pi-gate is serial because its tests call process.chdir; the other blocks use own temp dirs and explicit env, so they run concurrently.
 import { describe, test } from "node:test";
-import { CONC } from "./_lib/concurrency.mjs";
 import assert from "node:assert/strict";
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { TOOL_ORDER } from "../src/core/contracts/constants.ts";
-import { buildRegistry, isOwnHookCommand, runDoctor, runRemove, runSetup } from "../src/setup/index.ts";
+import { buildRegistry, isOwnHookCommand, runDoctor as doctorCall, runRemove, runSetup as setupCall } from "../src/setup/index.ts";
+import { inFlight } from "./_lib/timing.mjs";
 import { createHash } from "node:crypto";
 import { generateManifests } from "../build/manifests.ts";
 import { renderSkill, SETUP_NODE } from "../src/setup/registry.ts";
 import { askCodexHome, codexHomeFromReply, codexKeyDir, codexTrustEntries } from "../src/setup/codex-trust.ts";
+
+// Every setup and doctor call of this file, counted while in flight (see the last block).
+const verifies = inFlight();
+const runSetup = verifies.wrap(setupCall);
+const runDoctor = verifies.wrap(doctorCall);
 
 describe("ADR-0020 pi gate (D-NI-PI-GATE-1)", () => {
   // serial: tests call process.chdir.
@@ -168,6 +173,50 @@ createInterface({ input: process.stdin }).on("line", (l) => {
     assert.equal(d.fix, "pi update npm:context-mode", JSON.stringify(d, null, 2));
   });
 
+  // #1520 (real pi 1.10.0, temp HOME, 2.2.20 and main): pi reads PI_CODING_AGENT_DIR (D-WIN-PIDIR-1), and doctor, upgrade
+  // and the hook gate follow it, but setup's v1 scan read <home>/.pi/agent. A 1.x npm:context-mode in the custom dir: setup
+  // and doctor PASSed while pi still loaded 1.0.169. The reverse (the 1.x entry in ~/.pi/agent, the custom dir in use):
+  // setup ran `pi update npm:context-mode`, pi answered "No matching package found" and exited 1, and that command came back
+  // as the fix. Setup scans the dir pi uses, as doctor does.
+  function piCustom1520(t, v1In) {
+    const s = sandbox(t);
+    const log = path.join(s.root, "pi.log");
+    const custom = path.join(s.root, "pi-custom");
+    const v1Dir = v1In === "custom" ? custom : s.agent;
+    const npmPkg = path.join(v1Dir, "npm", "node_modules", "context-mode", "package.json");
+    put(npmPkg, { name: "context-mode", version: "1.0.169" });
+    put(path.join(v1Dir, "settings.json"), { packages: ["npm:context-mode"] });
+    if (v1In !== "custom") put(path.join(custom, "settings.json"), { packages: [s.pkgDir] });
+    // pi updates the package in the dir it uses (PI_CODING_AGENT_DIR); one that is not there is "No matching package found".
+    const update = v1In === "custom"
+      ? `printf '%s' '{"name":"context-mode","version":"2.2.18"}' > "${npmPkg}"`
+      : `echo "Error: No matching package found for npm:context-mode" >&2; exit 1`;
+    writeFileSync(path.join(s.root, "bin", "pi"), `#!/bin/sh\necho "$*" >> "${log}"\ncase "$1" in\n  list) echo "User packages:"; echo "  context-mode" ;;\n  install) exit 7 ;;\n  update) ${update} ;;\nesac\nexit 0\n`);
+    const updates = () => (existsSync(log) ? readFileSync(log, "utf8").split("\n").filter((l) => l.startsWith("update")) : []);
+    return { ...s, env: { ...s.env, PI_CODING_AGENT_DIR: custom }, npmPkg, updates };
+  }
+
+  test("[#1520] setup reads PI_CODING_AGENT_DIR: a 1.x npm:context-mode there gets pi's own `pi update npm:context-mode`; doctor then PASSes (D-WIN-PIDIR-1, #1506)", SKIP_SH, async (t) => {
+    const s = piCustom1520(t, "custom");
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["pi"], runId: "p1520" });
+    const a = res.agents[0];
+    assert.equal(a.status, "PASS", JSON.stringify(a, null, 2));
+    assert.deepEqual(s.updates(), ["update npm:context-mode"], "setup runs pi's own update for the dir pi uses");
+    assert.equal(JSON.parse(readFileSync(s.npmPkg, "utf8")).version, "2.2.18");
+    const d = await doctor(s);
+    assert.equal(d.status, "PASS", JSON.stringify(d, null, 2));
+  });
+
+  test("[#1520] setup with PI_CODING_AGENT_DIR set runs no `pi update` for a 1.x entry in ~/.pi/agent, a dir pi does not read; setup and doctor PASS (D-WIN-PIDIR-1)", SKIP_SH, async (t) => {
+    const s = piCustom1520(t, "home");
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["pi"], runId: "p1520r" });
+    const a = res.agents[0];
+    assert.equal(a.status, "PASS", JSON.stringify(a, null, 2));
+    assert.deepEqual(s.updates(), []);
+    const d = await doctor(s);
+    assert.equal(d.status, "PASS", JSON.stringify(d, null, 2));
+  });
+
   test("[D-NI-PI-GATE-1] doctor: a filter on another package is not ours -> PASS", SKIP_SH, async (t) => {
     const s = sandbox(t);
     put(s.user, { packages: [s.pkgDir, { source: "npm:other-pkg", extensions: [] }] });
@@ -234,9 +283,11 @@ createInterface({ input: process.stdin }).on("line", (l) => {
   });
 });
 
-// Independent blocks (own temp dirs, no process-wide state). At most 2 blocks run at once, and the Copilot block runs its tests one after another:
-// its host stubs answer under the 10 s verify timeout of src/setup/engine.ts, and 7 blocks at once starved them on a loaded machine (D-TEST-LAYOUT-1).
-describe("ADR-0020 gates (concurrent blocks)", { concurrency: CONC === true ? 2 : 1 }, () => {
+// Independent blocks (own temp dirs, no process-wide state) that run one after another, and so do their tests
+// (D-CI-TIMING-GATES-1): a setup or doctor call waits on its host stubs and MCP server with the 10 s verify timeout of
+// src/setup/engine.ts on this process's event loop, and the sync hook rounds of a call that ran beside it held that loop
+// past the timeout on a loaded runner. The CLI runs one agent after another too.
+describe("ADR-0020 gates (blocks in order)", { concurrency: 1 }, () => {
   describe("ADR-0020 Copilot CLI hooks enabled", { concurrency: 1 }, () => {
     // D-HF-COPILOT-ENABLED-1: Copilot CLI 1.0.105 does not run a hook whose key is in settings.json `disabledHooks`
     // (live-proven in tests/e2e/copilot-cli-fire.test.mjs). Setup removes our own keys; doctor FAILs with a one-line fix.
@@ -383,7 +434,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
     });
   });
 
-  describe("ADR-0020 Claude Code hooks run", { concurrency: CONC }, () => {
+  describe("ADR-0020 Claude Code hooks run", { concurrency: 1 }, () => {
     // tests/setup/claude-code-hooks-run.test.mjs
     // D-CC-HOOKS-RUN-1. Claude Code 2.1.274 (live spike): the plugin hooks never run when the plugin is installed but
     // disabled (`claude plugin list` shows "Status: disabled") or when `disableAllHooks: true` is set in a settings file.
@@ -500,7 +551,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
     });
   });
 
-  describe("ADR-0020 Codex trust key dir", { concurrency: CONC }, () => {
+  describe("ADR-0020 Codex trust key dir", { concurrency: 1 }, () => {
     // tests/setup/codex-trust-key.test.mjs
     // D-WIN-CODEX-KEY-1: the [hooks.state."<key>"] key must equal the `key` Codex prints in hooks/list. Probed on Codex 0.156.1:
     // the default ~/.codex is used as spelled (a symlinked HOME is not resolved); $CODEX_HOME is canonicalised; the key is
@@ -604,7 +655,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
     });
   });
 
-  describe("ADR-0020 OpenCode plugin gate", { concurrency: CONC }, () => {
+  describe("ADR-0020 OpenCode plugin gate", { concurrency: 1 }, () => {
     // D-HF-OPENCODE-GATE-1: OpenCode 1.19.5 loads every entry of the `plugin` list (config.plugin_origins) and skips an
     // entry whose file is missing without an error, so hooks silently do not run. Two ways our hooks stop or double:
     //  - a stale own path entry (the package moved or was upgraded): the file is gone, the hooks never run;
@@ -1018,7 +1069,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
     });
   });
 
-  describe("ADR-0020 OpenCode plugin entry path", { concurrency: CONC }, () => {
+  describe("ADR-0020 OpenCode plugin entry path", { concurrency: 1 }, () => {
     // OC-WIN-4 (D-WIN-OCENTRY-1, D-OC2-ENTRY-1): the opencode plugin entry is the absolute package dir, written bare.
     // OpenCode 1.19.4 (binary strings, resolver for config `plugin` entries): a value that is `file://`, starts with `.`,
     // is absolute, or starts with a drive letter + `:` + `\` or `/` is a file entry, and an absolute or drive-letter
@@ -1053,7 +1104,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
     });
   });
 
-  describe("ADR-0020 hook entry survives a node or package path change", { concurrency: CONC }, () => {
+  describe("ADR-0020 hook entry survives a node or package path change", { concurrency: 1 }, () => {
     // Z-WIN-4 (D-WIN-HOOKMERGE-1): setup finds its own hook entries by a stable marker (hook.mjs ... --agent <id>), not by the
     // full command. When the node path or the package dir changes between runs (node upgrade, C:\ vs c:\, nvm-windows switch,
     // 8.3 short name), the old own entry is replaced, not left next to the new one. Runs on every OS: both package dirs are
@@ -1132,5 +1183,17 @@ createInterface({ input: process.stdin }).on("line", (l) => {
       assert.equal(isOwnHookCommand("context-mode hook zcode PreToolUse", "zcode"), false, "v1 command is not this marker");
       assert.equal(isOwnHookCommand(5, "zcode"), false);
     });
+  });
+});
+
+// D-HF-COPILOT-ENABLED-1 CI reds (macOS node 24 and 26: "mcp: no MCP answer before timeout" at the Copilot baseline). A
+// setup or doctor call waits on its MCP server with a 10 s timer on this process's event loop (src/setup/engine.ts
+// mcpCheck, VERIFY_TIMEOUT_MS), and runs its hook rounds as a sync spawnSync chain. Repro (kiro setup, fake server, temp
+// HOME): alone PASS in 1.5 s; with an 11 s sync hold on the same loop FAIL "no MCP answer before timeout" in 11.8 s.
+// The CLI runs one agent after another; two calls in flight in one test process share the loop, so the hook rounds of
+// one run out the MCP timer of the other on a loaded runner. Runs after every block above (top-level blocks run in order).
+describe("ADR-0020 gates: one setup verify at a time", () => {
+  test("no two setup or doctor calls of this file are in flight at once, so no hook round holds another call's MCP timer", () => {
+    assert.equal(verifies.most, 1, `${verifies.most} setup or doctor calls were in flight at once`);
   });
 });

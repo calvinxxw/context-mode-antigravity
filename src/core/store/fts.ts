@@ -6,7 +6,7 @@
 // M2: ftsInsert returns the new id (D-M2-1); ftsQueryTimeline (ADR-0009 §8.1, DECISIONS-r9 M14-M18,
 // D-M2-3, D-M2-T3-1); rankTexts, the in-memory BM25 form selectChunksInMemory calls (impl/05 §5 step 2).
 import { CtxError } from "../contracts/errors.ts";
-import { DECISION_SOURCE, ECHO_MAX_BYTES, INDEX_WRITE_CHUNK, LABEL_PREVIEW_BYTES, MEMORY_LABEL_PREFIX, RECALL_QUERY_MAX_TERMS, RRF_K, SNIPPET_MAX_BYTES, SOURCE_HANDLE_MAX_DIGITS } from "../contracts/constants.ts";
+import { DECISION_SOURCE, ECHO_MAX_BYTES, INDEX_WRITE_CHUNK, LABEL_PREVIEW_BYTES, MEMORY_LABEL_PREFIX, RECALL_QUERY_MAX_TERMS, RRF_K, SNIPPET_CODE_MAX_BYTES, SNIPPET_MAX_BYTES, SOURCE_HANDLE_MAX_DIGITS } from "../contracts/constants.ts";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { Chunk, DbHandle, Hit, ProjectContext, SearchScope, SourceRow, TimelineRow, UnitCandidate } from "../contracts/types.ts";
 import { withWrite } from "./db.ts";
@@ -178,8 +178,8 @@ export function insertChunks(db: DbHandle, id: number, src: SourceDraft, chunks:
   }
 }
 
-// The chunks a delete reaches: one source by id, every source with one label, or all of them.
-export type ChunkScope = { sourceId: number } | { label: string } | "all";
+// The chunks a delete reaches: one source by id, every source with one label, every source one session indexed, or all of them.
+export type ChunkScope = { sourceId: number } | { label: string } | { session: string } | "all";
 
 // The one place chunk text leaves the store: porter rows, trigram rows and line units go together (D-SEARCH-4).
 // Source rows stay with the caller. Returns the chunk rows deleted.
@@ -190,13 +190,24 @@ export function deleteChunkRows(raw: DatabaseSync, scope: ChunkScope): number {
     raw.exec("UPDATE sources SET unit_lo = NULL, unit_hi = NULL WHERE unit_lo IS NOT NULL");
     return Number(raw.prepare("DELETE FROM chunks").run().changes);
   }
+  // D-1527-PURGE-SESSION-1: the session form finds its sources by idx_sources_session.
   const [where, arg, own] = "sourceId" in scope
     ? ["source_id = ?", scope.sourceId, "id = ?"]
-    : ["source_id IN (SELECT id FROM sources WHERE label = ?)", scope.label, "label = ?"];
+    : "label" in scope
+      ? ["source_id IN (SELECT id FROM sources WHERE label = ?)", scope.label, "label = ?"]
+      : ["source_id IN (SELECT id FROM sources WHERE session_id = ?)", scope.session, "session_id = ?"];
   raw.prepare(TRI_DELETE + " WHERE " + where).run(arg);
   raw.prepare("DELETE FROM line_units WHERE " + where).run(arg);
   raw.prepare("UPDATE sources SET unit_lo = NULL, unit_hi = NULL WHERE " + own).run(arg); // D-1401-UNITS-SPAN-1
   return Number(raw.prepare("DELETE FROM chunks WHERE " + where).run(arg).changes);
+}
+
+// D-1524-RETENTION-SET-1 (#1524): the same three deletes for every source whose id is in the temp table `gone`, one
+// pass per table. The { sourceId } form scans each table once per source (source_id is UNINDEXED), so a store with many
+// expired sources paid that scan many times. Retention runs these on its own connection (store/cleanup.ts, deferred.ts).
+export function setChunkDeletes(gone: string): string[] {
+  const where = " WHERE source_id IN (SELECT id FROM " + gone + ")";
+  return [TRI_DELETE + where, "DELETE FROM line_units" + where, "DELETE FROM chunks" + where];
 }
 
 // One source's chunks leave both tables (porter and trigram). Returns the chunk rows deleted.
@@ -263,7 +274,8 @@ function trigramMatch(q: string): string {
 }
 
 // Levenshtein distance with a cut-off: returns max + 1 when the distance is over max.
-function editDistance(a: string, b: string, max: number): number {
+// a and b are strings or code-point arrays (typoTerms passes an array only for a word with a letter outside the BMP).
+function editDistance(a: string | readonly string[], b: string | readonly string[], max: number): number {
   if (Math.abs(a.length - b.length) > max) return max + 1;
   let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
   for (let i = 1; i <= a.length; i++) {
@@ -323,10 +335,12 @@ function typoTerms(db: DbHandle, words: string[]): string[] | null {
   // (same candidates, same term order as one read per stem).
   const near = stmt(db.raw, "SELECT term, doc, length(term) AS n FROM chunks_vocab WHERE length(term) BETWEEN ? AND ?");
   const stems = queryStems(words.join(" "));
-  const miss = stems.map((stem) => has.get(stem) === undefined && [...stem].length >= TYPO_MIN_LEN);
+  // Lengths in code points: the length(term) window below counts characters, not UTF-16 units.
+  const lens = stems.map((stem) => [...stem].length);
+  const miss = stems.map((stem, i) => has.get(stem) === undefined && lens[i] >= TYPO_MIN_LEN);
   if (!miss.includes(true)) return null;
-  const lens = stems.filter((_, i) => miss[i]).map((stem) => stem.length);
-  const rows = near.all(Math.min(...lens) - TYPO_MAX_DIST, Math.max(...lens) + TYPO_MAX_DIST) as unknown as Array<{ term: string; doc: number; n: number }>;
+  const missLens = lens.filter((_, i) => miss[i]);
+  const rows = near.all(Math.min(...missLens) - TYPO_MAX_DIST, Math.max(...missLens) + TYPO_MAX_DIST) as unknown as Array<{ term: string; doc: number; n: number }>;
   let changed = false;
   const out: string[] = [];
   stems.forEach((stem, i) => {
@@ -335,10 +349,12 @@ function typoTerms(db: DbHandle, words: string[]): string[] | null {
       return;
     }
     let best: { term: string; d: number; doc: number } | null = null;
+    // A letter outside the BMP is two UTF-16 units but one character to length(term): compare code points then.
+    const a = stem.length === lens[i] ? stem : [...stem];
     for (const r of rows) {
       const n = Number(r.n);
-      if (n < stem.length - TYPO_MAX_DIST || n > stem.length + TYPO_MAX_DIST) continue;
-      const d = editDistance(stem, r.term, TYPO_MAX_DIST);
+      if (n < lens[i] - TYPO_MAX_DIST || n > lens[i] + TYPO_MAX_DIST) continue;
+      const d = editDistance(a, r.term.length === n ? r.term : [...r.term], TYPO_MAX_DIST);
       if (d > TYPO_MAX_DIST) continue;
       if (best === null || d < best.d || (d === best.d && (r.doc > best.doc || (r.doc === best.doc && r.term < best.term)))) {
         best = { term: r.term, d, doc: Number(r.doc) };
@@ -477,7 +493,41 @@ export function ftsListSource(
 export function highlight(row: string, terms: string, maxBytes: number = SNIPPET_MAX_BYTES): string {
   const words = blankTokens(terms);
   const kept = words.filter((w) => !STOPWORDS.has(w.toLowerCase()));
-  return buildSnippet(row, snippetTerms(kept.length > 0 ? kept : words), maxBytes);
+  return buildSnippet(row, snippetTerms(kept.length > 0 ? kept : words), maxBytes, SNIPPET_CODE_MAX_BYTES, tokenMatches);
+}
+
+// #1523 (D-SEARCH-7): which words the store tokenizer matches for each term. A private in-memory table that the
+// process keeps holds the words as one row, one word per line; highlight() marks each token a term matches, and
+// the line of a mark is the word's index. A term is one quoted phrase. The FTS table reads its text from table c
+// (external content), so 'delete-all' empties it without a second tokenizer pass.
+let wordTable: { clear: StatementSync[]; ins: StatementSync[]; mark: StatementSync } | null = null;
+function tokenMatches(words: readonly string[], terms: readonly string[]): number[][] {
+  if (wordTable === null) {
+    const sqlite = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite") | undefined;
+    if (sqlite === undefined) throw new CtxError("NO_SQLITE");
+    const db = new sqlite.DatabaseSync(":memory:");
+    db.exec(`CREATE TABLE c(body); CREATE VIRTUAL TABLE w USING fts5(body, content='c', ${FTS_TOKENIZE})`);
+    wordTable = {
+      clear: [db.prepare("INSERT INTO w(w) VALUES ('delete-all')"), db.prepare("DELETE FROM c")],
+      ins: [db.prepare("INSERT INTO c(rowid, body) VALUES (1, ?)"), db.prepare("INSERT INTO w(rowid, body) VALUES (1, ?)")],
+      mark: db.prepare("SELECT highlight(w, 0, char(2), '') AS h FROM w WHERE w MATCH ?"),
+    };
+  }
+  const { clear, ins, mark } = wordTable;
+  const doc = words.join("\n");
+  for (const st of clear) st.run();
+  for (const st of ins) st.run(doc);
+  return terms.map((t) => {
+    const out: number[] = [];
+    const r = mark.get('"' + t.replaceAll('"', '""') + '"') as { h: string } | undefined;
+    if (r === undefined) return out;
+    for (let i = 0, line = 0; i < r.h.length; i++) {
+      const c = r.h.charCodeAt(i);
+      if (c === 10) line++;
+      else if (c === 2 && out[out.length - 1] !== line) out.push(line);
+    }
+    return out;
+  });
 }
 
 // ---- ctx_search sort:"timeline" (ADR-0009 §8.1 rules 2-6, DECISIONS-r9 M14-M18, D-M2-3, D-M2-T3-1) ----
