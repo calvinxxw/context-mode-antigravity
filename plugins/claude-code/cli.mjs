@@ -174,6 +174,7 @@ var ANTIGRAVITY_TRANSCRIPT_FILES = Object.freeze([
   "transcript_full.jsonl"
 ]);
 var DB_TIMEOUT_MS = 5e3;
+var SPOOL_CLAIM_ABANDONED_MS = 10 * 60 * 1e3;
 var SPOOL_PIECE_BYTES = INDEX_WRITE_CHUNK / 8;
 var DB_WAL_SUFFIX = "-wal";
 var DB_SHM_SUFFIX = "-shm";
@@ -10206,7 +10207,7 @@ function listCopilotHooks(env, file, cwd) {
 // src/setup/engine.ts
 import { spawn as spawn5, spawnSync as spawnSync5 } from "node:child_process";
 import { createHash as createHash2 } from "node:crypto";
-import { closeSync as closeSync3, existsSync as existsSync19, mkdirSync as mkdirSync5, mkdtempSync, openSync as openSync3, readFileSync as readFileSync16, readSync as readSync3, readdirSync as readdirSync6, realpathSync as realpathSync10, rmSync as rmSync2, statSync as statSync4, writeFileSync as writeFileSync3 } from "node:fs";
+import { closeSync as closeSync3, existsSync as existsSync19, linkSync as linkSync2, mkdirSync as mkdirSync5, mkdtempSync, openSync as openSync3, readFileSync as readFileSync16, readSync as readSync3, readdirSync as readdirSync6, realpathSync as realpathSync10, rmSync as rmSync2, statSync as statSync4, writeFileSync as writeFileSync3 } from "node:fs";
 import { tmpdir as tmpdir2 } from "node:os";
 import path15 from "node:path";
 
@@ -10384,6 +10385,22 @@ function installExitOk(status, listed, platform = process.platform) {
 }
 function runBin(bin, args, env, input, timeout = VERIFY_TIMEOUT_MS) {
   return spawnShim(hostBin(bin, env).file ?? bin, args, env, { encoding: "utf8", input, timeout, maxBuffer: Infinity });
+}
+function runBinToFile(bin, args, env) {
+  const dir = mkdtempSync(path15.join(tmpdir2(), "cm-host-out-"));
+  const out2 = path15.join(dir, "stdout");
+  try {
+    const fd = openSync3(out2, "w");
+    let r2;
+    try {
+      r2 = spawnShim(hostBin(bin, env).file ?? bin, args, env, { encoding: "utf8", timeout: VERIFY_TIMEOUT_MS, maxBuffer: Infinity, stdio: ["pipe", fd, "pipe"] });
+    } finally {
+      closeSync3(fd);
+    }
+    return { ...r2, stdout: readFileSync16(out2, "utf8") };
+  } finally {
+    rmSync2(dir, { recursive: true, force: true });
+  }
 }
 function readOr(file) {
   return existsSync19(file) ? hostText(readFileSync16(file, "utf8")) : void 0;
@@ -10732,7 +10749,7 @@ function opencodeMajor(bin, env) {
 var OC_CONFIG_ARGS = { 1: ["debug", "config", "--pure"], 2: ["debug", "config", "--standalone"] };
 function opencodeListCheck(bin, major, env) {
   const args = major >= 2 ? OC_CONFIG_ARGS[2] : OC_CONFIG_ARGS[1];
-  const r2 = runBin(bin, [...args], env);
+  const r2 = runBinToFile(bin, [...args], env);
   const what = `${bin} ${args.join(" ")}`;
   const first = (s) => `${s}`.trim().split("\n")[0] ?? "";
   let out2;
@@ -11431,6 +11448,9 @@ function nativeState(row, env, home, pkgDir) {
       if (z === void 0) return none;
       if (z.live) return { state: "enabled", workspaceOff: false, listed: { name: "list", ok: true, warn: true, detail: `${late}; context-mode checked the ${n3.plugin} entry in ${z.file} on disk` } };
     }
+    if (rec && n3.bin === "gemini" && existsSync19(path15.join(rec.dir, "gemini-extension.json"))) {
+      return geminiOnDisk(n3, env, home, { dir: rec.dir, note: `${late}; context-mode is installed in ${rec.dir}` });
+    }
     return { ...none, stopped: `${late}; run it in a terminal` };
   }
   if (n3.format === "extension") {
@@ -11438,15 +11458,17 @@ function nativeState(row, env, home, pkgDir) {
     const st = r2.status === 0 ? extensionState(n3, out2) : none;
     if (st.state !== void 0) return st;
     const unlisted = unlistedExtension(n3, env, home, out2, r2.status);
-    if (!unlisted) return st;
-    const en = geminiEnablement(n3, env, home, process.cwd());
-    if (en.bad) return { ...none, stopped: `${en.file} is not valid JSON, so gemini cannot read which projects enable context-mode; fix that file. ${unlisted.note}` };
-    return { state: en.on ? "enabled" : "disabled", workspaceOff: false, disk: { ...unlisted, enablement: en.file } };
+    return unlisted ? geminiOnDisk(n3, env, home, unlisted) : st;
   }
   if (r2.status !== 0) return none;
   if (n3.format === "json") return jsonState(n3, `${r2.stdout}`);
   if (n3.format === "agy-json") return agyJsonState(n3, `${r2.stdout}`);
   return { state: codexJsonState(n3, `${r2.stdout}`), workspaceOff: false };
+}
+function geminiOnDisk(n3, env, home, disk) {
+  const en = geminiEnablement(n3, env, home, process.cwd());
+  if (en.bad) return { state: void 0, workspaceOff: false, stopped: `${en.file} is not valid JSON, so gemini cannot read which projects enable context-mode; fix that file. ${disk.note}` };
+  return { state: en.on ? "enabled" : "disabled", workspaceOff: false, disk: { ...disk, enablement: en.file } };
 }
 function nativeRow(row, n3) {
   return {
@@ -11890,33 +11912,81 @@ function openCopilotDir(row, ctx) {
 }
 var LOCK_STALE_MS = 45 * 6e4;
 var LOCK_HELD = "setup lock held";
+var LOCK_WRITE_MS = 1e4;
+var LOCK_ASIDE_SUFFIX = ".stale";
+function lockText(runId) {
+  return JSON.stringify({ pid: process.pid, runId, startedAt: Date.now() });
+}
 function takeLock(root, runId, again) {
   const file = path15.join(root, LOCK_FILE);
   mkdirSync5(root, { recursive: true });
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      writeFileSync3(file, JSON.stringify({ pid: process.pid, runId, startedAt: Date.now() }), { flag: "wx" });
+      writeFileSync3(file, lockText(runId), { flag: "wx" });
       return void 0;
     } catch (e) {
       if (e.code !== "EEXIST") throw e;
+      let text2;
+      try {
+        text2 = readFileSync16(file, "utf8");
+      } catch {
+        continue;
+      }
       let pid = 0;
       let holder = "?";
       let startedAt = 0;
+      let parsed = false;
       try {
-        const l = JSON.parse(readFileSync16(file, "utf8"));
+        const l = JSON.parse(text2);
         pid = Number(l.pid);
         holder = String(l.runId ?? "?");
         startedAt = typeof l.startedAt === "number" ? l.startedAt : statSync4(file).mtimeMs;
+        parsed = true;
       } catch {
+        try {
+          startedAt = statSync4(file).mtimeMs;
+        } catch {
+          continue;
+        }
       }
       const age = Date.now() - startedAt;
-      if (pid && age < LOCK_STALE_MS && pidAlive(pid)) {
-        return `${LOCK_HELD}: ${file} belongs to pid ${pid} (run ${holder}, started ${Math.max(0, Math.round(age / 1e3))} s ago). Fix: wait for that run to end, then run ${again}`;
+      const held = parsed ? pid && age < LOCK_STALE_MS && pidAlive(pid) : age < LOCK_WRITE_MS;
+      if (held) {
+        return `${LOCK_HELD}: ${file} belongs to pid ${pid || "?"} (run ${holder}, started ${Math.max(0, Math.round(age / 1e3))} s ago). Fix: wait for that run to end, then run ${again}`;
       }
-      rmSync2(file, { force: true });
+      dropStale(file, text2);
     }
   }
   return `setup lock ${file} could not be taken`;
+}
+function dropStale(file, seen) {
+  const aside = file + "." + String(process.pid) + LOCK_ASIDE_SUFFIX;
+  try {
+    renameWithRetry(file, aside);
+  } catch {
+    return;
+  }
+  let now;
+  try {
+    now = readFileSync16(aside, "utf8");
+  } catch {
+  }
+  if (now !== seen) {
+    try {
+      linkSync2(aside, file);
+    } catch {
+      if (!existsSync19(file)) renameWithRetry(aside, file);
+    }
+  }
+  rmSync2(aside, { force: true });
+}
+function dropLock(root, runId) {
+  const file = path15.join(root, LOCK_FILE);
+  try {
+    const l = JSON.parse(readFileSync16(file, "utf8"));
+    if (l.pid === process.pid && l.runId === runId) rmSync2(file, { force: true });
+  } catch {
+  }
 }
 function agentHomeDir(id, ctx) {
   if (id === "claude-code") return claudeDirOf(ctx.env, ctx.home);
@@ -11949,7 +12019,7 @@ async function runSetup(opts) {
   let current;
   const onAbort = () => {
     if (current !== void 0 && !opts.dryRun) run.rollback(current, ctx.env);
-    if (!opts.dryRun) rmSync2(path15.join(root, LOCK_FILE), { force: true });
+    if (!opts.dryRun) dropLock(root, runId);
   };
   opts.signal?.addEventListener("abort", onAbort, { once: true });
   try {
@@ -11968,7 +12038,7 @@ async function runSetup(opts) {
     }
   } finally {
     opts.signal?.removeEventListener("abort", onAbort);
-    if (!opts.dryRun) rmSync2(path15.join(root, LOCK_FILE), { force: true });
+    if (!opts.dryRun) dropLock(root, runId);
   }
   return { exitCode: agents.some((a2) => a2.status === "FAIL") ? 1 : 0, agents, backupDir: run.manifest ? run.dir : void 0 };
 }
@@ -12224,7 +12294,7 @@ function runRemove(opts) {
       renameWithRetry(path15.join(dir, MANIFEST2), path15.join(dir, MANIFEST_DONE));
     }
   } finally {
-    rmSync2(path15.join(root, LOCK_FILE), { force: true });
+    dropLock(root, "remove");
   }
   return { exitCode: 0, restored };
 }

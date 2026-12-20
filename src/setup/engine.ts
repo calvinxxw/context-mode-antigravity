@@ -11,7 +11,7 @@ import type { PluginHook } from "./codex-trust.ts";
 import { listCopilotHooks } from "./copilot-hooks.ts";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -174,6 +174,22 @@ export function installExitOk(status: number | null, listed: boolean, platform: 
 function runBin(bin: string, args: string[], env: SetupContext["env"], input?: string, timeout = VERIFY_TIMEOUT_MS): ReturnType<typeof spawnSync> {
   // D-1322-LIST-SIZE-1: no output cap; a host list can be megabytes (codex 0.165.0 printed 2.16 MB, the 1 MiB default cut it).
   return spawnShim(hostBin(bin, env).file ?? bin, args, env, { encoding: "utf8", input, timeout, maxBuffer: Infinity }) as ReturnType<typeof spawnSync>;
+}
+
+/** #1570 D-1570-OC-OUT-FILE-1: the host's stdout goes to a file, not a pipe. OpenCode 1.19.6 (Bun) ends before a large
+ *  write to a stdout pipe has drained, so a 400 KB resolved config came cut with status 0 (6 of 12 runs); a file write
+ *  is whole when the process ends (0 of 12). */
+function runBinToFile(bin: string, args: string[], env: SetupContext["env"]): ReturnType<typeof spawnSync> {
+  const dir = mkdtempSync(path.join(tmpdir(), "cm-host-out-"));
+  const out = path.join(dir, "stdout");
+  try {
+    const fd = openSync(out, "w");
+    let r: ReturnType<typeof spawnSync>;
+    try {
+      r = spawnShim(hostBin(bin, env).file ?? bin, args, env, { encoding: "utf8", timeout: VERIFY_TIMEOUT_MS, maxBuffer: Infinity, stdio: ["pipe", fd, "pipe"] }) as ReturnType<typeof spawnSync>;
+    } finally { closeSync(fd); }
+    return { ...r, stdout: readFileSync(out, "utf8") };
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
 /** CC-WIN-3: host file text as plain LF without a BOM (PowerShell 5 writes both); apply gives the layout back. */
@@ -559,7 +575,7 @@ function opencodeMajor(bin: string, env: SetupContext["env"]): number {
 const OC_CONFIG_ARGS = { 1: ["debug", "config", "--pure"], 2: ["debug", "config", "--standalone"] } as const;
 function opencodeListCheck(bin: string, major: number, env: SetupContext["env"]): Check {
   const args = major >= 2 ? OC_CONFIG_ARGS[2] : OC_CONFIG_ARGS[1];
-  const r = runBin(bin, [...args], env);
+  const r = runBinToFile(bin, [...args], env); // #1570 D-1570-OC-OUT-FILE-1
   const what = `${bin} ${args.join(" ")}`;
   const first = (s: unknown) => `${s}`.trim().split("\n")[0] ?? "";
   let out: unknown;
@@ -1331,6 +1347,11 @@ function nativeState(row: CheckRow, env: SetupContext["env"], home: string, pkgD
       if (z === undefined) return none;
       if (z.live) return { state: "enabled", workspaceOff: false, listed: { name: "list", ok: true, warn: true, detail: `${late}; context-mode checked the ${n.plugin} entry in ${z.file} on disk` } };
     }
+    // #1566 D-1566-GEMINI-COPY-LIST-1 (as D-1378-GEMINI-DISK-1): the copy `gemini extensions install` left is what gemini
+    // loads; its files and extension-enablement.json are checked on disk, the list check is a WARN that names the timeout.
+    if (rec && n.bin === "gemini" && existsSync(path.join(rec.dir, "gemini-extension.json"))) {
+      return geminiOnDisk(n, env, home, { dir: rec.dir, note: `${late}; context-mode is installed in ${rec.dir}` });
+    }
     return { ...none, stopped: `${late}; run it in a terminal` };
   }
   if (n.format === "extension") {
@@ -1339,15 +1360,19 @@ function nativeState(row: CheckRow, env: SetupContext["env"], home: string, pkgD
     const st = r.status === 0 ? extensionState(n, out) : none;
     if (st.state !== undefined) return st;
     const unlisted = unlistedExtension(n, env, home, out, r.status);
-    if (!unlisted) return st;
-    const en = geminiEnablement(n, env, home, process.cwd());
-    if (en.bad) return { ...none, stopped: `${en.file} is not valid JSON, so gemini cannot read which projects enable context-mode; fix that file. ${unlisted.note}` };
-    return { state: en.on ? "enabled" : "disabled", workspaceOff: false, disk: { ...unlisted, enablement: en.file } };
+    return unlisted ? geminiOnDisk(n, env, home, unlisted) : st;
   }
   if (r.status !== 0) return none;
   if (n.format === "json") return jsonState(n, `${r.stdout}`);
   if (n.format === "agy-json") return agyJsonState(n, `${r.stdout}`);
   return { state: codexJsonState(n, `${r.stdout}`), workspaceOff: false };
+}
+
+/** D-1378-GEMINI-DISK-1: with no extension list, the gemini copy on disk and extension-enablement.json give the state. */
+function geminiOnDisk(n: NativePlugin, env: SetupContext["env"], home: string, disk: { dir: string; note: string }): NativeStatus {
+  const en = geminiEnablement(n, env, home, process.cwd());
+  if (en.bad) return { state: undefined, workspaceOff: false, stopped: `${en.file} is not valid JSON, so gemini cannot read which projects enable context-mode; fix that file. ${disk.note}` };
+  return { state: en.on ? "enabled" : "disabled", workspaceOff: false, disk: { ...disk, enablement: en.file } };
 }
 
 /** The row as the host's own plugin install sets it up. */
@@ -1782,28 +1807,64 @@ const LOCK_STALE_MS = 45 * 60_000; // 11 agents x (120 s install + 10 s verify r
 
 /** The lock is held: the error names the holder (pid, runId, age) and the step that fixes it. */
 export const LOCK_HELD = "setup lock held";
+/** D-SETUP-LOCK-1: a run makes its lock file, then writes it; a lock that does not parse and is younger than this is
+ *  being written by its run, so it is held. Older, its run died between the two steps. */
+const LOCK_WRITE_MS = 10_000;
+const LOCK_ASIDE_SUFFIX = ".stale";
+
+function lockText(runId: string): string {
+  return JSON.stringify({ pid: process.pid, runId, startedAt: Date.now() });
+}
 
 function takeLock(root: string, runId: string, again: string): string | undefined {
   const file = path.join(root, LOCK_FILE);
   mkdirSync(root, { recursive: true });
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try { writeFileSync(file, JSON.stringify({ pid: process.pid, runId, startedAt: Date.now() }), { flag: "wx" }); return undefined; }
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try { writeFileSync(file, lockText(runId), { flag: "wx" }); return undefined; }
     catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-      let pid = 0; let holder = "?"; let startedAt = 0;
+      let text: string;
+      try { text = readFileSync(file, "utf8"); } catch { continue; } // gone since: the next attempt makes it
+      let pid = 0; let holder = "?"; let startedAt = 0; let parsed = false;
       try {
-        const l = JSON.parse(readFileSync(file, "utf8")) as { pid?: unknown; runId?: unknown; startedAt?: unknown };
+        const l = JSON.parse(text) as { pid?: unknown; runId?: unknown; startedAt?: unknown };
         pid = Number(l.pid); holder = String(l.runId ?? "?");
         startedAt = typeof l.startedAt === "number" ? l.startedAt : statSync(file).mtimeMs; // a 2.2.4 lock has no startedAt
-      } catch { /* unreadable lock = stale */ }
-      const age = Date.now() - startedAt;
-      if (pid && age < LOCK_STALE_MS && pidAlive(pid)) {
-        return `${LOCK_HELD}: ${file} belongs to pid ${pid} (run ${holder}, started ${Math.max(0, Math.round(age / 1000))} s ago). Fix: wait for that run to end, then run ${again}`;
+        parsed = true;
+      } catch {
+        try { startedAt = statSync(file).mtimeMs; } catch { continue; }
       }
-      rmSync(file, { force: true }); // stale lock: a dead run, or older than any setup run
+      const age = Date.now() - startedAt;
+      const held = parsed ? pid && age < LOCK_STALE_MS && pidAlive(pid) : age < LOCK_WRITE_MS;
+      if (held) {
+        return `${LOCK_HELD}: ${file} belongs to pid ${pid || "?"} (run ${holder}, started ${Math.max(0, Math.round(age / 1000))} s ago). Fix: wait for that run to end, then run ${again}`;
+      }
+      dropStale(file, text); // stale lock: a dead run, or older than any setup run
     }
   }
   return `setup lock ${file} could not be taken`;
+}
+
+/** D-SETUP-LOCK-1: the stale lock goes only while it is still the one this run read. It is moved to a name of this
+ *  run's own and compared there; a new lock another run made in between goes back under the lock name. */
+function dropStale(file: string, seen: string): void {
+  const aside = file + "." + String(process.pid) + LOCK_ASIDE_SUFFIX;
+  try { renameWithRetry(file, aside); } catch { return; } // gone already: the next attempt sees what is there now
+  let now: string | undefined;
+  try { now = readFileSync(aside, "utf8"); } catch { /* read as not the same */ }
+  if (now !== seen) {
+    try { linkSync(aside, file); } catch { if (!existsSync(file)) renameWithRetry(aside, file); } // no hard links: a rename
+  }
+  rmSync(aside, { force: true });
+}
+
+/** D-SETUP-LOCK-1: a run removes the lock only while it is its own; another run that took it over keeps it. */
+function dropLock(root: string, runId: string): void {
+  const file = path.join(root, LOCK_FILE);
+  try {
+    const l = JSON.parse(readFileSync(file, "utf8")) as { pid?: unknown; runId?: unknown };
+    if (l.pid === process.pid && l.runId === runId) rmSync(file, { force: true });
+  } catch { /* no lock, or not this run's */ }
 }
 
 // ---------- detect ----------
@@ -1847,7 +1908,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
   let current: AgentId | undefined;
   const onAbort = (): void => {
     if (current !== undefined && !opts.dryRun) run.rollback(current, ctx.env);
-    if (!opts.dryRun) rmSync(path.join(root, LOCK_FILE), { force: true });
+    if (!opts.dryRun) dropLock(root, runId);
   };
   opts.signal?.addEventListener("abort", onAbort, { once: true });
   try {
@@ -1863,7 +1924,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     }
   } finally {
     opts.signal?.removeEventListener("abort", onAbort);
-    if (!opts.dryRun) rmSync(path.join(root, LOCK_FILE), { force: true });
+    if (!opts.dryRun) dropLock(root, runId);
   }
   return { exitCode: agents.some((a) => a.status === "FAIL") ? 1 : 0, agents, backupDir: run.manifest ? run.dir : undefined };
 }
@@ -2119,6 +2180,6 @@ export function runRemove(opts: { home: string; env?: SetupContext["env"] }): { 
       restored += m.entries.length;
       renameWithRetry(path.join(dir, MANIFEST), path.join(dir, MANIFEST_DONE));
     }
-  } finally { rmSync(path.join(root, LOCK_FILE), { force: true }); }
+  } finally { dropLock(root, "remove"); }
   return { exitCode: 0, restored };
 }

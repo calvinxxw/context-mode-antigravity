@@ -28263,6 +28263,7 @@ var PIPE_DRAIN_MAX_MS = 2e3;
 var DB_TIMEOUT_MS = 5e3;
 var DEFERRED_STEP_DELAY_MS = 1e3;
 var DEFERRED_STEP_TRIES = 3;
+var SPOOL_CLAIM_ABANDONED_MS = 10 * 60 * 1e3;
 var SPOOL_PIECE_BYTES = INDEX_WRITE_CHUNK / 8;
 var DB_WAL_SUFFIX = "-wal";
 var DB_SHM_SUFFIX = "-shm";
@@ -28283,10 +28284,12 @@ var TOOLS_TTL_MS = 36e5;
 var IN_PROCESS_TIMEOUT_MS = 0;
 var MS_PER_DAY = 864e5;
 var PROJECT_KEY_HEX_LEN = 16;
-var SCHEMA_VERSION = 11;
+var CHUNK_SPAN_SCAN_SHARE = 4;
+var SCHEMA_VERSION = 12;
 var RETENTION_IDLE_DAYS = 30;
 var RETENTION_SIZE_CAP_BYTES = 524288e3;
 var PROJECT_DEAD_IDLE_DAYS = 14;
+var PROJECT_SWEEP_ASIDE_INFIX = ".sweep-";
 var PROJECTS_DIR_NAME = "projects";
 var DB_FILE_NAME = "context.db";
 var OWNERS_DIR_NAME = "owners";
@@ -28352,6 +28355,7 @@ var DENY_WHAT = Object.freeze({
 var DENY_EXEC_TOOL = "ctx_execute";
 var ROUTE_TOOLS = Object.freeze(["ctx_search", DENY_EXEC_TOOL]);
 var DENY_WEBFETCH_TOOLS = Object.freeze(["ctx_index", "ctx_search"]);
+var USER_DENY_REASON_PREFIX = "Blocked by security policy: matches deny pattern ";
 var HOOK_ERROR_LOG_FILE = "hook-errors.log";
 var HOOK_LOG_TAIL_BYTES = 65536;
 var HOOK_FAIL_TOOL_KEYS = Object.freeze(["tool_name", "toolName", "tool"]);
@@ -28511,7 +28515,7 @@ function PURGE_SUMMARY(rows, scope) {
 var DECISION_SOURCE = "decision";
 var DECISION_USER_LABEL = "decision (user)";
 var RELEASE_REPO_URL = "https://github.com/mksglu/context-mode.git";
-var BUNDLE_SHA = true ? "057474953f530e532d7ad6b506f6ad0b7820588b" : void 0;
+var BUNDLE_SHA = true ? "29149c45dbfb1088a087a0f001ad6c179e8b828c" : void 0;
 var DOCTOR_CHECK_ORDER = Object.freeze(["D1", "D2", "D3", "D4", "D5", "D5b", "D6", "D7", "D8", "D9", "D10", "D11"]);
 var DOCTOR_LABEL = Object.freeze({
   D1: "version",
@@ -30797,6 +30801,13 @@ CREATE INDEX IF NOT EXISTS idx_events_session_seq_state ON events(session_id, se
 var DDL_V11 = `
 CREATE INDEX IF NOT EXISTS idx_events_worktree_seq ON events(worktree, seq, session_id, kind);
 `;
+var DDL_V12 = `
+ALTER TABLE sources ADD COLUMN chunk_lo INTEGER;
+ALTER TABLE sources ADD COLUMN chunk_hi INTEGER;
+UPDATE sources SET chunk_lo = g.lo, chunk_hi = g.hi
+  FROM (SELECT source_id, MIN(rowid) AS lo, MAX(rowid) AS hi FROM chunks GROUP BY source_id) AS g
+  WHERE g.source_id = sources.id;
+`;
 var MIGRATIONS = [
   { version: 1, sql: DDL },
   { version: 2, sql: DDL_V2 },
@@ -30808,7 +30819,8 @@ var MIGRATIONS = [
   { version: 8, sql: DDL_V8 },
   { version: 9, sql: DDL_V9 },
   { version: 10, sql: DDL_V10, indexesRows: true },
-  { version: 11, sql: DDL_V11, indexesRows: true }
+  { version: 11, sql: DDL_V11, indexesRows: true },
+  { version: 12, sql: DDL_V12, indexesRows: true }
 ];
 function stepsAfter(version4) {
   return MIGRATIONS.filter((step) => step.version > version4).map((step) => ({ version: step.version, sql: step.sql }));
@@ -31949,7 +31961,7 @@ function unsupportedHostOf(sig) {
 }
 
 // src/core/store/cleanup.ts
-import { existsSync as existsSync4, readdirSync as readdirSync4, rmSync as rmSync3, statSync as statSync5 } from "node:fs";
+import { existsSync as existsSync4, readdirSync as readdirSync4, renameSync as renameSync3, rmSync as rmSync3, statSync as statSync5 } from "node:fs";
 import { join as join7 } from "node:path";
 
 // src/core/store/lost-bet.ts
@@ -34030,25 +34042,59 @@ function insertChunks(db, id, src, chunks) {
     withWrite(db, (h) => {
       const ins = h.raw.prepare(INSERT_CHUNK);
       const tri = h.raw.prepare(INSERT_TRI);
+      let lo = Number.MAX_SAFE_INTEGER;
+      let hi = 0;
       for (const c of rows) {
         const title = c.title ?? "";
         const rid = ins.run(id, src.sessionId, src.worktree, src.agent, c.ord, c.text, title).lastInsertRowid;
         tri.run(rid, c.text, title);
+        const r = Number(rid);
+        if (r < lo) lo = r;
+        if (r > hi) hi = r;
       }
+      if (rows.length > 0 && hasChunkSpan(h.raw)) h.raw.prepare(CHUNK_SPAN_SET).run(lo, lo, hi, hi, id);
     });
   }
+}
+var CHUNK_SPAN_SET = "UPDATE sources SET chunk_lo = min(coalesce(chunk_lo, ?), ?), chunk_hi = max(coalesce(chunk_hi, ?), ?) WHERE id = ?";
+var CHUNK_SPAN_OF = "SELECT chunk_lo AS lo, chunk_hi AS hi, chunk_count AS n, (SELECT coalesce(sum(chunk_count), 0) FROM sources) AS total FROM sources WHERE id = ?";
+var CHUNKS_IN_SPAN = `
+WITH RECURSIVE span(rid) AS (SELECT :lo UNION ALL SELECT rid + 1 FROM span WHERE rid < :hi)
+SELECT c.ord, c.body FROM span CROSS JOIN chunks c ON c.rowid = span.rid
+WHERE c.source_id = :id ORDER BY CAST(c.ord AS INTEGER)`;
+var CHUNKS_OF = "SELECT ord, body FROM chunks WHERE source_id = ? ORDER BY CAST(ord AS INTEGER)";
+var spanColumn = /* @__PURE__ */ new WeakMap();
+function hasChunkSpan(raw) {
+  let has = spanColumn.get(raw);
+  if (has === void 0) {
+    has = raw.prepare("SELECT 1 AS x FROM pragma_table_info('sources') WHERE name = 'chunk_lo'").get() !== void 0;
+    spanColumn.set(raw, has);
+  }
+  return has;
+}
+function sourceChunkRows(raw, id) {
+  if (hasChunkSpan(raw)) {
+    const span2 = raw.prepare(CHUNK_SPAN_OF).get(id);
+    if (span2 !== void 0 && span2.lo !== null && span2.hi !== null && (Number(span2.hi) - Number(span2.lo) + 1) * CHUNK_SPAN_SCAN_SHARE <= Number(span2.total)) {
+      const rows = raw.prepare(CHUNKS_IN_SPAN).all({ lo: span2.lo, hi: span2.hi, id });
+      if (rows.length === Number(span2.n)) return rows;
+    }
+  }
+  return raw.prepare(CHUNKS_OF).all(id);
 }
 function deleteChunkRows(raw, scope) {
   if (scope === "all") {
     raw.exec("INSERT INTO chunks_tri(chunks_tri) VALUES ('delete-all')");
     raw.exec("DELETE FROM line_units");
     raw.exec("UPDATE sources SET unit_lo = NULL, unit_hi = NULL WHERE unit_lo IS NOT NULL");
+    if (hasChunkSpan(raw)) raw.exec("UPDATE sources SET chunk_lo = NULL, chunk_hi = NULL WHERE chunk_lo IS NOT NULL");
     return Number(raw.prepare("DELETE FROM chunks").run().changes);
   }
   const [where, arg, own5] = "sourceId" in scope ? ["source_id = ?", scope.sourceId, "id = ?"] : "label" in scope ? ["source_id IN (SELECT id FROM sources WHERE label = ?)", scope.label, "label = ?"] : ["source_id IN (SELECT id FROM sources WHERE session_id = ?)", scope.session, "session_id = ?"];
   raw.prepare(TRI_DELETE + " WHERE " + where).run(arg);
   raw.prepare("DELETE FROM line_units WHERE " + where).run(arg);
   raw.prepare("UPDATE sources SET unit_lo = NULL, unit_hi = NULL WHERE " + own5).run(arg);
+  if (hasChunkSpan(raw)) raw.prepare("UPDATE sources SET chunk_lo = NULL, chunk_hi = NULL WHERE " + own5).run(arg);
   return Number(raw.prepare("DELETE FROM chunks WHERE " + where).run(arg).changes);
 }
 function setChunkDeletes(gone) {
@@ -34927,6 +34973,23 @@ function sweepOne(configDir, projectKey, cutoff) {
   const dir = join7(configDir, PROJECTS_DIR_NAME, projectKey);
   const dbPath = join7(dir, DB_FILE_NAME);
   if (changedSince(dbPath, cutoff)) return false;
+  if (!deadStore(dbPath, configDir, projectKey, cutoff)) return false;
+  const aside = dir + PROJECT_SWEEP_ASIDE_INFIX + String(process.pid);
+  try {
+    renameSync3(dir, aside);
+  } catch {
+    return false;
+  }
+  let dead = false;
+  try {
+    dead = deadStore(join7(aside, DB_FILE_NAME), configDir, projectKey, cutoff);
+  } finally {
+    if (!dead && !existsSync4(dir)) renameSync3(aside, dir);
+  }
+  if (dead) rmSync3(aside, { recursive: true, force: true });
+  return dead;
+}
+function deadStore(dbPath, configDir, projectKey, cutoff) {
   const db = openForSweep(dbPath, projectKey);
   let dead;
   try {
@@ -34934,8 +34997,7 @@ function sweepOne(configDir, projectKey, cutoff) {
   } finally {
     closeDb(db);
   }
-  if (dead) rmSync3(dir, { recursive: true, force: true });
-  return dead;
+  return dead && !existsSync4(dbPath + DB_WAL_SUFFIX);
 }
 function sweepDeadProjects(configDir) {
   let entries;
@@ -46100,7 +46162,7 @@ config3(en_default3());
 // src/prompt/_generated.ts
 var INSTRUCTIONS = "context-mode keeps large output out of the conversation.\n\nWhen a step counts, sums, filters or finds something in over about 20 lines of data (logs, test or build output, big JSON or CSV, long files, web pages), use ctx_execute and print only the answer, not a raw Bash or Read result.\n\nA large tool result is indexed and cut to its best-matching parts; ctx_search finds the rest. A large file's Read is denied: use offset and limit, or ctx_execute with file set. Use normal tools for small output and edits.\n";
 var TOOL_DESCRIPTIONS = Object.freeze({
-  ctx_execute: 'Example: `ctx_execute({language:"shell",code:"git log --oneline -5"})`. Required: language, code.\nWrite code that prints only the answer, not the raw data. Runs code in a sandboxed subprocess in the project directory (shell, powershell, javascript, typescript, python, or another runtime on PATH); only what the code prints comes back. For a large file, set `file` to its local path: the code gets it in the CTX_FILE environment variable. Set `intent` when output may be large: the matching sections come back and the full output is indexed for ctx_search. `timeoutMs` defaults to and caps at 600000; then the whole process tree is killed.',
+  ctx_execute: 'Example: `ctx_execute({language:"shell",code:"git log --oneline -5"})`. Required: language, code.\nWrite code that prints only the answer, not the raw data. Runs code on the host as the user, in the project directory (shell, powershell, javascript, typescript, python, or another runtime on PATH); only what the code prints comes back. For a large file, set `file` to its local path: the code gets it in the CTX_FILE environment variable. Set `intent` when output may be large: the matching sections come back and the full output is indexed for ctx_search. `timeoutMs` defaults to and caps at 600000; then the whole process tree is killed.',
   ctx_batch: 'Example: `ctx_batch({commands:["git log --oneline -5"],queries:["recent changes"]})`. Required: commands, queries.\nRuns several shell commands, then answers several search queries over their combined output, in one call. Use it to collect facts from more than one command at once, for example test results plus recent commits, when you need specific answers rather than the full text. Returns the matching sections and a one-line footer.',
   ctx_index: 'Example: `ctx_index({path:"docs/api.md"})`. Required: one of path, content, url.\nStores content so it can be searched later: a local file or folder (nested .gitignore files are respected), raw text, or a URL, which is fetched and converted to Markdown. Use it for documentation or large files you will query more than once, then use ctx_search instead of reading the content again. Returns the source label and how many chunks were stored.',
   ctx_search: 'Example: `ctx_search({queries:["auth middleware"]})`. Required: queries.\nSearches content stored with ctx_index and earlier sandbox output in this project. Memory files such as AGENTS.md are searched too. Pass several queries in one call. By default it searches the current worktree; set `scope` to `project` for all worktrees or `session` for this session only. Results from the current session rank first, then by relevance, ranked with measurably better recall than plain keyword search. Set `sort` to `timeline` for oldest-first order across this session, prior sessions and memory, paged with `after`; `offset` is for relevance order only. Set `source` to `decision` to search only rows where the user answered a question. Every hit names its source. Set `source` with queries `[""]` to read that source whole, in order, a full page per call; `More:` gives the next `offset`. When nothing matches, the reply states the scope and how many sources are indexed.',
@@ -46818,7 +46880,7 @@ function bytes(s) {
   return Buffer.byteLength(s, "utf8");
 }
 function sourceText(db, id) {
-  const rows = db.raw.prepare("SELECT body FROM chunks WHERE source_id = ? ORDER BY CAST(ord AS INTEGER)").all(id);
+  const rows = sourceChunkRows(db.raw, id);
   const parts = [];
   for (let i = 0; i < rows.length; i++) {
     const body = rows[i].body;
@@ -47083,7 +47145,7 @@ function jsonRowsReply(db, input, scope, ctx, nm) {
   const id = handleIds(nm.pick)?.[0] ?? null;
   const src = db.raw.prepare(JSON_SOURCE).get({ source: input.source, id, scope, session_id: ctx.sessionId, worktree: ctx.project.worktree });
   if (src === void 0 || Number(src.bytes_total) > JSON_SOURCE_MAX_BYTES) return null;
-  const bodies = db.raw.prepare("SELECT body FROM chunks WHERE source_id = ? ORDER BY CAST(ord AS INTEGER)").all(Number(src.id)).map((r) => r.body);
+  const bodies = sourceChunkRows(db.raw, Number(src.id)).map((r) => r.body);
   const parsed = jsonRows(bodies.join("")) ?? jsonRows(bodies.join("\n"));
   if (parsed === null) return null;
   const { objs, keys } = parsed;
@@ -49699,7 +49761,7 @@ function parseTOML(code, options) {
 }
 
 // src/core/ops/atomic-file.ts
-import { mkdirSync as mkdirSync5, renameSync as renameSync3, unlinkSync, writeFileSync as writeFileSync3 } from "node:fs";
+import { mkdirSync as mkdirSync5, renameSync as renameSync4, unlinkSync, writeFileSync as writeFileSync3 } from "node:fs";
 import path4 from "node:path";
 function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -49708,7 +49770,7 @@ function errCode3(e) {
   return e.code;
 }
 function renameWithRetry(from, to, opts = {}) {
-  const rename = opts.rename ?? renameSync3;
+  const rename = opts.rename ?? renameSync4;
   const sleep2 = opts.sleep ?? sleepSync;
   const win = (opts.platform ?? process.platform) === "win32";
   for (let attempt = 0; ; attempt += 1) {
@@ -54663,6 +54725,13 @@ var CLAUDE_DIR = ".claude";
 var LOCAL_SETTINGS = "settings.local.json";
 var SETTINGS = "settings.json";
 var BASH_TOOL = "Bash";
+var READ_TOOL = "Read";
+var PREFIX_RULE = ":*";
+var ABS_ANCHOR = "//";
+var HOME_ANCHOR = "~/";
+var PROJECT_ANCHOR = "./";
+var PARENT = "..";
+var WHITESPACE = " 	\n\r";
 var BASH_SUBJECT = Object.freeze({ tool: BASH_TOOL });
 function denyFiles(projectDir, agent, env) {
   if (agent !== "claude-code") return [];
@@ -54700,6 +54769,10 @@ function ruleList(v) {
   if (v === void 0) return [];
   return Array.isArray(v) && v.every((p) => typeof p === "string") ? v : null;
 }
+function readUserRules(projectDir, agent, env = process.env) {
+  const all = readAll(projectDir, agent, env);
+  return all.bad.length > 0 && !all.read ? null : { deny: all.deny, ask: all.ask };
+}
 function readAll(projectDir, agent, env) {
   const deny = [];
   const ask = [];
@@ -54719,6 +54792,147 @@ function readAll(projectDir, agent, env) {
 function skippedRuleFiles(projectDir, agent, env) {
   const all = readAll(projectDir, agent, env);
   return { bad: all.bad, othersApply: all.read };
+}
+function tokenize(glob, path9) {
+  const toks = [];
+  let i = 0;
+  while (i < glob.length) {
+    const c = glob[i];
+    if (c === "*" && path9 && glob[i + 1] === "*") {
+      const dir = glob[i + "**".length] === "/";
+      toks.push({ t: dir ? "globstarDir" : "globstar" });
+      i += dir ? "**/".length : "**".length;
+      continue;
+    }
+    if (c === "*") {
+      if (toks.length === 0 || toks[toks.length - 1].t !== "star") toks.push({ t: "star" });
+    } else if (c === "?") toks.push({ t: "any1" });
+    else toks.push({ t: "lit", c });
+    i++;
+  }
+  return toks;
+}
+function matchStarts(toks, text, path9, ends) {
+  const n = text.length;
+  let next = ends;
+  let cur = new Uint8Array(n + 1);
+  for (let i = toks.length - 1; i >= 0; i--) {
+    const tok = toks[i];
+    if (next === ends) next = Uint8Array.from(ends);
+    let acc = 0;
+    for (let j = n; j >= 0; j--) {
+      const has = j < n;
+      const ch = has ? text[j] : "";
+      switch (tok.t) {
+        case "lit":
+          cur[j] = has && ch === tok.c ? next[j + 1] : 0;
+          break;
+        case "any1":
+          cur[j] = has && !(path9 && ch === "/") ? next[j + 1] : 0;
+          break;
+        case "star":
+          cur[j] = next[j] || (has && !(path9 && ch === "/") ? cur[j + 1] : 0);
+          break;
+        case "globstar":
+          cur[j] = next[j] || (has ? cur[j + 1] : 0);
+          break;
+        case "globstarDir":
+          if (has && ch === "/" && next[j + 1]) acc = 1;
+          cur[j] = next[j] || acc;
+          break;
+      }
+    }
+    const done = cur;
+    cur = next;
+    next = done;
+  }
+  return next;
+}
+function globMatch(glob, text, path9) {
+  const toks = tokenize(glob, path9);
+  const first = toks[0];
+  if (first !== void 0 && first.t === "lit" && text[0] !== first.c) return false;
+  const ends = new Uint8Array(text.length + 1);
+  ends[text.length] = 1;
+  return matchStarts(toks, text, path9, ends)[0] === 1;
+}
+function parsePattern(pattern) {
+  const open3 = pattern.indexOf("(");
+  if (open3 < 1 || !pattern.endsWith(")")) return null;
+  const glob = pattern.slice(open3 + 1, pattern.length - ")".length);
+  return glob === "" ? null : { tool: pattern.slice(0, open3), glob };
+}
+function commandStarts(glob, text) {
+  const n = text.length;
+  const ends = new Uint8Array(n + 1);
+  ends[n] = 1;
+  if (!glob.endsWith(PREFIX_RULE)) return matchStarts(tokenize(glob, false), text, false, ends);
+  for (let k = 0; k < n; k++) if (WHITESPACE.includes(text[k])) ends[k] = 1;
+  return matchStarts(tokenize(glob.slice(0, glob.length - PREFIX_RULE.length), false), text, false, ends);
+}
+function matchCommand(glob, text) {
+  return literalsPresent(glob, text) && commandStarts(glob, text)[0] === 1;
+}
+function literalsPresent(glob, text) {
+  const body = glob.endsWith(PREFIX_RULE) ? glob.slice(0, glob.length - PREFIX_RULE.length) : glob;
+  let run = "";
+  for (let i = 0; i <= body.length; i++) {
+    const c = i < body.length ? body[i] : "*";
+    if (c !== "*" && c !== "?") {
+      run += c;
+      continue;
+    }
+    if (run !== "" && !text.includes(run)) return false;
+    run = "";
+  }
+  return true;
+}
+var DRIVE_PREFIX = /^[A-Za-z]:(?=\/)/;
+function toSlash(p) {
+  return sep3 === "/" ? p : p.split(sep3).join("/");
+}
+var DIR_ALL = "/**";
+var ANY_DIR = "**/";
+function relativeRuleHit(glob, absPath, projectDir) {
+  if (projectDir === void 0) return false;
+  const rel = relative4(projectDir, absPath);
+  if (rel === "" || rel === PARENT || rel.startsWith(PARENT + sep3) || isAbsolute8(rel)) return false;
+  const anchored = glob.startsWith(PROJECT_ANCHOR);
+  let g = anchored ? glob.slice(PROJECT_ANCHOR.length) : glob;
+  while (g.endsWith("/")) g = g.slice(0, g.length - 1);
+  if (g === "") return false;
+  const slash = g.indexOf("/");
+  const floating = !anchored && (slash === -1 || g.endsWith(DIR_ALL) && slash === g.length - DIR_ALL.length);
+  const full = floating && !g.startsWith(ANY_DIR) ? ANY_DIR + g : g;
+  let cand = toSlash(rel);
+  for (; ; ) {
+    if (globMatch(full, cand, true)) return true;
+    const up = cand.lastIndexOf("/");
+    if (up <= 0) return false;
+    cand = cand.slice(0, up);
+  }
+}
+function matchPath(glob, absPath, projectDir) {
+  if (glob.startsWith(PROJECT_ANCHOR)) return relativeRuleHit(glob, absPath, projectDir);
+  const target = toSlash(absPath);
+  if (glob.startsWith(ABS_ANCHOR)) {
+    const g = toSlash(glob.slice(ABS_ANCHOR.length - "/".length));
+    return globMatch(g, target, true) || globMatch(g, target.replace(DRIVE_PREFIX, ""), true);
+  }
+  if (glob.startsWith(HOME_ANCHOR)) {
+    const home = homeDirOf(process.env);
+    return home !== null && globMatch(toSlash(home) + glob.slice(HOME_ANCHOR.length - "/".length), target, true);
+  }
+  return globMatch(toSlash(glob), target, true) || !glob.startsWith("/") && relativeRuleHit(glob, absPath, projectDir);
+}
+function matchesAnyDenyPattern(text, patterns, subject = BASH_SUBJECT) {
+  for (const pattern of patterns) {
+    const p = parsePattern(pattern);
+    if (p === null || p.tool !== subject.tool) continue;
+    const hit = subject.tool === READ_TOOL ? matchPath(p.glob, text, subject.projectDir) : matchCommand(p.glob, text);
+    if (hit) return pattern;
+  }
+  return null;
 }
 
 // src/core/tools/doctor.ts
@@ -54917,27 +55131,32 @@ import { tmpdir as tmpdir3 } from "node:os";
 import { dirname as dirname11, join as join22, parse as parse5, resolve as resolve9 } from "node:path";
 
 // src/core/index/select.ts
-var READ_CHUNKS = "SELECT ord, body FROM chunks WHERE source_id = ?";
 var READ_LABEL = "SELECT label FROM sources WHERE id = ?";
 var SEP = "\n";
 var SEP_BYTES = 1;
-function selectChunks(db, sourceId, intent, budget) {
-  const rows = db.raw.prepare(READ_CHUNKS).all(sourceId);
+function selectChunks(db, sourceId, intent, budget, opts = {}) {
+  const rows = sourceChunkRows(db.raw, sourceId);
   if (rows.length === 0) return { text: "", more: null };
   const chunks = rows.map((r) => ({ ord: Number(r.ord), text: r.body, bytes: Buffer.byteLength(r.body, "utf8") }));
   const row5 = db.raw.prepare(READ_LABEL).get(sourceId);
-  return select(chunks, intent, budget, row5?.label);
+  return select(chunks, intent, budget, row5?.label, void 0, opts);
 }
-function select(chunks, intent, budget, label2, rankQuery) {
+function select(chunks, intent, budget, label2, rankQuery, opts = {}) {
   if (chunks.length === 0) return { text: "", more: null };
   const texts = chunks.map((c) => c.text);
-  const scores = rankQuery === void 0 ? rankTexts(texts, intent) : rankTexts(texts, rankQuery, "any");
+  let scores = rankQuery === void 0 ? rankTexts(texts, intent) : rankTexts(texts, rankQuery, "any");
+  if (opts.anyWord === true && rankQuery === void 0 && scores.every((x) => x === 0)) scores = rankTexts(texts, intent, "any");
   const order = chunks.map((_, i) => i).sort((a, b) => scores[b] - scores[a] || chunks[b].ord - chunks[a].ord);
   const picked = [];
   let used = 0;
   let skipped = false;
   for (const i of order) {
     const cost = chunks[i].bytes + (picked.length > 0 ? SEP_BYTES : 0);
+    if (picked.length === 0 && i === order[0] && scores[i] > 0 && opts.topBudget !== void 0 && cost > budget && cost <= opts.topBudget) {
+      picked.push(chunks[i]);
+      used += cost;
+      continue;
+    }
     if (used + cost > budget) {
       skipped = true;
       continue;
@@ -55085,7 +55304,7 @@ async function finish(input, ctx, r, exitCode, journal) {
   let picked;
   try {
     const { sourceId } = indexText(db, ctx.project, ctx.sessionId, label2, combined, "text");
-    picked = selectChunks(db, sourceId, intent, budget);
+    picked = selectChunks(db, sourceId, intent, budget, intent === "" ? {} : { anyWord: true, topBudget: fits ? budget : EXEC_PREVIEW_BYTES });
   } finally {
     closeDb(db);
   }
@@ -60335,13 +60554,36 @@ function missingOrOutside(given, abs, root, hostRoots) {
   if (dir !== abs && allowedRootOf(root, hostRoots, dir) !== void 0) return new CtxError("INVALID_ARGS", { field: "path", action: "pass an existing file or folder" });
   return new CtxError("OUTSIDE_ROOT", { p: given, root });
 }
-function pathItems(input, project, hostRoots) {
+var READ_TOOL2 = "Read";
+function readRulesOf(ctx) {
+  const projectDir = ctx.project.worktree;
+  const r = ctx.agent === void 0 ? null : readUserRules(projectDir, ctx.agent);
+  return { deny: r?.deny ?? [], ask: r?.ask ?? [], projectDir };
+}
+function ruleOf(rules, projectDir, ...paths) {
+  if (rules.length === 0) return null;
+  for (const p of paths) {
+    const hit = matchesAnyDenyPattern(p, rules, { tool: READ_TOOL2, projectDir });
+    if (hit !== null) return hit;
+  }
+  return null;
+}
+var UserDenied = class extends Error {
+};
+var SKIPPED_LINE = (n) => "Skipped " + n + (n === 1 ? " file" : " files") + " that your Read deny or ask rules cover; they were not read.";
+function pathItems(input, project, hostRoots, rules, skipped) {
   const abs = resolve10(project.worktree, input.path);
   const allowed = allowedRootOf(project.containmentRoot, hostRoots, abs);
   if (allowed === void 0) throw missingOrOutside(input.path, abs, project.containmentRoot, hostRoots);
   const base = relative5(project.worktree, abs);
+  const denied = ruleOf(rules.deny, rules.projectDir, abs);
+  if (denied !== null) throw new UserDenied(USER_DENY_REASON_PREFIX + denied);
   if (statSync11(abs).isDirectory()) {
-    return walkDir(abs, allowed).map((f) => ({
+    const all = [...rules.deny, ...rules.ask];
+    const walked = walkDir(abs, allowed);
+    const files = all.length === 0 ? walked : walked.filter((f) => ruleOf(all, rules.projectDir, join25(abs, f.relPath), f.absPath) === null);
+    skipped.n = walked.length - files.length;
+    return files.map((f) => ({
       sourceKind: "path",
       label: pathLabel(join25(base, f.relPath)),
       kind: kindOfPath(f.relPath),
@@ -60351,7 +60593,7 @@ function pathItems(input, project, hostRoots) {
   const file2 = pathLabel(base === "" ? input.path : base);
   return [{ sourceKind: "path", label: input.source ?? file2, kind: kindOfPath(abs), read: () => readUtf8(abs), ...input.source === void 0 ? {} : { file: file2 } }];
 }
-async function itemsOf(input, ctx) {
+async function itemsOf(input, ctx, skipped) {
   if (input.content !== void 0) {
     const text2 = input.content;
     const label3 = input.source ?? DEFAULT_CONTENT_LABEL;
@@ -60359,7 +60601,7 @@ async function itemsOf(input, ctx) {
     return { items: [{ sourceKind: "content", label: label3, kind, read: () => text2 }], from: label3 };
   }
   if (input.path !== void 0) {
-    const items = pathItems({ ...input, path: input.path }, ctx.project, ctx.hostRoots);
+    const items = pathItems({ ...input, path: input.path }, ctx.project, ctx.hostRoots, readRulesOf(ctx), skipped);
     return { items, from: items.length === 1 ? items[0].label : pathLabel(input.path), ...items[0]?.file === void 0 ? {} : { file: items[0].file } };
   }
   const res = await safeFetch(input.url ?? "", AbortSignal.any([ctx.signal, AbortSignal.timeout(EXEC_TIMEOUT_MS)]));
@@ -60371,7 +60613,8 @@ async function handler4(input, ctx) {
   const given = INPUT_FIELDS.filter((f) => input[f] !== void 0);
   if (given.length !== 1) return { text: new CtxError("ONE_OF_INPUT", { names: INPUT_FIELDS.join(", ") }).toLine(), isError: true, sandboxBytes: 0 };
   try {
-    const got = await itemsOf(input, ctx);
+    const skipped = { n: 0 };
+    const got = await itemsOf(input, ctx, skipped);
     const items = got.items.map((it) => ({ ...it, label: userLabel(it.label) }));
     const from = userLabel(got.from);
     const db = await openDb(ctx.project, { inCall: true });
@@ -60418,6 +60661,7 @@ async function handler4(input, ctx) {
     }
     const head = "Indexed " + sources + " source(s), " + chunks + " chunk(s) from ";
     const first = sources === 1 && lastId > 0 ? head + sourceHandle(lastId) + ". " + indexedLabelLine(from, lastId) + (got.file === void 0 ? "" : " (file: " + got.file + ")") : head + shownLabel(from, null) + ".";
+    if (skipped.n > 0) notes.push(SKIPPED_LINE(skipped.n));
     const line = [first, ...notes].join("\n");
     return {
       text: capBytes(line, OUTPUT_CAP).text,
@@ -60426,6 +60670,7 @@ async function handler4(input, ctx) {
       journal: { kind: "index", key: from, path: got.file ?? from, exit_code: null }
     };
   } catch (err) {
+    if (err instanceof UserDenied) return { text: err.message, isError: true, sandboxBytes: 0 };
     if (err instanceof CtxError) return { text: err.toLine(), isError: true, sandboxBytes: 0, ...err.code === "OUTSIDE_ROOT" ? { outsideRoot: true } : {} };
     throw err;
   }

@@ -491,7 +491,7 @@ describe("ADR-0002: schema", { concurrency: CONC }, () => {
 
   test("SCHEMA_VERSION equals the constants.ts SCHEMA_VERSION", () => {
     assert.equal(SCHEMA_VERSION, C.SCHEMA_VERSION);
-    assert.equal(SCHEMA_VERSION, 11); // D-1505-RECALL-READ-1: v11 recall read index; D-1457-LEAN-READ-2: v10 state read index; D-1440-CC-SUBAGENT-1: v9 events.call_id; D-1437-STATS-ROW-1: v8 events.subagent; D-1401-UNITS-SPAN-1: v7 per-source line unit rowid span; D-PATH-LABEL-1: v6 path labels use forward slashes; D-M5-arch-2: v2 adds the cost dedup index; D-SEARCH-3: v3 chunks title + porter; D-SEARCH-4: v4 trigram; r3-ledger: v5 line_units
+    assert.equal(SCHEMA_VERSION, 12); // D-1572-CHUNK-SPAN-1: v12 per-source chunk rowid span; D-1505-RECALL-READ-1: v11 recall read index; D-1457-LEAN-READ-2: v10 state read index; D-1440-CC-SUBAGENT-1: v9 events.call_id; D-1437-STATS-ROW-1: v8 events.subagent; D-1401-UNITS-SPAN-1: v7 per-source line unit rowid span; D-PATH-LABEL-1: v6 path labels use forward slashes; D-M5-arch-2: v2 adds the cost dedup index; D-SEARCH-3: v3 chunks title + porter; D-SEARCH-4: v4 trigram; r3-ledger: v5 line_units
   });
 
   test("v2 (D-M5-arch-2): a fresh DB has the partial unique index events(session_id, turn) WHERE kind = 'cost'", () => {
@@ -689,7 +689,8 @@ describe("ADR-0002: schema", { concurrency: CONC }, () => {
   const UNDO_V7 = "DROP INDEX idx_sources_session; ALTER TABLE sources DROP COLUMN unit_lo; ALTER TABLE sources DROP COLUMN unit_hi;";
   const UNDO_V8 = "ALTER TABLE events DROP COLUMN subagent;";
   const UNDO_V9 = "DROP INDEX idx_events_call_id; ALTER TABLE events DROP COLUMN call_id;";
-  const UNDO_V10 = "DROP INDEX idx_events_worktree_seq; DROP INDEX idx_events_session_seq_state;"; // with the v11 index: the true shape of a version-9 store
+  const UNDO_V12 = "ALTER TABLE sources DROP COLUMN chunk_lo; ALTER TABLE sources DROP COLUMN chunk_hi;"; // D-1572-CHUNK-SPAN-1
+  const UNDO_V10 = UNDO_V12 + "DROP INDEX idx_events_worktree_seq; DROP INDEX idx_events_session_seq_state;"; // with the v11 index and the v12 span: the true shape of a version-9 store
 
   // D-1457-LEAN-READ-2 (#1457): a version-9 store gets the state read index; every row stays the same, D8 names the
   // step before the open (stale v9) and passes after it, and the state read uses the index with no sort step.
@@ -785,6 +786,42 @@ describe("ADR-0002: schema", { concurrency: CONC }, () => {
 
   // D-1401-UNITS-SPAN-1 (#1401): a version-6 store gets the rowid span of each source's units from one pass; every
   // unit stays, and the session-scoped unit query returns what the store-wide one returned.
+  // D-1572-CHUNK-SPAN-1 (#1572): a version-11 store gets each source's chunk rowid span from its chunks, and a read of
+  // one source gives the same rows from the span as by source id. The step reads every chunk, so a call stops before it.
+  test("v12 (D-1572-CHUNK-SPAN-1): a version-11 DB keeps every chunk and gets each source's chunk span; a call open stops before it", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cm-schema-"));
+    try {
+      const db = freshDb(dir);
+      applyMigrations(db, 0);
+      db.exec(UNDO_V12);
+      db.exec("PRAGMA user_version = 11");
+      const src = db.prepare("INSERT INTO sources(session_id, worktree, agent, kind, label, bytes_total, chunk_count, created_ts, created_at, accessed_ts) VALUES ('s','w','claude-code','content',?,1,?,1,'t',1)");
+      src.run("a", 5);
+      src.run("b", 4);
+      src.run("c", 1);
+      const chunk = db.prepare("INSERT INTO chunks(source_id, session_id, worktree, agent, ord, body, title) VALUES (?, 's', 'w', 'claude-code', ?, ?, '')");
+      // Interleaved writers: a, b, a again, then c.
+      for (const [sid, from, n] of [[1, 0, 3], [2, 0, 4], [1, 3, 2], [3, 0, 1]]) {
+        for (let i = from; i < from + n; i++) chunk.run(sid, i, "harbor chunk " + sid + " " + i);
+      }
+      const before = db.prepare("SELECT rowid, source_id, ord, body FROM chunks ORDER BY rowid").all();
+      applyMigrations(db, 11, { inCall: true });
+      assert.equal(db.prepare("PRAGMA user_version").get().user_version, 11, "the step reads every chunk: a call open stops before it");
+      applyMigrations(db, 11);
+      assert.equal(db.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
+      assert.deepEqual(db.prepare("SELECT rowid, source_id, ord, body FROM chunks ORDER BY rowid").all(), before);
+      assert.deepEqual(db.prepare("SELECT id, chunk_lo AS lo, chunk_hi AS hi FROM sources ORDER BY id").all().map((r) => [r.id, r.lo, r.hi]),
+        [[1, 1, 9], [2, 4, 7], [3, 10, 10]]);
+      for (const id of [1, 2, 3]) {
+        const want = db.prepare("SELECT ord, body FROM chunks WHERE source_id = ? ORDER BY CAST(ord AS INTEGER)").all(id).map((r) => [r.ord, r.body]);
+        assert.deepEqual(fts.sourceChunkRows(db, id).map((r) => [r.ord, r.body]), want, "source " + id);
+      }
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("v7 (D-1401-UNITS-SPAN-1): a version-6 DB keeps every line unit and gets each source's unit span", () => {
     const dir = mkdtempSync(join(tmpdir(), "cm-schema-"));
     try {
@@ -897,7 +934,7 @@ describe("ADR-0002: a hook open never builds an index over the existing rows (#1
     const dbPath = join(base, readdirSync(base)[0], "context.db");
     const db = new DatabaseSync(dbPath);
     try {
-      db.exec("DROP INDEX idx_events_worktree_seq; DROP INDEX " + STATE_IDX + "; PRAGMA user_version = 9");
+      db.exec("ALTER TABLE sources DROP COLUMN chunk_lo; ALTER TABLE sources DROP COLUMN chunk_hi; DROP INDEX idx_events_worktree_seq; DROP INDEX " + STATE_IDX + "; PRAGMA user_version = 9");
       const ins = db.prepare("INSERT INTO events(session_id, worktree, agent, kind, tool, key, path, ok, body, turn, created_at, accessed_at) VALUES (?, ?, 'claude-code', ?, ?, ?, ?, ?, ?, ?, 1, 1)");
       for (let t = 1; t <= 24; t++) {
         for (const s of [sid, "s-other"]) {
@@ -1028,7 +1065,7 @@ describe("ADR-0002: a hook open never builds an index over the existing rows (#1
     try {
       for (const db of [hookDb, plain]) {
         applyMigrations(db, 0);
-        db.exec("DROP INDEX idx_events_worktree_seq; DROP INDEX " + STATE_IDX + "; DROP INDEX idx_events_call_id; ALTER TABLE events DROP COLUMN call_id; PRAGMA user_version = 8");
+        db.exec("ALTER TABLE sources DROP COLUMN chunk_lo; ALTER TABLE sources DROP COLUMN chunk_hi; DROP INDEX idx_events_worktree_seq; DROP INDEX " + STATE_IDX + "; DROP INDEX idx_events_call_id; ALTER TABLE events DROP COLUMN call_id; PRAGMA user_version = 8");
       }
       applyMigrations(hookDb, 8, { inCall: true });
       assert.equal(hookDb.prepare("PRAGMA user_version").get().user_version, 9);
@@ -1121,7 +1158,7 @@ describe("ADR-0002: a hook open never builds an index over the existing rows (#1
           .run(sid, repo, "walrusbeam shard 7 rollback finished, still in the live context");
         // The version-10 shape (2.2.18): its events indexes only, user_version 10.
         for (const n of eventIndexes(db)) if (!V10_EVENT_INDEXES.includes(n)) db.exec("DROP INDEX " + n);
-        db.exec("PRAGMA user_version = 10");
+        db.exec("ALTER TABLE sources DROP COLUMN chunk_lo; ALTER TABLE sources DROP COLUMN chunk_hi; PRAGMA user_version = 10");
       } finally {
         db.close();
       }
@@ -1410,8 +1447,8 @@ describe("ADR-0002: cost row dedup", { concurrency: CONC }, () => {
     };
   }
 
-  test("[M5] SCHEMA_VERSION is 11 after the Usage/cost dedup migration (2), the search title + porter migration (3, D-SEARCH-3), the trigram table (4, D-SEARCH-4), line units (5, r3-ledger), path labels (6, D-PATH-LABEL-1), unit spans (7, D-1401-UNITS-SPAN-1) events.subagent (8, D-1437-STATS-ROW-1), events.call_id (9, D-1440-CC-SUBAGENT-1), the state read index (10, D-1457-LEAN-READ-2) and the recall read index (11, D-1505-RECALL-READ-1)", () => {
-    assert.equal(SCHEMA_VERSION, 11);
+  test("[M5] SCHEMA_VERSION is 12 after the Usage/cost dedup migration (2), the search title + porter migration (3, D-SEARCH-3), the trigram table (4, D-SEARCH-4), line units (5, r3-ledger), path labels (6, D-PATH-LABEL-1), unit spans (7, D-1401-UNITS-SPAN-1) events.subagent (8, D-1437-STATS-ROW-1), events.call_id (9, D-1440-CC-SUBAGENT-1), the state read index (10, D-1457-LEAN-READ-2), the recall read index (11, D-1505-RECALL-READ-1) and the chunk span (12, D-1572-CHUNK-SPAN-1)", () => {
+    assert.equal(SCHEMA_VERSION, 12);
   });
 
   test("[M5] cost-dedup/usage-events-idempotent-per-turn: 3 step-finish events in one turn journal once", async (t) => {
@@ -1619,7 +1656,7 @@ describe("ADR-0002: retention cleanup and dead-project sweep", { concurrency: CO
       const project = fakeProjectUnderConfig(configDir, "9".repeat(16));
       const db = await openDb(project);
       insertSource(db, { session_id: "s1", accessed_ts: Date.now() });
-      db.raw.exec("DROP INDEX idx_events_session_seq_state; PRAGMA user_version = 9");
+      db.raw.exec("ALTER TABLE sources DROP COLUMN chunk_lo; ALTER TABLE sources DROP COLUMN chunk_hi; DROP INDEX idx_events_session_seq_state; PRAGMA user_version = 9");
       closeDb(db);
       const read = () => {
         const r = new DatabaseSync(project.dbPath, { readOnly: true });
@@ -1698,7 +1735,7 @@ describe("ADR-0002: retention cleanup and dead-project sweep", { concurrency: CO
   async function seedSweepV9(configDir, projectKey, ts, version = 9) {
     const project = fakeProjectUnderConfig(configDir, projectKey);
     const db = await openDb(project);
-    db.raw.exec("DROP INDEX " + SWEEP_STATE_IDX + "; DROP INDEX IF EXISTS idx_events_worktree_seq");
+    db.raw.exec("ALTER TABLE sources DROP COLUMN chunk_lo; ALTER TABLE sources DROP COLUMN chunk_hi; DROP INDEX " + SWEEP_STATE_IDX + "; DROP INDEX IF EXISTS idx_events_worktree_seq");
     if (version === 8) db.raw.exec("DROP INDEX idx_events_call_id; ALTER TABLE events DROP COLUMN call_id");
     db.raw.exec("PRAGMA user_version = " + version);
     insertSource(db, { session_id: "s1", accessed_ts: ts });
@@ -1820,6 +1857,70 @@ describe("ADR-0002: retention cleanup and dead-project sweep", { concurrency: CO
       assert.equal(writer.prepare("SELECT COUNT(*) AS n FROM events WHERE body = 'late'").get().n, 1);
     } finally {
       writer?.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // D-SWEEP-REOPEN-1: the sweep decided "dead" under the write lock, released it, then deleted the directory. A hook or a
+  // server that opened the store in between lost what it wrote there (the server then got DB_GONE). A child process
+  // runs the sweep with node:fs patched, so the other connection opens the store just before the sweep's first move or
+  // delete of the project directory: it writes a row and closes (a hook), writes and stays open (a server), or only
+  // opens (a server before its first write). The project is kept with what was written.
+  test("[D-SWEEP-REOPEN-1] a store opened after the sweep's dead check and before its delete is kept with its rows", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-sweep-reopen-"));
+    try {
+      const oldTs = Date.now() - (C.PROJECT_DEAD_IDLE_DAYS + 1) * C.MS_PER_DAY;
+      const cleanupUrl = new URL("../src/core/store/cleanup.ts", import.meta.url).href;
+      const got = [];
+      for (const mode of ["hook", "server", "open"]) {
+        const configDir = join(root, mode);
+        const project = fakeProjectUnderConfig(configDir, mode.padEnd(16, "0"));
+        const db = await openDb(project);
+        insertSource(db, { session_id: "old", accessed_ts: oldTs });
+        closeDb(db);
+        ageFiles(project.dbPath, oldTs);
+        const code = [
+          'import fs from "node:fs";',
+          'import { syncBuiltinESMExports } from "node:module";',
+          'import { DatabaseSync } from "node:sqlite";',
+          "const [cleanupUrl, configDir, dir, dbPath, mode] = process.argv.slice(1);",
+          "let held = null;",
+          "let opened = false;",
+          "const other = () => {",
+          "  opened = true;",
+          "  const h = new DatabaseSync(dbPath, { timeout: 5000 });",
+          "  h.prepare('PRAGMA user_version').get();",
+          "  const now = Date.now();",
+          "  if (mode !== 'open') h.prepare(\"INSERT INTO sources(session_id, worktree, agent, kind, label, bytes_total, chunk_count, created_ts, created_at, accessed_ts) VALUES ('new', 'w', 'claude-code', 'content', 'l', 1, 0, ?, '1970-01-01T00:00:00Z', ?)\").run(now, now);",
+          "  if (mode === 'hook') h.close(); else held = h;",
+          "};",
+          "for (const name of ['rmSync', 'renameSync']) {",
+          "  const orig = fs[name];",
+          "  fs[name] = function (p, ...rest) { if (!opened && String(p) === dir) other(); return orig.call(this, p, ...rest); };",
+          "}",
+          "syncBuiltinESMExports();",
+          "const { sweepDeadProjects } = await import(cleanupUrl);",
+          "const deleted = sweepDeadProjects(configDir);",
+          "held?.close();",
+          "console.log(JSON.stringify({ deleted, opened }));",
+        ].join("\n");
+        const r = spawnSync(process.execPath, ["--input-type=module", "-e", code, cleanupUrl, configDir, project.projectDir, project.dbPath, mode], { encoding: "utf8" });
+        assert.equal(r.status, 0, r.stderr);
+        const out = JSON.parse(r.stdout.trim().split("\n").pop());
+        let rows = null;
+        if (existsSync(project.dbPath)) {
+          const h = new DatabaseSync(project.dbPath, { readOnly: true });
+          rows = h.prepare("SELECT session_id FROM sources ORDER BY id").all().map((x) => x.session_id).join(",");
+          h.close();
+        }
+        got.push({ mode, deleted: out.deleted, opened: out.opened, rows, aside: readdirSync(join(configDir, "projects")).length });
+      }
+      assert.deepEqual(got, [
+        { mode: "hook", deleted: [], opened: true, rows: "old,new", aside: 1 },
+        { mode: "server", deleted: [], opened: true, rows: "old,new", aside: 1 },
+        { mode: "open", deleted: [], opened: true, rows: "old", aside: 1 },
+      ]);
+    } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });

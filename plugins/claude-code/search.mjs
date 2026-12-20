@@ -186,6 +186,7 @@ var KILL_GRACE_MS = 1e3;
 var PIPE_EOF_GRACE_MS = 250;
 var PIPE_DRAIN_MAX_MS = 2e3;
 var DB_TIMEOUT_MS = 5e3;
+var SPOOL_CLAIM_ABANDONED_MS = 10 * 60 * 1e3;
 var SPOOL_PIECE_BYTES = INDEX_WRITE_CHUNK / 8;
 var DB_WAL_SUFFIX = "-wal";
 var DB_SHM_SUFFIX = "-shm";
@@ -200,7 +201,8 @@ var SQLITE_NOTADB_CODE = 26;
 var HOOK_TIMEOUT_MS = 5e3;
 var IN_PROCESS_TIMEOUT_MS = 0;
 var PROJECT_KEY_HEX_LEN = 16;
-var SCHEMA_VERSION = 11;
+var CHUNK_SPAN_SCAN_SHARE = 4;
+var SCHEMA_VERSION = 12;
 var PROJECTS_DIR_NAME = "projects";
 var DB_FILE_NAME = "context.db";
 var GIT_DIR_NAME = ".git";
@@ -2296,6 +2298,13 @@ CREATE INDEX IF NOT EXISTS idx_events_session_seq_state ON events(session_id, se
 var DDL_V11 = `
 CREATE INDEX IF NOT EXISTS idx_events_worktree_seq ON events(worktree, seq, session_id, kind);
 `;
+var DDL_V12 = `
+ALTER TABLE sources ADD COLUMN chunk_lo INTEGER;
+ALTER TABLE sources ADD COLUMN chunk_hi INTEGER;
+UPDATE sources SET chunk_lo = g.lo, chunk_hi = g.hi
+  FROM (SELECT source_id, MIN(rowid) AS lo, MAX(rowid) AS hi FROM chunks GROUP BY source_id) AS g
+  WHERE g.source_id = sources.id;
+`;
 var MIGRATIONS = [
   { version: 1, sql: DDL },
   { version: 2, sql: DDL_V2 },
@@ -2307,7 +2316,8 @@ var MIGRATIONS = [
   { version: 8, sql: DDL_V8 },
   { version: 9, sql: DDL_V9 },
   { version: 10, sql: DDL_V10, indexesRows: true },
-  { version: 11, sql: DDL_V11, indexesRows: true }
+  { version: 11, sql: DDL_V11, indexesRows: true },
+  { version: 12, sql: DDL_V12, indexesRows: true }
 ];
 function targetVersion(fromVersion, inCall) {
   if (!inCall) return SCHEMA_VERSION2;
@@ -4219,13 +4229,45 @@ function insertChunks(db, id, src, chunks) {
     withWrite(db, (h) => {
       const ins = h.raw.prepare(INSERT_CHUNK);
       const tri = h.raw.prepare(INSERT_TRI);
+      let lo = Number.MAX_SAFE_INTEGER;
+      let hi = 0;
       for (const c of rows) {
         const title = c.title ?? "";
         const rid = ins.run(id, src.sessionId, src.worktree, src.agent, c.ord, c.text, title).lastInsertRowid;
         tri.run(rid, c.text, title);
+        const r = Number(rid);
+        if (r < lo) lo = r;
+        if (r > hi) hi = r;
       }
+      if (rows.length > 0 && hasChunkSpan(h.raw)) h.raw.prepare(CHUNK_SPAN_SET).run(lo, lo, hi, hi, id);
     });
   }
+}
+var CHUNK_SPAN_SET = "UPDATE sources SET chunk_lo = min(coalesce(chunk_lo, ?), ?), chunk_hi = max(coalesce(chunk_hi, ?), ?) WHERE id = ?";
+var CHUNK_SPAN_OF = "SELECT chunk_lo AS lo, chunk_hi AS hi, chunk_count AS n, (SELECT coalesce(sum(chunk_count), 0) FROM sources) AS total FROM sources WHERE id = ?";
+var CHUNKS_IN_SPAN = `
+WITH RECURSIVE span(rid) AS (SELECT :lo UNION ALL SELECT rid + 1 FROM span WHERE rid < :hi)
+SELECT c.ord, c.body FROM span CROSS JOIN chunks c ON c.rowid = span.rid
+WHERE c.source_id = :id ORDER BY CAST(c.ord AS INTEGER)`;
+var CHUNKS_OF = "SELECT ord, body FROM chunks WHERE source_id = ? ORDER BY CAST(ord AS INTEGER)";
+var spanColumn = /* @__PURE__ */ new WeakMap();
+function hasChunkSpan(raw) {
+  let has2 = spanColumn.get(raw);
+  if (has2 === void 0) {
+    has2 = raw.prepare("SELECT 1 AS x FROM pragma_table_info('sources') WHERE name = 'chunk_lo'").get() !== void 0;
+    spanColumn.set(raw, has2);
+  }
+  return has2;
+}
+function sourceChunkRows(raw, id) {
+  if (hasChunkSpan(raw)) {
+    const span = raw.prepare(CHUNK_SPAN_OF).get(id);
+    if (span !== void 0 && span.lo !== null && span.hi !== null && (Number(span.hi) - Number(span.lo) + 1) * CHUNK_SPAN_SCAN_SHARE <= Number(span.total)) {
+      const rows = raw.prepare(CHUNKS_IN_SPAN).all({ lo: span.lo, hi: span.hi, id });
+      if (rows.length === Number(span.n)) return rows;
+    }
+  }
+  return raw.prepare(CHUNKS_OF).all(id);
 }
 function toMatch(q) {
   const words2 = [];
@@ -4345,27 +4387,32 @@ var rankClock = { deadline: Number.POSITIVE_INFINITY, stopped: false };
 var RANK_STOPPED = new Error("queryUnits: ranking past its deadline");
 
 // src/core/index/select.ts
-var READ_CHUNKS = "SELECT ord, body FROM chunks WHERE source_id = ?";
 var READ_LABEL = "SELECT label FROM sources WHERE id = ?";
 var SEP = "\n";
 var SEP_BYTES = 1;
-function selectChunks(db, sourceId, intent, budget) {
-  const rows = db.raw.prepare(READ_CHUNKS).all(sourceId);
+function selectChunks(db, sourceId, intent, budget, opts = {}) {
+  const rows = sourceChunkRows(db.raw, sourceId);
   if (rows.length === 0) return { text: "", more: null };
   const chunks = rows.map((r) => ({ ord: Number(r.ord), text: r.body, bytes: Buffer.byteLength(r.body, "utf8") }));
   const row = db.raw.prepare(READ_LABEL).get(sourceId);
-  return select(chunks, intent, budget, row?.label);
+  return select(chunks, intent, budget, row?.label, void 0, opts);
 }
-function select(chunks, intent, budget, label, rankQuery) {
+function select(chunks, intent, budget, label, rankQuery, opts = {}) {
   if (chunks.length === 0) return { text: "", more: null };
   const texts = chunks.map((c) => c.text);
-  const scores = rankQuery === void 0 ? rankTexts(texts, intent) : rankTexts(texts, rankQuery, "any");
+  let scores = rankQuery === void 0 ? rankTexts(texts, intent) : rankTexts(texts, rankQuery, "any");
+  if (opts.anyWord === true && rankQuery === void 0 && scores.every((x) => x === 0)) scores = rankTexts(texts, intent, "any");
   const order = chunks.map((_, i) => i).sort((a, b) => scores[b] - scores[a] || chunks[b].ord - chunks[a].ord);
   const picked = [];
   let used = 0;
   let skipped = false;
   for (const i of order) {
     const cost = chunks[i].bytes + (picked.length > 0 ? SEP_BYTES : 0);
+    if (picked.length === 0 && i === order[0] && scores[i] > 0 && opts.topBudget !== void 0 && cost > budget && cost <= opts.topBudget) {
+      picked.push(chunks[i]);
+      used += cost;
+      continue;
+    }
     if (used + cost > budget) {
       skipped = true;
       continue;
@@ -4389,7 +4436,7 @@ function bytes(s) {
   return Buffer.byteLength(s, "utf8");
 }
 function sourceText(db, id) {
-  const rows = db.raw.prepare("SELECT body FROM chunks WHERE source_id = ? ORDER BY CAST(ord AS INTEGER)").all(id);
+  const rows = sourceChunkRows(db.raw, id);
   const parts = [];
   for (let i = 0; i < rows.length; i++) {
     const body = rows[i].body;
@@ -5820,7 +5867,12 @@ var WRAPPERS = Object.freeze({
   command: { valueShorts: NONE, valueLongs: [], assignments: false, duration: false, refuseShorts: "vV", subcommands: [] },
   xargs: { valueShorts: "aEdILnPs", valueLongs: ["--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars"], assignments: false, duration: false, refuseShorts: NONE, subcommands: [] },
   // #1388: rtk (rtk-ai/rtk) runs the inner command as-is under `proxy` / `bypass`; its other subcommands are rtk's own.
-  rtk: { valueShorts: NONE, valueLongs: [], assignments: false, duration: false, refuseShorts: NONE, subcommands: ["proxy", "bypass"] }
+  rtk: { valueShorts: NONE, valueLongs: [], assignments: false, duration: false, refuseShorts: NONE, subcommands: ["proxy", "bypass"] },
+  // D-SEC-WRAP-1: the other wrappers the Claude Code permission rules strip.
+  nohup: { valueShorts: NONE, valueLongs: [], assignments: false, duration: false, refuseShorts: NONE, subcommands: [] },
+  stdbuf: { valueShorts: "ioe", valueLongs: ["--input", "--output", "--error"], assignments: false, duration: false, refuseShorts: NONE, subcommands: [] },
+  builtin: { valueShorts: NONE, valueLongs: [], assignments: false, duration: false, refuseShorts: NONE, subcommands: [] },
+  noglob: { valueShorts: NONE, valueLongs: [], assignments: false, duration: false, refuseShorts: NONE, subcommands: [] }
 });
 var SHELLS = ["bash", "sh", "zsh"];
 var SCRIPT_FLAG = "c";
@@ -5904,6 +5956,7 @@ function expand(c, outer, depth, out) {
   let argv0 = c.argv0;
   let args = c.args;
   let toFile = c.redirectsToFile;
+  let levels;
   for (; ; ) {
     const name = argv0.toLowerCase();
     if (SHELLS.includes(name)) {
@@ -5921,12 +5974,15 @@ function expand(c, outer, depth, out) {
     const w = Object.hasOwn(WRAPPERS, name) ? WRAPPERS[name] : void 0;
     const rest = w === void 0 ? null : peel(w, args);
     if (rest === null) break;
+    (levels ??= []).push([argv0, ...args].join(" "));
     by.push(name);
     argv0 = baseName(rest[0]);
     args = rest.slice(1);
     toFile = toFile || writesFile(argv0, args);
   }
-  out.push({ ...c, argv0, args, redirectsToFile: toFile, wrappedBy: by });
+  const cmd = { ...c, argv0, args, redirectsToFile: toFile, wrappedBy: by };
+  if (levels !== void 0) cmd.wrapperLevels = levels;
+  out.push(cmd);
   if (depth >= MAX_NEST_DEPTH) return;
   for (const s of substitutions(c.raw)) {
     const r = parseShell(s.body);
@@ -6072,6 +6128,43 @@ function codeEnds(text, prefix) {
   return ends;
 }
 function codeTextHit(text, patterns) {
+  const hit = codeTextHitIn(text, patterns);
+  if (hit !== null) return hit;
+  const spaced = patterns.filter((pattern) => {
+    const p = parsePattern(pattern);
+    if (p === null || p.tool !== BASH_TOOL) return false;
+    const space = p.glob.indexOf(" ");
+    return space > 0 && text.includes(p.glob.slice(0, space));
+  });
+  if (spaced.length === 0) return null;
+  const joined = argvJoined(text);
+  return joined === text ? null : codeTextHitIn(joined, spaced);
+}
+var QUOTES = "\"'`";
+var ARGV_SEP = ",";
+var LIST_OPEN = "[";
+var CODE_SPACE = " 	\n\r";
+function argvJoined(text) {
+  let out = "";
+  let from = 0;
+  for (let c = text.indexOf(ARGV_SEP); c !== -1; c = text.indexOf(ARGV_SEP, c + 1)) {
+    let q = c - 1;
+    while (q >= from && CODE_SPACE.includes(text[q])) q--;
+    if (q < from || !QUOTES.includes(text[q])) continue;
+    let k = c + 1;
+    while (k < text.length && CODE_SPACE.includes(text[k])) k++;
+    if (text[k] === LIST_OPEN) {
+      k++;
+      while (k < text.length && CODE_SPACE.includes(text[k])) k++;
+    }
+    if (k >= text.length || !QUOTES.includes(text[k])) continue;
+    out += text.slice(from, q) + " ";
+    from = k + 1;
+    c = k;
+  }
+  return from === 0 ? text : out + text.slice(from);
+}
+function codeTextHitIn(text, patterns) {
   let prefixEnds = null;
   let exactEnds = null;
   for (const pattern of patterns) {
@@ -6091,13 +6184,29 @@ var DRIVE_PREFIX = /^[A-Za-z]:(?=\/)/;
 function toSlash(p) {
   return sep === "/" ? p : p.split(sep).join("/");
 }
-function matchPath(glob, absPath, projectDir) {
-  if (glob.startsWith(PROJECT_ANCHOR)) {
-    if (projectDir === void 0) return false;
-    const rel = relative(projectDir, absPath);
-    if (rel === "" || rel === PARENT || rel.startsWith(PARENT + sep) || isAbsolute2(rel)) return false;
-    return globMatch(glob.slice(PROJECT_ANCHOR.length), toSlash(rel), true);
+var DIR_ALL = "/**";
+var ANY_DIR = "**/";
+function relativeRuleHit(glob, absPath, projectDir) {
+  if (projectDir === void 0) return false;
+  const rel = relative(projectDir, absPath);
+  if (rel === "" || rel === PARENT || rel.startsWith(PARENT + sep) || isAbsolute2(rel)) return false;
+  const anchored = glob.startsWith(PROJECT_ANCHOR);
+  let g = anchored ? glob.slice(PROJECT_ANCHOR.length) : glob;
+  while (g.endsWith("/")) g = g.slice(0, g.length - 1);
+  if (g === "") return false;
+  const slash = g.indexOf("/");
+  const floating = !anchored && (slash === -1 || g.endsWith(DIR_ALL) && slash === g.length - DIR_ALL.length);
+  const full = floating && !g.startsWith(ANY_DIR) ? ANY_DIR + g : g;
+  let cand = toSlash(rel);
+  for (; ; ) {
+    if (globMatch(full, cand, true)) return true;
+    const up = cand.lastIndexOf("/");
+    if (up <= 0) return false;
+    cand = cand.slice(0, up);
   }
+}
+function matchPath(glob, absPath, projectDir) {
+  if (glob.startsWith(PROJECT_ANCHOR)) return relativeRuleHit(glob, absPath, projectDir);
   const target = toSlash(absPath);
   if (glob.startsWith(ABS_ANCHOR)) {
     const g = toSlash(glob.slice(ABS_ANCHOR.length - "/".length));
@@ -6107,7 +6216,7 @@ function matchPath(glob, absPath, projectDir) {
     const home = homeDirOf(process.env);
     return home !== null && globMatch(toSlash(home) + glob.slice(HOME_ANCHOR.length - "/".length), target, true);
   }
-  return globMatch(toSlash(glob), target, true);
+  return globMatch(toSlash(glob), target, true) || !glob.startsWith("/") && relativeRuleHit(glob, absPath, projectDir);
 }
 function matchesAnyDenyPattern(text, patterns, subject = BASH_SUBJECT) {
   for (const pattern of patterns) {
@@ -6124,7 +6233,7 @@ import { extname } from "node:path";
 
 // src/prompt/_generated.ts
 var TOOL_DESCRIPTIONS = Object.freeze({
-  ctx_execute: 'Example: `ctx_execute({language:"shell",code:"git log --oneline -5"})`. Required: language, code.\nWrite code that prints only the answer, not the raw data. Runs code in a sandboxed subprocess in the project directory (shell, powershell, javascript, typescript, python, or another runtime on PATH); only what the code prints comes back. For a large file, set `file` to its local path: the code gets it in the CTX_FILE environment variable. Set `intent` when output may be large: the matching sections come back and the full output is indexed for ctx_search. `timeoutMs` defaults to and caps at 600000; then the whole process tree is killed.',
+  ctx_execute: 'Example: `ctx_execute({language:"shell",code:"git log --oneline -5"})`. Required: language, code.\nWrite code that prints only the answer, not the raw data. Runs code on the host as the user, in the project directory (shell, powershell, javascript, typescript, python, or another runtime on PATH); only what the code prints comes back. For a large file, set `file` to its local path: the code gets it in the CTX_FILE environment variable. Set `intent` when output may be large: the matching sections come back and the full output is indexed for ctx_search. `timeoutMs` defaults to and caps at 600000; then the whole process tree is killed.',
   ctx_batch: 'Example: `ctx_batch({commands:["git log --oneline -5"],queries:["recent changes"]})`. Required: commands, queries.\nRuns several shell commands, then answers several search queries over their combined output, in one call. Use it to collect facts from more than one command at once, for example test results plus recent commits, when you need specific answers rather than the full text. Returns the matching sections and a one-line footer.',
   ctx_index: 'Example: `ctx_index({path:"docs/api.md"})`. Required: one of path, content, url.\nStores content so it can be searched later: a local file or folder (nested .gitignore files are respected), raw text, or a URL, which is fetched and converted to Markdown. Use it for documentation or large files you will query more than once, then use ctx_search instead of reading the content again. Returns the source label and how many chunks were stored.',
   ctx_search: 'Example: `ctx_search({queries:["auth middleware"]})`. Required: queries.\nSearches content stored with ctx_index and earlier sandbox output in this project. Memory files such as AGENTS.md are searched too. Pass several queries in one call. By default it searches the current worktree; set `scope` to `project` for all worktrees or `session` for this session only. Results from the current session rank first, then by relevance, ranked with measurably better recall than plain keyword search. Set `sort` to `timeline` for oldest-first order across this session, prior sessions and memory, paged with `after`; `offset` is for relevance order only. Set `source` to `decision` to search only rows where the user answered a question. Every hit names its source. Set `source` with queries `[""]` to read that source whole, in order, a full page per call; `More:` gives the next `offset`. When nothing matches, the reply states the scope and how many sources are indexed.',
@@ -6134,7 +6243,7 @@ var TOOL_DESCRIPTIONS = Object.freeze({
   ctx_upgrade: "Example: `ctx_upgrade({})`. Required: none.\nUpdates context-mode to the latest release for this agent and rewrites only context-mode's own entries in the host config. User entries and user settings such as hook timeouts are kept, and old entries are erased. Returns a table of what changed and whether a restart is needed. Use it only when the user asks to update context-mode.",
   ctx_purge: 'Example: `ctx_purge({source:"old-docs"})`. Required: one of session, source, project.\nDeletes stored data: one session, one indexed source, or everything stored for this project. This cannot be undone. Use it only when the user asks to forget or reset data.'
 });
-var READ_DENY_TEMPLATE = 'context-mode: {size} B file, over the one-read limit. Call ctx_execute({language:"shell",code:"head \\"$CTX_FILE\\"",file:"{path}"})';
+var READ_DENY_TEMPLATE = 'context-mode: {size} B file, over the one-read limit. Call ctx_execute({language:"shell",code:"cat \\"$CTX_FILE\\"",file:"{path}"})';
 var READ_DENY_RANGE_TEMPLATE = `context-mode: {size}-byte file, over the one-read limit. Read "{path}" in parts with offset and limit, or sed -n '1,200p'.`;
 
 // src/core/policy/read-deny.ts
@@ -6293,6 +6402,7 @@ var READ = "Read";
 var WEBFETCH = "WebFetch";
 var CTX_EXECUTE = "ctx_execute";
 var CTX_BATCH = "ctx_batch";
+var CTX_INDEX = "ctx_index";
 var SHELL_LANGUAGE = "shell";
 var FLAG_ON = "1";
 var OPT3 = "-";
@@ -6336,7 +6446,7 @@ function decide(ev, row, userDeny, root = ev.cwd, userAsk = []) {
   } else rules = userDeny;
   const hit = userDenyHit(canonical, input, ev.cwd, rules);
   if (hit !== null) return deny(USER_DENY_REASON_PREFIX + hit);
-  if (canonical === CTX_EXECUTE || canonical === CTX_BATCH) {
+  if (canonical === CTX_EXECUTE || canonical === CTX_BATCH || canonical === CTX_INDEX) {
     const askHit = userDenyHit(canonical, input, ev.cwd, userAsk);
     if (askHit !== null) return { kind: "ask", reason: USER_ASK_REASON_PREFIX + askHit };
   }
@@ -6385,6 +6495,10 @@ function userDenyHit(canonical, input, cwd, rules) {
     if (code === void 0) return null;
     return isShellLanguage(input.language) ? shellHit(code, rules) : codeTextHit(code, rules);
   }
+  if (canonical === CTX_INDEX) {
+    const path4 = str2(input.path);
+    return path4 === void 0 || path4 === "" ? null : readRule(path4);
+  }
   if (canonical === CTX_BATCH && Array.isArray(input.commands)) {
     for (const c of input.commands) {
       const h = typeof c === "string" ? shellHit(c, rules) : null;
@@ -6427,7 +6541,13 @@ function inlineCodeHit(c, rules) {
 }
 function segmentHit(c, rules) {
   if (rules.length === 0) return null;
-  return matchesAnyDenyPattern([c.argv0, ...c.args].join(" "), rules) ?? matchesAnyDenyPattern(c.raw, rules);
+  const hit = matchesAnyDenyPattern([c.argv0, ...c.args].join(" "), rules) ?? matchesAnyDenyPattern(c.raw, rules);
+  if (hit !== null || c.wrapperLevels === void 0) return hit;
+  for (const level of c.wrapperLevels) {
+    const h = matchesAnyDenyPattern(level, rules);
+    if (h !== null) return h;
+  }
+  return null;
 }
 function couldMatchRule(text, rules) {
   if (rules.length === 0) return null;
