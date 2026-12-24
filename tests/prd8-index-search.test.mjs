@@ -12,6 +12,7 @@ import { CONC } from "./_lib/concurrency.mjs";
 import { quietMs, spin } from "./_lib/timing.mjs";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, readFileSync, realpathSync, existsSync, unlinkSync, readdirSync } from "node:fs";
+import zlib from "node:zlib";
 import { tmpdir } from "node:os";
 import { join, dirname, resolve } from "node:path";
 import { readAutoMemory } from "../src/core/index/auto-memory.ts";
@@ -27,7 +28,7 @@ import { buildUnits } from "../src/core/index/units.ts";
 import { pickRecall, pickUnits, unitLine } from "../src/core/compaction/recall.ts";
 import { walkDir } from "../src/core/index/walk.ts";
 import { appendEvent } from "../src/core/journal/append.ts";
-import { blankTokens, isWordChar, wordTokens } from "../src/core/store/words.ts";
+import { blankTokens, isWordChar, wordTokens, WORD_TABLE_UNICODE } from "../src/core/store/words.ts";
 import ts from "typescript";
 import { ctxIndex } from "../src/core/tools/index.ts";
 import { ctxExecute } from "../src/core/tools/execute.ts";
@@ -1458,6 +1459,56 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         }
       });
 
+      // #1584: unicode61 keeps a run of CJK letters as one token, the porter pass matches a term only as a token prefix, and
+      // the trigram pass needs 3+ characters, so a 1-2 letter CJK word inside a run had no way to a hit.
+      test("[#1584] D-1584-CJK-SHORT-1: a 2-letter CJK word inside a longer run finds its chunk; other queries are unchanged", async () => {
+        const { db, root, project } = await freshDb("1584".repeat(4));
+        try {
+          const text = "数据库管理系统设计指南。本系统支持中文检索与全文索引。東京の天気は晴れです。한국어검색엔진";
+          const id = ftsInsert(db, src({ sessionId: "s1", worktree: project.worktree }), [{ ord: 0, text, bytes: Buffer.byteLength(text) }]);
+          const other = ftsInsert(db, src({ sessionId: "s1", worktree: project.worktree }), [{ ord: 0, text: "plain english words only", bytes: 24 }]);
+          for (const q of ["管理", "系统", "检索", "天気", "검색", "数据库", "据库管", "全文索引", "東京", "系统 管理"]) {
+            assert.deepEqual(ftsQuery(db, q, "session", project, "s1", 10, 0).map((h) => h.sourceId), [id], q);
+          }
+          assert.deepEqual(ftsQuery(db, "火星", "session", project, "s1", 10, 0), [], "a CJK word not in the text has no hit");
+          assert.deepEqual(ftsQuery(db, "english", "session", project, "s1", 10, 0).map((h) => h.sourceId), [other]);
+        } finally {
+          closeDb(db);
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      // #1596 D-1596-TOKEN-CUT-1: a single line over MAX_CHUNK_BYTES was cut at a code point, so a token across the cut
+      // was whole in no chunk and its full spelling had no hit. The cut stays (the ordered read rebuilds the text from the
+      // chunk sizes); the chunk before it carries the whole token in its title, which both FTS tables index.
+      test("[#1596] D-1596-TOKEN-CUT-1: a token across the 4096-byte cut is whole in one chunk and found by its full spelling", async () => {
+        const { db, root, project } = await freshDb("1596".repeat(4));
+        try {
+          const token = "zqxjkvbnmstraddlepqrstuvwx";
+          const head = "word ".repeat(Math.floor((C.MAX_CHUNK_BYTES - 18) / 5));
+          const pad = "a".repeat(C.MAX_CHUNK_BYTES - 18 - head.length);
+          const text = head + pad + " " + token + " tail words after the token";
+          const chunks = chunkText(text, "text");
+          assert.equal(chunks.map((c) => c.text).join(""), text, "the chunks partition the text");
+          for (const c of chunks) assert.ok(c.bytes <= C.MAX_CHUNK_BYTES && c.bytes === Buffer.byteLength(c.text), String(c.bytes));
+          assert.deepEqual(chunks.map((c) => c.title), [token, undefined], "the chunk before the cut names the token");
+          assert.ok(!chunks[0].text.includes(token) && chunks[0].text.endsWith(token.slice(0, 17)), "the cut stays where it was");
+          const id = ftsInsert(db, src({ sessionId: "s1", worktree: project.worktree }), chunks);
+          assert.deepEqual(ftsQuery(db, token, "session", project, "s1", 10, 0).map((h) => h.sourceId), [id]);
+          assert.deepEqual(ftsQuery(db, token.slice(3, 22), "session", project, "s1", 10, 0).map((h) => h.sourceId), [id], "the trigram pass finds a part across the cut");
+          assert.deepEqual(chunkText("x".repeat(C.MAX_CHUNK_BYTES - 1) + " y", "text").map((c) => c.title), [undefined, undefined], "a cut between two words names no token");
+          const long = "b".repeat(C.MAX_CHUNK_BYTES + 100);
+          const cut = chunkText(long, "text");
+          assert.equal(cut.map((c) => c.text).join(""), long, "a token longer than a chunk is still cut, nothing lost");
+          assert.ok(cut.every((c) => c.bytes <= C.MAX_CHUNK_BYTES));
+          const small = chunkText("x ".repeat(100) + "c".repeat(5000), "text", 48);
+          assert.equal(small.map((c) => c.text).join(""), "x ".repeat(100) + "c".repeat(5000));
+        } finally {
+          closeDb(db);
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
       test("ftsQuery and rankTexts treat a NUL character as a word break, never an FTS5 error (D-SEARCH-6)", async () => {
         const { db, root, project } = await freshDb("9a".repeat(8));
         try {
@@ -1738,13 +1789,29 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         assert.deepEqual(wordTokens(" \u0000 .,! "), []);
       });
 
-      test("isWordChar matches /[\\p{L}\\p{N}_]/u on every code point", () => {
-        const re = /[\p{L}\p{N}_]/u;
+      // The code points where isWordChar and the runtime's /[\p{L}\p{N}_]/u disagree. On the table's own Unicode
+      // version both ways count; on newer data only a table letter the runtime lacks (#1618).
+      const wordMisses = (isWord, re, unicode = process.versions.unicode) => {
+        const exact = unicode === WORD_TABLE_UNICODE;
+        const out = [];
         for (let cp = 0; cp <= 0x10ffff; cp++) {
           if (cp >= 0xd800 && cp <= 0xdfff) continue; // lone surrogates are not characters
-          const ch = String.fromCodePoint(cp);
-          assert.equal(isWordChar(cp), re.test(ch), "code point U+" + cp.toString(16));
+          const mine = isWord(cp), theirs = re.test(String.fromCodePoint(cp));
+          if (exact ? mine !== theirs : mine && !theirs) out.push("U+" + cp.toString(16));
         }
+        return out;
+      };
+      test("isWordChar matches /[\\p{L}\\p{N}_]/u on every code point", () => {
+        assert.deepEqual(wordMisses(isWordChar, /[\p{L}\p{N}_]/u), []);
+      });
+      // #1618 D-1618-WORD-TABLE-UNICODE-1: WORD_RANGES is the Unicode 17.0 table. A runtime with newer Unicode data (a
+      // Homebrew node on ICU 79.1, Unicode 18.0) has letters the table lacks; Unicode never removes a letter or a digit.
+      test("[#1618] D-1618-WORD-TABLE-UNICODE-1: a runtime on newer Unicode data has the table's letters and more; that is no miss", () => {
+        const newer = { test: (ch) => ch === "\u0558" || /[\p{L}\p{N}_]/u.test(ch) }; // U+0558, a Unicode 18.0 letter
+        assert.deepEqual(wordMisses(isWordChar, newer, "18.0"), [], "a letter only the newer data has");
+        assert.deepEqual(wordMisses(isWordChar, newer, WORD_TABLE_UNICODE), ["U+558"], "on the table's own version it counts");
+        const older = { test: (ch) => ch !== "\u00aa" && /[\p{L}\p{N}_]/u.test(ch) };
+        assert.deepEqual(wordMisses(isWordChar, older, "18.0"), ["U+aa"], "a table letter the runtime lacks is still a miss");
       });
 
       test("blankTokens splits on NUL and whitespace only; punctuation stays inside a token", () => {
@@ -1797,7 +1864,7 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
     describe("PRD-v2 section 8 / ctx_index ported from v1", () => {
       // W1-core PORT of tests/stale-detection.test.ts, tests/core/echo-commands.test.ts, tests/executor/win-sandbox-782-788.test.ts (#788)
       // to the v2 tool handlers. v2 has no search-time stale check (ADR-0016: one path, no fallback); a changed file is
-      // refreshed by ctx_index(path) again; the store only appends, so the old text stays.
+      // refreshed by ctx_index(path) again, which replaces that path's old text (D-1595-REINDEX-SUPERSEDE-1).
 
 
 
@@ -1814,7 +1881,14 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
       }
       const search = (ctx, q) => ctxSearch.handler({ queries: [q] }, ctx);
 
-      test("[W1-core] stale-detection: re-indexing a changed file adds the new text (old text kept, new token found)", async () => {
+      // #1595 D-1595-REINDEX-SUPERSEDE-1: a path or a URL names one document, so indexing it again makes the new text
+      // the text: the earlier sources of that path go once the new one has landed, and an unchanged file is not stored twice.
+      // A content label may hold several texts on purpose and keeps every one (D-V1DIFF-REINDEX-1, #1489).
+      const pathSources = (ctx, label) => {
+        const raw = new DatabaseSync(ctx.project.dbPath);
+        try { return raw.prepare("SELECT id, session_id AS session FROM sources WHERE label = ? ORDER BY id").all(label).map((r) => ({ ...r })); } finally { raw.close(); }
+      };
+      test("[W1-core] [#1595] D-1595-REINDEX-SUPERSEDE-1: re-indexing a changed file replaces its old text; the new token is found", async () => {
         const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-stale-")));
         try {
           const ctx = ctxFor(root);
@@ -1822,10 +1896,41 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
           await ctxIndex.handler({ path: "a.md" }, ctx);
           assert.ok((await search(ctx, "alphaoldtoken")).text.includes("alphaoldtoken here"));
           writeFileSync(join(root, "a.md"), "# T\n\nbetanewtoken here\n");
-          assert.equal((await ctxIndex.handler({ path: "a.md" }, ctx)).isError, false);
+          const again = await ctxIndex.handler({ path: "a.md" }, ctx);
+          assert.equal(again.isError, false);
+          assert.ok(again.text.startsWith("Indexed 1 source(s), 1 chunk(s) from s2. Label: a.md"), again.text);
           assert.ok((await search(ctx, "betanewtoken")).text.includes("betanewtoken here"));
-          // v2 is append-only (no data loss): the earlier text stays searchable. v1 deleted it (D-M7-CLN-3).
-          assert.ok((await search(ctx, "alphaoldtoken")).text.includes("alphaoldtoken here"));
+          const old = await ctxSearch.handler({ queries: ["alphaoldtoken"], source: "a.md" }, ctx);
+          assert.equal(old.text.includes("alphaoldtoken here"), false, "the old text no longer answers for a.md: " + old.text);
+          assert.deepEqual(pathSources(ctx, "a.md").map((r) => r.id), [2], "one source for the path");
+          const same = await ctxIndex.handler({ path: "a.md" }, ctx);
+          assert.ok(same.text.startsWith("Indexed 1 source(s), 1 chunk(s) from s2. Label: a.md"), same.text);
+          assert.ok(same.text.includes("Unchanged since s2"), same.text);
+          assert.deepEqual(pathSources(ctx, "a.md").map((r) => r.id), [2], "an unchanged file is stored once");
+          const other = { ...ctx, sessionId: "s2" };
+          await ctxIndex.handler({ path: "a.md" }, other);
+          assert.deepEqual(pathSources(ctx, "a.md").map((r) => r.session), ["s2"], "another session gets its own copy; the earlier one goes");
+          assert.ok((await search(other, "betanewtoken")).text.includes("betanewtoken here"));
+          mkdirSync(join(root, "docs"));
+          writeFileSync(join(root, "docs", "x.md"), "# X\n\nfolderoldword\n");
+          writeFileSync(join(root, "docs", "y.md"), "# Y\n\nfolderkeptword\n");
+          await ctxIndex.handler({ path: "docs" }, ctx);
+          writeFileSync(join(root, "docs", "x.md"), "# X\n\nfoldernewword\n");
+          await ctxIndex.handler({ path: "docs" }, ctx);
+          assert.equal(pathSources(ctx, "docs/x.md").length, 1);
+          assert.equal(pathSources(ctx, "docs/y.md").length, 1);
+          assert.equal((await search(ctx, "folderoldword")).text.includes("folderoldword"), false);
+          assert.ok((await search(ctx, "foldernewword")).text.includes("foldernewword"));
+          assert.ok((await search(ctx, "folderkeptword")).text.includes("folderkeptword"));
+          await ctxIndex.handler({ content: "contentfirstword", source: "notes" }, ctx);
+          await ctxIndex.handler({ content: "contentsecondword", source: "notes" }, ctx);
+          await ctxIndex.handler({ content: "contentsecondword", source: "notes" }, ctx);
+          assert.equal(pathSources(ctx, "notes").length, 3, "a content label keeps every text");
+          writeFileSync(join(root, "b.md"), "# B\n\nnamedfirstword\n");
+          writeFileSync(join(root, "c.md"), "# C\n\nnamedsecondword\n");
+          await ctxIndex.handler({ path: "b.md", source: "named" }, ctx);
+          await ctxIndex.handler({ path: "c.md", source: "named" }, ctx);
+          assert.equal(pathSources(ctx, "named").length, 2, "two files under one given label are two documents");
         } finally { rmSync(root, { recursive: true, force: true }); }
       });
 
@@ -2720,7 +2825,9 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
           await ctxIndex.handler({ content: ORDERED_LINES + "\n" + Array.from({ length: 700 }, (_, i) => "w" + i).join(" "), source: "ordered-log" }, c);
           const golden = [
             [{ queries: ["ORDLINE 0417 closed"], source: "ordered-log" }, 2527, "a39e8368b94e984731ea3a6e7eaeb6ca3e71ab26df9d8af5bf5018d0164ea7be"],
-            [{ queries: ["ORDLINE 0417 closed"], source: "ordered-log", offset: 3 }, 4096, "d0693d360cbe140aac0d6d925eafd814c2310f8e6a44f9cc56e19ae734818564"],
+            // #1596 D-1596-TOKEN-CUT-1: the chunks cut inside a word carry that word in their title, so two equal hits of
+            // page 2 (#1 and #5) swap places; same hits, same 4096 B.
+            [{ queries: ["ORDLINE 0417 closed"], source: "ordered-log", offset: 3 }, 4096, "c79d3bf76deacd7200b0b615207c2df4cdde2f13b31a85b0754f8dbf4cb3a294"],
             [{ queries: ["ORDLINE 0417 closed", "w650"] }, 2980, "9dcef037516b4b262a491051f256bf375113eb0342a6f278218357e6e7b69833"],
           ];
           for (const [args, size, hash] of golden) {
@@ -3577,8 +3684,9 @@ async function withDns(map, fn) {
     // A function map answers any name (it may throw a DNS error or never settle); an object map answers exact names.
     const address = typeof map === "function" ? await map(name) : map[name];
     if (address === undefined) return prev.call(dns.promises, name, opts);
-    const r = { address, family: address.includes(":") ? 6 : 4 };
-    return opts?.all ? [r] : r;
+    // An array is a dual-stack answer (#1616): every address, in order, as getaddrinfo gives them.
+    const rs = (Array.isArray(address) ? address : [address]).map((a) => ({ address: a, family: a.includes(":") ? 6 : 4 }));
+    return opts?.all ? rs : rs[0];
   };
   syncBuiltinESMExports();
   try { return await fn(); } finally {
@@ -3589,9 +3697,11 @@ async function withDns(map, fn) {
 
 async function recordingProxy(onReq) {
   const seen = [];
+  const asked = new Map(); // url -> accept-encoding (#1603)
   let conns = 0;
   const srv = createServer((req, res) => {
     seen.push({ method: req.method, url: req.url });
+    asked.set(req.url, req.headers["accept-encoding"]);
     if (onReq && onReq(req, res)) return;
     res.writeHead(200, { "content-type": "text/plain" });
     res.end("proxied");
@@ -3603,7 +3713,7 @@ async function recordingProxy(onReq) {
   srv.on("connection", () => { conns += 1; });
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
   return {
-    port: srv.address().port, seen, conns: () => conns,
+    port: srv.address().port, seen, asked, conns: () => conns,
     close: () => new Promise((r) => { srv.closeAllConnections(); srv.close(r); }),
   };
 }
@@ -3756,6 +3866,142 @@ describe("PRD-v2 section 8 / ctx_index", () => {
       await p.close();
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  // #1602 D-1602-FETCH-CHARSET-1: a page in a legacy charset is decoded by the charset it declares (the content-type
+  // parameter, else an HTML <meta charset> or http-equiv in the first 1024 bytes); UTF-8 or no charset stays as before.
+  test("[#1595] D-1595-REINDEX-SUPERSEDE-1: ctx_index url again replaces the page's old text; an unchanged page is stored once", async () => {
+    let body = "urloldword page text";
+    const p = await recordingProxy((req, res) => {
+      if (req.url.endsWith("/page")) { res.writeHead(200, { "content-type": "text/plain; charset=utf-8" }); res.end(body); return true; }
+      return false;
+    });
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-1595-")));
+    try {
+      const ctx = ctxFor(root);
+      const index = () => withProxyEnv({ HTTP_PROXY: `http://127.0.0.1:${p.port}` }, () => ctxIndex.handler({ url: "http://docs.parity.test/page" }, ctx));
+      const count = () => { const raw = new DatabaseSync(ctx.project.dbPath); try { return Number(raw.prepare("SELECT count(*) AS n FROM sources WHERE kind = 'url'").get().n); } finally { raw.close(); } };
+      assert.equal((await index()).isError, false);
+      body = "urlnewword page text";
+      assert.equal((await index()).isError, false);
+      assert.equal(count(), 1);
+      assert.equal((await ctxSearch.handler({ queries: ["urloldword"] }, ctx)).text.includes("urloldword"), false);
+      assert.ok((await ctxSearch.handler({ queries: ["urlnewword"] }, ctx)).text.includes("urlnewword page text"));
+      const same = await index();
+      assert.ok(same.text.includes("Unchanged since s2"), same.text);
+      assert.equal(count(), 1);
+    } finally { rmSync(root, { recursive: true, force: true }); await p.close(); }
+  });
+
+  // #1617 D-1617-PROXY-CREDENTIAL-1: a proxy credential is %-decoded for the Basic header; a bare "%" made
+  // decodeURIComponent throw a raw URIError out of safeFetch (the server's internal-error line). It is a bad proxy
+  // setting, so it gets the FETCH_FAILED line a proxy URL that does not parse gets.
+  test("[#1617] D-1617-PROXY-CREDENTIAL-1: a proxy credential with a bare % is a FETCH_FAILED line; a valid escape is sent as Basic", async () => {
+    let auth;
+    const p = await recordingProxy((req, res) => {
+      if (!req.url.endsWith("/cred")) return false;
+      auth = req.headers["proxy-authorization"];
+      res.writeHead(200, { "content-type": "text/plain" }); res.end("credentialok words"); return true;
+    });
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-1617-")));
+    try {
+      const ok = await withProxyEnv({ HTTP_PROXY: `http://u%40x:p%40ss@127.0.0.1:${p.port}` }, () => ctxIndex.handler({ url: "http://docs.parity.test/cred" }, ctxFor(root)));
+      assert.equal(ok.isError, false, ok.text);
+      assert.equal(auth, "Basic " + Buffer.from("u@x:p@ss").toString("base64"));
+      for (const cred of ["user:p%ss", "us%zzer:pw", "user:%"]) {
+        const bad = await withProxyEnv({ HTTP_PROXY: `http://${cred}@127.0.0.1:${p.port}` }, () => ctxIndex.handler({ url: "http://docs.parity.test/cred" }, ctxFor(root)));
+        assert.deepEqual([bad.isError, bad.text], [true, "Fetch failed: ERR_INVALID_URL. Fix: check the URL or proxy."], cred);
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); await p.close(); }
+  });
+
+  test("[#1602] D-1602-FETCH-CHARSET-1: ctx_index url decodes a windows-1253 page by its header or its meta charset; its Greek is searchable", async () => {
+    const greek = Buffer.from("c720ebddeee720e1ebf6e1e2e7f4ef20e5dfede1e920e5e4fe2e", "hex"); // "Η λέξη αλφαβητο είναι εδώ." in windows-1253
+    const page = (meta) => Buffer.concat([Buffer.from(`<html><head>${meta}<title>Greek page</title></head><body><h1>Greek page</h1><p>`), greek, Buffer.from("</p></body></html>")]);
+    const p = await recordingProxy((req, res) => {
+      if (req.url.endsWith("/header")) { res.writeHead(200, { "content-type": "text/html; charset=windows-1253" }); res.end(page("")); return true; }
+      if (req.url.endsWith("/meta")) { res.writeHead(200, { "content-type": "text/html" }); res.end(page('<meta http-equiv="Content-Type" content="text/html; charset=windows-1253">')); return true; }
+      if (req.url.endsWith("/meta5")) { res.writeHead(200, { "content-type": "text/html" }); res.end(page("<meta charset='WINDOWS-1253'>")); return true; }
+      if (req.url.endsWith("/latin1")) { res.writeHead(200, { "content-type": "text/plain; charset=ISO-8859-1" }); res.end(Buffer.from("caf\xe9 cr\xe8me", "latin1")); return true; }
+      return false;
+    });
+    try {
+      for (const [path, word] of [["header", "αλφαβητο"], ["meta", "αλφαβητο"], ["meta5", "αλφαβητο"], ["latin1", "crème"]]) {
+        const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-1602-")));
+        try {
+          const out = await withProxyEnv({ HTTP_PROXY: `http://127.0.0.1:${p.port}` }, () => ctxIndex.handler({ url: `http://docs.parity.test/${path}` }, ctxFor(root)));
+          assert.equal(out.isError, false, out.text);
+          const hit = await ctxSearch.handler({ queries: [word] }, ctxFor(root));
+          assert.ok(hit.text.includes(word), `${path}: ${hit.text}`);
+          assert.ok(!hit.text.includes("\ufffd"), `${path}: no replacement characters: ${hit.text}`);
+        } finally { rmSync(root, { recursive: true, force: true }); }
+      }
+    } finally { await p.close(); }
+  });
+
+  // #1603 D-1603-FETCH-ENCODING-1: the fetcher names the codings it decodes (gzip, deflate, br) and decodes the body by
+  // its content-encoding before it is indexed; a coding it cannot decode fails the fetch instead of indexing bytes.
+  test("[#1603] D-1603-FETCH-ENCODING-1: ctx_index url decodes a gzip, deflate or br body; an unknown coding is a fetch error", async () => {
+    const html = "<html><head><title>Packed</title></head><body><h1>Packed page</h1><p>The zebrafinch quokka sentence lives here.</p></body></html>";
+    const codings = { gzip: zlib.gzipSync(html), deflate: zlib.deflateSync(html), br: zlib.brotliCompressSync(html), "x-unknown": Buffer.from(html) };
+    const p = await recordingProxy((req, res) => {
+      const c = req.url.split("/").pop();
+      if (codings[c] === undefined) return false;
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-encoding": c });
+      res.end(codings[c]);
+      return true;
+    });
+    try {
+      for (const c of ["gzip", "deflate", "br"]) {
+        const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-1603-")));
+        try {
+          const out = await withProxyEnv({ HTTP_PROXY: `http://127.0.0.1:${p.port}` }, () => ctxIndex.handler({ url: `http://docs.parity.test/${c}` }, ctxFor(root)));
+          assert.equal(out.isError, false, out.text);
+          const hit = await ctxSearch.handler({ queries: ["zebrafinch quokka"] }, ctxFor(root));
+          assert.ok(hit.text.includes("zebrafinch quokka sentence"), `${c}: ${hit.text}`);
+        } finally { rmSync(root, { recursive: true, force: true }); }
+      }
+      assert.equal(p.asked.get("http://docs.parity.test/gzip"), "gzip, deflate, br", "the request names the codings it decodes");
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-1603-")));
+      try {
+        const bad = await withProxyEnv({ HTTP_PROXY: `http://127.0.0.1:${p.port}` }, () => ctxIndex.handler({ url: "http://docs.parity.test/x-unknown" }, ctxFor(root)));
+        assert.equal(bad.isError, true, bad.text);
+        assert.equal(bad.text, "Fetch failed: content-encoding x-unknown. Fix: check the URL or proxy.");
+      } finally { rmSync(root, { recursive: true, force: true }); }
+    } finally { await p.close(); }
+  });
+
+  // #1611 D-1611-COLLECT-BOUND-1: readBody kept every chunk of a plain body, with no bound, while a compressed body was
+  // already capped at 64 MiB decoded (D-1603). A plain body past the same 64 MiB now ends the fetch with the same line.
+  test("[#1611] D-1611-COLLECT-BOUND-1: a plain body past 64 MiB fails like a gzip body that decodes past it; the socket closes", async () => {
+    const MiB = 1024 * 1024;
+    const chunk = Buffer.alloc(MiB, 0x61);
+    let sent = 0;
+    const p = await recordingProxy((req, res) => {
+      if (req.url.endsWith("/gzip")) {
+        res.writeHead(200, { "content-type": "text/plain", "content-encoding": "gzip" });
+        res.end(zlib.gzipSync(Buffer.alloc(65 * MiB, 0x61)));
+        return true;
+      }
+      if (!req.url.endsWith("/plain")) return false;
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.on("error", () => {});
+      const pump = () => { while (sent < 200 * MiB && !res.destroyed) { sent += MiB; if (!res.write(chunk)) return void res.once("drain", pump); } res.end(); };
+      pump();
+      return true;
+    });
+    try {
+      const want = "Fetch failed: ERR_BUFFER_TOO_LARGE. Fix: check the URL or proxy.";
+      for (const kind of ["gzip", "plain"]) {
+        const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-1611-")));
+        try {
+          const out = await withProxyEnv({ HTTP_PROXY: `http://127.0.0.1:${p.port}` }, () => ctxIndex.handler({ url: `http://docs.parity.test/${kind}` }, ctxFor(root)));
+          assert.equal(out.isError, true, kind + ": " + out.text.slice(0, 200));
+          assert.equal(out.text, want, kind);
+        } finally { rmSync(root, { recursive: true, force: true }); }
+      }
+      assert.ok(sent < 200 * MiB, `the fetch stopped reading: ${sent / MiB} MiB sent`);
+    } finally { await p.close(); }
   });
 
   test("[M2] GP4/fetch-error-one-line-cause: an unreachable url gives one line with the low-level code, no stack (#1135)", async () => {
@@ -4266,6 +4512,50 @@ describe("PRD-v2 section 8 / safeFetch", () => {
         })));
       assert.deepEqual(p.seen, [{ method: "CONNECT", url: "github.test:443" }]);
     } finally { await p.close(); }
+  });
+
+  // ---- #1616 dual-stack Fake-IP (D-1616-FAKEIP-DUAL-STACK-1, amends D-SSRF-FAKEIP-1) ----
+  // Clash Verge / mihomo TUN with IPv6 on answers every name, the .invalid probe included, with A in 198.18.0.0/15 and
+  // AAAA in 2001:2::/48 (Clash Verge on macOS) or fc00::/18 (the mihomo and sing-box default).
+  for (const v6 of ["2001:2::", "fc00::"]) {
+    test(`[#1616] D-1616-FAKEIP-DUAL-STACK-1: a dual-stack Fake-IP resolver (A 198.18 + AAAA ${v6}/..) is detected; a name is fetched`, async () => {
+      const safe = await freshSafeFetch();
+      const fake = fakeIpDns(["198.18.2.30", v6 + "21a"], { "github.test": [FAKE_POOL_HIT, v6 + "20f"] });
+      const srv = await localServer((req, res) => res.end("dual-stack ok"));
+      try {
+        await withDns(fake.resolve, () => withRoute(FAKE_POOL_HIT, () => withEnv({}, async () => {
+          const out = await safe(`http://github.test:${srv.port}/`, AbortSignal.timeout(5000));
+          assert.equal(out.body.toString("utf8"), "dual-stack ok");
+        })));
+        assert.equal(srv.hits(), 1);
+        assert.equal(fake.seen.probes, 1);
+      } finally { await srv.close(); }
+    });
+  }
+
+  test("[#1616] D-1616-FAKEIP-DUAL-STACK-1: pool literals, ULA outside fc00::/18 and a normal resolver stay blocked", async () => {
+    // Literals in every pool are blocked even behind a Fake-IP resolver; 2001:2::/48 is IPv6 benchmarking (RFC 5180).
+    {
+      const safe = await freshSafeFetch();
+      const fake = fakeIpDns(["198.18.0.1", "2001:2::1"], { "ula.test": ["198.18.0.9", "fd00::9"], "ula18.test": "fc00:4000::1" });
+      for (const host of ["[2001:2::9]", "[fc00::9]", "[fc00:3fff::1]", "ula.test", "ula18.test"]) {
+        await withDns(fake.resolve, () => withEnv({}, () =>
+          assert.rejects(safe(`http://${host}/latest/meta-data`, AbortSignal.timeout(5000)), (err) => {
+            assert.equal(err.code, "SSRF", host);
+            return true;
+          })));
+      }
+    }
+    // NXDOMAIN, or a probe answer with an address outside every pool, is no Fake-IP resolver.
+    for (const probe of ["nxdomain", ["198.18.0.1", "fd00::1"], ["198.18.0.1", "2001:db8::1"]]) {
+      const safe = await freshSafeFetch();
+      const fake = fakeIpDns(probe, { "github.test": [FAKE_POOL_HIT, "2001:2::20f"] });
+      await withDns(fake.resolve, () => withEnv({}, () =>
+        assert.rejects(safe("http://github.test/", AbortSignal.timeout(5000)), (err) => {
+          assert.equal(err.message, blockedText("github.test"), JSON.stringify(probe));
+          return true;
+        })));
+    }
   });
 
   test("GP5/fetch-error-one-line: every failure is one line, code FETCH_FAILED or SSRF", async () => {

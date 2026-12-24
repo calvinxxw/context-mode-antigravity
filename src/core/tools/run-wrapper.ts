@@ -6,9 +6,11 @@
 // (shell), indexes the full output, prints only the chunks that match the description, and exits with
 // the command's own exit code. search.mjs reads more of an indexed output by source id.
 import { randomUUID } from "node:crypto";
+import { constants as osConstants } from "node:os";
 import { dirname, join } from "node:path";
 import { getAdapter } from "../../adapters/table.ts";
 import {
+  COLLECT_MAX_BYTES,
   EXEC_TIMEOUT_MS,
   OUTPUT_CAP,
   PARSE_ERROR_DENY_LINE,
@@ -100,6 +102,25 @@ function bytes(s: string): number {
   return Buffer.byteLength(s, "utf8");
 }
 
+// #1613 D-1613-RUN-CANCEL-1: the signals a host or a user sends to cancel the Bash call that runs run.mjs (its timeout, an
+// interrupt, a closed terminal). The command runs in its own process group (detached, for the tree kill), so it never gets
+// them itself: the first one cancels the run as ctx_execute's cancel does, and a second one exits at once.
+const CANCEL_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+const SIGNAL_EXIT_BASE = 128; // the shell's exit code for a command a signal ended
+
+function cancelOnSignal(): { signal: AbortSignal; code: () => number | undefined } {
+  const ac = new AbortController();
+  let code: number | undefined;
+  for (const sig of CANCEL_SIGNALS) {
+    process.on(sig, () => {
+      if (code !== undefined) process.exit(code);
+      code = SIGNAL_EXIT_BASE + osConstants.signals[sig];
+      ac.abort();
+    });
+  }
+  return { signal: ac.signal, code: () => code };
+}
+
 /** impl/04 §4: run.mjs. `argv` is process.argv: [node, run.mjs, <b64 cmd>, <b64 deny JSON>, <b64 description>?]. */
 export async function runWrapperMain(argv: string[], env: NodeJS.ProcessEnv): Promise<never> {
   // Steps 1-2.
@@ -110,6 +131,7 @@ export async function runWrapperMain(argv: string[], env: NodeJS.ProcessEnv): Pr
   const rules = denyRules(rulesArg);
   if (rules === null) return exit(RUN_FAIL_EXIT, "", RUN_USAGE_LINE + "\n");
   const description = argv[4] === undefined ? "" : decode(argv[4]);
+  const cancel = cancelOnSignal();
   const cwd = process.cwd();
   const sessionId = RUN_SESSION_PREFIX + randomUUID();
   // Steps 3-4: the full deny pipeline on the decoded command, with the rules the hook read.
@@ -130,13 +152,15 @@ export async function runWrapperMain(argv: string[], env: NodeJS.ProcessEnv): Pr
     const r = await runProcess([runtime, "-c", command], {
       cwd,
       env: buildChildEnv(env, { ...PLAIN_OUTPUT_ENV }),
-      signal: new AbortController().signal,
+      signal: cancel.signal,
       timeoutMs: EXEC_TIMEOUT_MS,
     });
     // Step 11.
     if (r.killed === "timeout") return exit(RUN_TIMEOUT_EXIT, new CtxError("TIMEOUT", { ms: EXEC_TIMEOUT_MS }).toLine() + "\n", "");
-    if (r.exitCode === null) throw new CtxError("SPAWN_FAILED", { detail: runtime + " gave no exit code in " + cwd });
-    const exitCode = r.exitCode;
+    if (r.killed === "output") return exit(RUN_FAIL_EXIT, new CtxError("OUTPUT_TOO_LARGE", { bytes: COLLECT_MAX_BYTES }).toLine() + "\n", ""); // #1611
+    // D-1613-RUN-CANCEL-1: a cancelled run reports the output so far, with the shell's code for the signal.
+    const exitCode = r.killed === "cancel" ? cancel.code() ?? null : r.exitCode;
+    if (exitCode === null) throw new CtxError("SPAWN_FAILED", { detail: runtime + " gave no exit code in " + cwd });
     const combined = decodeSandboxOutput(r.stdout) + (exitCode !== 0 ? decodeSandboxOutput(r.stderr) : "");
     const head = "exit " + exitCode + " · " + bytes(combined) + " B";
     // Steps 7-9.

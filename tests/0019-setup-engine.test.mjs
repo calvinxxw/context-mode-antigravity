@@ -1027,6 +1027,33 @@ exit 0`);
     assert.equal(res.agents[0].status, "PASS", JSON.stringify(res.agents[0], null, 2));
   });
 
+  // #1607 D-1607-JSONC-HOOKFILE-1: Gemini and Qwen read settings.json as JSONC (comments, trailing commas), as their gates
+  // here do. Setup read it with JSON.parse, so a commented file was "does not parse" and the v1 hook cleanup never ran.
+  // Setup now parses and edits these two files as JSONC: the v1 hook goes, the comment and the user's keys stay.
+  for (const agent of ["gemini", "qwen"]) {
+    test(`[#1607] D-1607-JSONC-HOOKFILE-1 setup: a ${agent} settings.json with a comment and a trailing comma loses its v1 hook and keeps the comment`, { skip: process.platform === "win32" && "fake agent binaries are sh scripts" }, async (t) => {
+      const s = sandbox(t);
+      const state = path.join(s.root, `${agent}.state`);
+      fakeBin(s.root, agent, `case "$1 $2" in
+  "extensions list") if [ -f "${state}" ]; then echo "context-mode (2.0.0)"; fi ;;
+  "extensions link") cat >/dev/null; touch "${state}" ;;
+esac
+exit 0`);
+      const file = path.join(s.home, `.${agent}`, "settings.json");
+      mkdirSync(path.dirname(file), { recursive: true });
+      const text = `{\n  // my theme\n  "theme": "dark",\n  "hooks": {\n    "BeforeTool": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "context-mode hook ${agent} beforetool" }] }],\n  },\n}\n`;
+      writeFileSync(file, text);
+      const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: [agent], runId: "r" });
+      assert.equal(res.agents[0].status, "PASS", JSON.stringify(res.agents[0], null, 2));
+      const after = readFileSync(file, "utf8");
+      assert.ok(!after.includes("context-mode hook"), after);
+      assert.ok(after.includes("// my theme") && after.includes('"theme": "dark"'), after);
+      const rm = runRemove({ home: s.home, env: s.env });
+      assert.equal(rm.exitCode, 0, JSON.stringify(rm, null, 2));
+      assert.equal(readFileSync(file, "utf8"), text, "remove gives the file back byte for byte");
+    });
+  }
+
   // D-HF-OPENCODE-LIST-1: with our plugin entry in opencode.json, OpenCode 1.19.4 first installs @opencode-ai/plugin
   // (30-60 s, network) before `mcp list` prints, so the 10 s list check timed out and setup rolled back on a fresh
   // HOME. `mcp list --pure` (run without external plugins) lists the MCP servers without that install.
@@ -1952,6 +1979,38 @@ exit 0`);
     });
   }
 
+  // #1609 (opencode, win32-x64, 2.2.22, fingerprint 88df6902aa5c): "opencode FAIL (rolled back) | list: opencode --version
+  // printed no version: error: could not find bin metadata file". That is Bun's Windows bin shim (bun_shim_impl): a host
+  // that `bun add -g` installed runs through ~/.bun/bin/<name>.exe, which reads <name>.bunx next to it; with that file gone
+  // or torn no host command runs, so setup again cannot help. SKIPPED with Bun's own reinstall of the host, the shim's line,
+  // nothing written. Text as bun_shim_impl.rs prints it (FailReason ShimNotFound, CouldNotReadShim, InvalidShimBounds).
+  const BUN_SHIM = (reason) => [`error: ${reason}`, "", "Bun failed to remap this bin to its proper location within node_modules.",
+    "This is an indication of a corrupted node_modules directory.", "", "Please run 'bun install --force' in the project root and try",
+    "it again. If this message persists, please open an issue:", "https://github.com/oven-sh/bun/issues", ""].join("\r\n");
+  for (const [agent, bin, fix, reason, file] of [
+    ["opencode", "opencode", "bun add -g opencode-ai@latest", "could not find bin metadata file", path.join(".config", "opencode", "opencode.json")],
+    ["opencode", "opencode", "bun add -g opencode-ai@latest", "bin metadata is corrupt (bounds)", path.join(".config", "opencode", "opencode.json")],
+    ["codex", "codex", "bun add -g @openai/codex@latest", "could not read bin metadata", path.join(".codex", "config.toml")],
+  ]) {
+    test(`[#1609] D-1609-BUN-SHIM-1: setup and doctor: a ${bin} whose Bun bin shim says "${reason}" is SKIPPED with ${fix}, nothing written`, SKIP_SH_1413, async (t) => {
+      const s = sandbox(t);
+      const f = path.join(s.root, `${bin}.shim`);
+      writeFileSync(f, BUN_SHIM(reason));
+      fakeBin(s.root, bin, `cat "${f}" >&2; exit 1`);
+      const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: [agent], runId: "r" });
+      const a = res.agents[0];
+      assert.equal(a.status, "SKIPPED", JSON.stringify(a, null, 2));
+      assert.equal(a.rolledBack, undefined, JSON.stringify(a, null, 2));
+      assert.equal(a.reason, `host broken: run ${fix} (error: ${reason})`);
+      assert.equal(a.fix, undefined, `no setup fix line, setup again would loop: ${a.fix}`);
+      assert.equal(res.exitCode, 0);
+      assert.equal(existsSync(path.join(s.home, file)), false, "nothing written for a host that cannot start");
+      const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: [agent] });
+      assert.equal(doc.agents[0].status, "SKIPPED", JSON.stringify(doc.agents[0], null, 2));
+      assert.equal(doc.agents[0].reason, `host broken: run ${fix} (error: ${reason})`);
+    });
+  }
+
   // #1475 (Windows, node 24.20.0, @openai/codex 0.175.0, @google/gemini-cli 0.73.0): setup said "codex FAIL list: codex
   // mcp get context-mode --json does not find context-mode: file:///C:/.../codex.js:108 throw new Error( ^ (rolled back)"
   // and "gemini FAIL gemini extensions link <pkg> --consent exited 1: node:internal/modules/cjs/loader:1568 ...", each
@@ -2051,7 +2110,21 @@ exit 0`);
     chmodSync(path.join(d, name), 0o755);
     return { ...s.env, PATH: [d, s.env.PATH].join(path.delimiter) };
   };
+  // #1622 D-1622-HOST-BROKEN-CLAUDE-PI-1: claude and pi launch through npm like codex/qwen/gemini. @anthropic-ai/claude-code
+  // 2.x ships bin/claude.exe as a placeholder that its postinstall (install.cjs) replaces with the native binary; with the
+  // script skipped (npm 12 skips install scripts) the placeholder prints the text below to stderr and exits 126, its own
+  // fix line names --allow-scripts. pi 1.x runs node on dist/bundle/cli.js: a gone entry file is Node's CJS stop, a bundle
+  // that imports a package that is gone the ESM one. Claude text as the 2.1.351 tarball's placeholder holds it.
+  const CLAUDE_NO_NATIVE = (eol) => ["Error: claude native binary not installed.", "",
+    "Claude Code's install script didn't run, or the binary wasn't downloaded.", "npm 12 and later skip install scripts by default. If your organization",
+    "restricts install scripts, ask before you run these commands.", "", "For a global npm install, close Claude Code and reinstall the latest version:",
+    "  npm i -g @anthropic-ai/claude-code --allow-scripts=@anthropic-ai/claude-code", ""].join(eol);
+  const PI_JS = "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\bundle\\cli.js";
   const HOST_NO_START = [
+    ["#1622", "pi", ["npm", "bin"], "\r\n", CJS_NO_ENTRY("\r\n", PI_JS, "v24.22.1"),
+      "npm install -g @earendil-works/pi-coding-agent@latest", `Cannot find module '${PI_JS}'`, [".pi"]],
+    ["#1622", "pi", ["home", ".bun", "bin"], "\n", ESM_NO_PACKAGE("\n", "/home/u/.bun/install/global/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"),
+      "bun add -g @earendil-works/pi-coding-agent@latest", "Cannot find package 'get-ripgrep'", [".pi"]],
     ["#1496", "codex", ["npm", "bin"], "\r\n", CJS_NO_ENTRY("\r\n", "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js", "v26.15.0"),
       "npm install -g @openai/codex@latest", "Cannot find module 'C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js'", [".codex", "config.toml"]],
     ["#1492", "qwen", ["npm", "bin"], "\r\n", CJS_NO_ENTRY("\r\n", "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@qwen-code\\qwen-code\\dist\\index.js", "v26.13.0"),
@@ -2064,7 +2137,7 @@ exit 0`);
       "npm install -g @openai/codex@latest", `Error: spawn ${CODEX_DARWIN_BIN} ENOENT`, [".codex", "config.toml"]],
   ];
   for (const [issue, id, dir, eol, text, fix, cause, written] of HOST_NO_START) {
-    test(`[${issue}] setup and doctor: a ${id} that Node stops before it runs (${dir.join("/")}) is SKIPPED with ${fix} and the host's own line, nothing written (D-SETUP-HOST-BROKEN-1)`, SKIP_SH_1413, async (t) => {
+    test(`[${issue}] setup and doctor: a ${id} that Node stops before it runs (${dir.join("/")}, ${cause.slice(0, 40)}) is SKIPPED with ${fix} and the host's own line, nothing written (D-SETUP-HOST-BROKEN-1)`, SKIP_SH_1413, async (t) => {
       const s = sandbox(t);
       const log = path.join(s.root, `${id}.log`);
       const env = crashAt(s, dir, id, log, text);
@@ -2080,6 +2153,29 @@ exit 0`);
       const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env, agents: [id] });
       assert.equal(doc.agents[0].status, "SKIPPED", JSON.stringify(doc.agents[0], null, 2));
       assert.ok(doc.agents[0].reason.startsWith(`host broken: run ${fix}`), doc.agents[0].reason);
+    });
+  }
+
+  for (const [eol, variant] of [["\n", "LF"], ["\r\n", "CRLF"]]) {
+    test(`[#1622] D-1622-HOST-BROKEN-CLAUDE-PI-1: setup and doctor: a Claude Code whose bin/claude.exe is the npm placeholder (no native binary) is SKIPPED with its own reinstall line, nothing written (${variant})`, SKIP_SH_1413, async (t) => {
+      const s = sandbox(t);
+      const crash = path.join(s.root, "claude.crash");
+      writeFileSync(crash, CLAUDE_NO_NATIVE(eol));
+      const log = path.join(s.root, "claude.log");
+      fakeClaude(s.root, s.bin, `echo "$@" >> "${log}"\ncat "${crash}" >&2\nexit 126`);
+      const fix = "npm i -g @anthropic-ai/claude-code --allow-scripts=@anthropic-ai/claude-code";
+      const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["claude-code"], runId: "r" });
+      const a = res.agents[0];
+      assert.equal(a.status, "SKIPPED", JSON.stringify(a, null, 2));
+      assert.equal(a.rolledBack, undefined, JSON.stringify(a, null, 2));
+      assert.equal(a.reason, `host broken: run ${fix} (Error: claude native binary not installed.)`);
+      assert.equal(a.fix, undefined, `no setup fix line for a host that cannot start: ${a.fix}`);
+      assert.equal(res.exitCode, 0);
+      assert.equal(readFileSync(log, "utf8").includes("plugin install"), false, `no install for a host that cannot start: ${readFileSync(log, "utf8")}`);
+      assert.equal(existsSync(path.join(s.home, ".claude")), false, "nothing written for a host that cannot start");
+      const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["claude-code"] });
+      assert.equal(doc.agents[0].status, "SKIPPED", JSON.stringify(doc.agents[0], null, 2));
+      assert.equal(doc.agents[0].reason, `host broken: run ${fix} (Error: claude native binary not installed.)`);
     });
   }
 

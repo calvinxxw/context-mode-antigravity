@@ -720,34 +720,53 @@ describe("ADR-0013 repo: scheduled workflows", () => {
     assert.ok(l.includes("runs-on: ubuntu-latest"));
   });
 
-  test("weekly.yml: smoke on release for both agents, in order", () => {
+  // D-WEEKLY-SMOKE-1 (weekly red every week since 2026-11-16, run 50725854481): the smoke ran right after checkout, so
+  // smoke.mjs could not import @modelcontextprotocol/sdk (ERR_MODULE_NOT_FOUND). Past that it named --ref release, a
+  // branch MAIN-ONLY removed (D-MO-1), on a runner with no claude or codex CLI. Now: node, the dev install, the host
+  // CLIs as release.yml main-smoke installs them, then the smoke of the published main for both agents.
+  test("weekly.yml: node, dev install, host CLIs, then smoke of main (MAIN-ONLY layout) for both agents, in order (D-WEEKLY-SMOKE-1)", () => {
     const l = lines(read(".github/workflows/weekly.yml"));
-    const a = l.indexOf("- run: node scripts/release/smoke.mjs --ref release --agent claude-code");
-    const b = l.indexOf("- run: node scripts/release/smoke.mjs --ref release --agent codex");
-    assert.ok(a > 0 && b > a);
+    const at = (step) => l.indexOf(step);
+    const setup = at("- uses: actions/setup-node@v4");
+    const install = at("- run: node scripts/ci-install.mjs");
+    const hosts = at('- run: node scripts/ci-install.mjs --npm i -g "$CLAUDE_CODE_NPM" @openai/codex');
+    const cc = at("- run: node scripts/release/smoke.mjs --ref main --layout main --agent claude-code");
+    const cx = at("- run: node scripts/release/smoke.mjs --ref main --layout main --agent codex");
+    assert.ok(at("- uses: actions/checkout@v4") < setup && setup < install && install < hosts && hosts < cc && cc < cx, JSON.stringify({ setup, install, hosts, cc, cx }));
+    assert.ok(!l.some((x) => x.includes("--ref release")), "no release branch since MAIN-ONLY (D-MO-1)");
+    const pin = (f) => read(f).split("\n").map((x) => x.trim()).find((x) => x.startsWith("CLAUDE_CODE_NPM:"));
+    assert.equal(pin(".github/workflows/weekly.yml"), pin(".github/workflows/release.yml"), "the weekly smoke uses the Claude Code the release smoke uses");
   });
 
-  test("weekly.yml: branch-protection drift check with GITHUB_TOKEN", () => {
-    const l = lines(read(".github/workflows/weekly.yml"));
-    // Block form: the impl/13 flow map `{ GH_TOKEN: ${{ ... }} }` is not valid YAML (D-M6-Y2-1).
-    const env = l.indexOf("- env:");
-    assert.ok(env > 0);
-    assert.equal(l[env + 1], "GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}");
-    assert.ok(l[env + 2].startsWith("run: node scripts/release/check-branch-protection.mjs"));
+  test("weekly.yml: no branch-protection step: GITHUB_TOKEN cannot read it, and main takes the release push (D-WEEKLY-SMOKE-1)", () => {
+    const y = read(".github/workflows/weekly.yml");
+    assert.ok(!y.includes("check-branch-protection"), "GET branches/main/protection needs the Administration permission");
   });
 
-  test("weekly.yml: npm audit omits dev deps at level high (D-M6-arch-1)", () => {
+  test("weekly.yml: npm audit at level high, after the dev install (D-M6-arch-1, D-1630-WEEKLY-AUDIT-1)", () => {
     const l = lines(read(".github/workflows/weekly.yml"));
     const setup = l.indexOf("- uses: actions/setup-node@v4");
     assert.ok(setup > 0);
     assert.equal(l[setup + 1], 'with: { node-version: "24.15.0" }');
-    assert.ok(l.includes("- run: npm install && npm audit --omit=dev --audit-level=high"));
+    const audit = l.indexOf("- run: npm audit --audit-level=high");
+    assert.ok(audit > l.indexOf("- run: node scripts/ci-install.mjs"), "audit after the install");
     assert.ok(!l.includes("- run: npm install && npm audit --audit-level=high"));
   });
 
-  test("weekly.yml: no secrets other than GITHUB_TOKEN, no npx, no publish", () => {
+  // #1630 D-1630-WEEKLY-AUDIT-1: every package sits in devDependencies (esbuild bundles the shipped ones), so
+  // `npm audit --omit=dev` audited zero packages every week. The audit covers the tree the bundle is built from.
+  test("[#1630] D-1630-WEEKLY-AUDIT-1: weekly npm audit covers the installed tree the bundle is built from, at level high", () => {
+    const pkg = JSON.parse(read("package.json"));
+    const l = lines(read(".github/workflows/weekly.yml"));
+    const audits = l.filter((x) => x.includes("npm audit"));
+    assert.deepEqual(audits, ["- run: npm audit --audit-level=high"], "one audit of the full tree");
+    if (Object.keys(pkg.dependencies ?? {}).length === 0) assert.ok(!audits.some((x) => x.includes("--omit=dev")), "--omit=dev leaves nothing to audit");
+    for (const shipped of ["@modelcontextprotocol/server", "zod", "htmlparser2"]) assert.ok(shipped in pkg.devDependencies, shipped);
+  });
+
+  test("weekly.yml: no secrets, no npx, no publish", () => {
     const y = read(".github/workflows/weekly.yml");
-    assert.equal(y.split("secrets.").length - 1, 1);
+    assert.equal(y.split("secrets.").length - 1, 0);
     assert.ok(!y.includes("npx "));
     assert.ok(!y.includes("npm publish"));
   });
@@ -1668,6 +1687,20 @@ describe("ADR-0015 / ADR-0024 repo: no dev folders, no v2 dir names (D-REPO-CLEA
     const short = "https://github.com/mksglu/context-mode/blob/274600e2/tickets/x.md";
     assert.equal(pinned(short, short.indexOf("tickets/")), false);
     assert.deepEqual(unpinned("a tickets/x and my-tickets/y", "tickets/"), [2]);
+  });
+
+  // #1643 D-1643-GITIGNORE-DEAD-1: v1 cleanup (6eb1617e) deleted configs/, the hook bundles and the pricing tools, but
+  // .gitignore kept their rules, which read as live parts of the layout. An un-ignore names a tracked file; no rule
+  // names a path of the deleted v1 tree.
+  test("[#1643] D-1643-GITIGNORE-DEAD-1: every .gitignore un-ignore names a tracked file, and no rule names a deleted v1 path", () => {
+    const rules = readFileSync(path.join(ROOT, ".gitignore"), "utf8").split("\n").map((l) => l.trim()).filter((l) => l !== "" && !l.startsWith("#"));
+    for (const r of rules.filter((l) => l.startsWith("!"))) {
+      const f = r.startsWith("!/") ? r.slice(2) : r.slice(1); // a leading "/" anchors the rule at the repo root
+      assert.ok(tracked.includes(f) || tracked.some((t) => t.startsWith(f.endsWith("/") ? f : `${f}/`)), `${r} un-ignores a path the tree does not have`);
+    }
+    for (const dead of [".bundle.mjs", "configs/", "tools/pricing/"]) assert.ok(!rules.some((l) => l.includes(dead)), `a rule names ${dead}`);
+    const text = readFileSync(path.join(ROOT, ".gitignore"), "utf8");
+    for (const gone of [".mcp.json.example", "src/session/", "/ctx-upgrade"]) assert.ok(!text.includes(gone), `a comment names ${gone}`);
   });
 });
 
@@ -2620,6 +2653,19 @@ describe("ADR-0015 repo: README stats job and brand (D-README-STATS-1)", () => {
     datedRow("D-README-HERO-2", "kocaman 10 yaziyor kime ne");
   });
 
+  // #1637 D-1637-HERO-ALT-COUNT-1: c9400cb8 ("11 agents everywhere") rendered the hero for OMP but left the alt text at
+  // 10. The alt counts the agents the product ships, as hero.html names them.
+  test("[#1637] D-1637-HERO-ALT-COUNT-1: the README hero alt counts every shipped agent", () => {
+    const readme = readRepo("README.md");
+    for (const png of ["hero-light.png", "hero-dark.png"]) {
+      const at = readme.indexOf(`src="docs/assets/readme/${png}" alt="`);
+      if (at < 0) continue;
+      const alt = readme.slice(at + `src="docs/assets/readme/${png}" alt="`.length).split('"')[0];
+      assert.ok(alt.includes(`Runs in ${AGENT_IDS.length} coding agents`), `${png} alt: ${alt.slice(-60)}`);
+    }
+    assert.ok(readme.includes(`src="docs/assets/readme/hero-light.png" alt="`));
+  });
+
   test("render guard: the page must say it drew 2+ points and a non-empty path, else render.mjs exits 1 (D-README-STAR-1)", async () => {
     const { drawProblems } = await import("../" + SRC + "render-guard.mjs");
     assert.deepEqual(drawProblems({ points: 252, pathLength: 4100 }), []);
@@ -3210,5 +3256,33 @@ describe("ADR-0014 issue flow: fixed-on-main label on push, close on release (D-
     const rows = readRepo("docs/architecture/DEVIATIONS.md").split("\n").filter((l) => l.startsWith("| D-FIXED-ON-MAIN-1 |"));
     assert.equal(rows.length, 1);
     assert.ok(rows[0].includes("bunu bot da uygulasin otomatik"), rows[0]);
+  });
+});
+
+// #1608 D-1608-ROOT-MANIFESTS-1: the repo-root .claude-plugin/plugin.json and .codex-plugin/plugin.json carry the version
+// the release plan and dev-version read (scripts/release/plan.mjs MANIFEST, dev-version.mjs SOURCES); every install route
+// loads plugins/claude-code. They named v1 files (start.mjs, hooks/codex/*.mjs, the v1 signature setup removes), so a
+// consumer that loads the repo root got a server that cannot start. Every path they name exists, and none is a v1 file.
+describe("ADR-0015 repo: root plugin manifests name no missing or v1 file (D-1608-ROOT-MANIFESTS-1)", () => {
+  const ROOT_MANIFESTS = [".claude-plugin/plugin.json", ".codex-plugin/plugin.json"];
+  const PLUGIN_ROOT_TOKENS = ["${CLAUDE_PLUGIN_ROOT}/", "${PLUGIN_ROOT}/"];
+  const strings = (v) => typeof v === "string" ? [v] : Array.isArray(v) ? v.flatMap(strings) : v && typeof v === "object" ? Object.values(v).flatMap(strings) : [];
+  test("[#1608] the root plugin manifests and every file they name hold no path the repo lacks and no v1 file", () => {
+    const files = [...ROOT_MANIFESTS];
+    for (let i = 0; i < files.length; i += 1) {
+      const doc = JSON.parse(readRoot(files[i]));
+      for (const s of strings(doc)) {
+        assert.ok(!s.includes("start.mjs") && !s.includes("hooks/codex/") && !s.includes("CONTEXT_MODE_PLATFORM"), `${files[i]} names a v1 file: ${s}`);
+        for (const tok of PLUGIN_ROOT_TOKENS) {
+          const at = s.indexOf(tok);
+          if (at >= 0) assert.ok(existsSync(path.join(ROOT, s.slice(at + tok.length).split('"')[0])), `${files[i]}: ${s} is not in the repo`);
+        }
+        if (s.startsWith("./")) {
+          assert.ok(existsSync(path.join(ROOT, s)), `${files[i]}: ${s} is not in the repo`);
+          if (s.endsWith(".json") && !files.includes(s.slice(2))) files.push(s.slice(2));
+        }
+      }
+    }
+    for (const f of ROOT_MANIFESTS) assert.equal(typeof JSON.parse(readRoot(f)).version, "string", `${f} keeps the version the release reads`);
   });
 });

@@ -33,6 +33,7 @@ const PRIVATE_RANGES: ReadonlyArray<readonly [string, number, "ipv4" | "ipv6"]> 
   ["fc00::", 7, "ipv6"],
   ["fe80::", 10, "ipv6"],
   ["fec0::", 10, "ipv6"], // D-SSRF-RANGES-1: site-local (RFC 3879)
+  ["2001:2::", 48, "ipv6"], // D-1616-FAKEIP-DUAL-STACK-1: IPv6 benchmarking (RFC 5180), the IPv6 twin of 198.18.0.0/15
 ];
 const BLOCKED = new BlockList();
 for (const [net, prefix, type] of PRIVATE_RANGES) BLOCKED.addSubnet(net, prefix, type);
@@ -41,15 +42,21 @@ for (const [net, prefix, type] of PRIVATE_RANGES) BLOCKED.addSubnet(net, prefix,
 // pool. The guard learns this once per process: it resolves a random name under .invalid, which RFC 6761 says never
 // resolves. A normal resolver answers NXDOMAIN; only an answer inside the pool turns on the exemption, and it covers
 // DNS-resolved names in the pool only. IP literals and every other range stay blocked.
+// D-1616-FAKEIP-DUAL-STACK-1 (#1616): with IPv6 on, the same resolver also answers AAAA from an IPv6 pool: 2001:2::/48
+// (Clash Verge on macOS) or fc00::/18 (the mihomo and sing-box default). The probe needs every address of both
+// families in a pool.
 const FAKE_IP_POOL = new BlockList();
 FAKE_IP_POOL.addSubnet("198.18.0.0", 15, "ipv4");
+FAKE_IP_POOL.addSubnet("2001:2::", 48, "ipv6");
+FAKE_IP_POOL.addSubnet("fc00::", 18, "ipv6");
 const FAKE_IP_PROBE_TLD = ".invalid";
 const FAKE_IP_PROBE_BYTES = 8;
 const FAKE_IP_PROBE_MS = 1500;
 let fakeIpProbe: Promise<boolean> | undefined;
 
 function inFakeIpPool(address: string): boolean {
-  return isIP(address) === 4 && FAKE_IP_POOL.check(address, "ipv4");
+  const family = isIP(address);
+  return family !== 0 && FAKE_IP_POOL.check(address, family === 4 ? "ipv4" : "ipv6");
 }
 
 // One shared probe per process, started only when a name resolves into the pool. A timeout or an error is "no".
@@ -85,9 +92,75 @@ function baseHeaders(): Readonly<Record<string, string>> {
     } catch {
       // no package.json next to the bundle: the dev tree
     }
-    namedHeaders = Object.freeze({ "user-agent": "context-mode/" + version + " (+" + UA_HOME + ")", accept: "*/*" });
+    namedHeaders = Object.freeze({ "user-agent": "context-mode/" + version + " (+" + UA_HOME + ")", accept: "*/*", "accept-encoding": ACCEPT_ENCODING });
   }
   return namedHeaders;
+}
+
+// #1603 D-1603-FETCH-ENCODING-1: the codings the fetcher decodes (RFC 9110 section 8.4), named in accept-encoding. A body
+// is decoded by its content-encoding before it is returned; a coding outside this list fails the fetch. The decoded size
+// is capped, so a small compressed body cannot grow without bound.
+const ACCEPT_ENCODING = "gzip, deflate, br";
+const FETCH_DECODED_MAX_BYTES = 64 * 1024 * 1024;
+const BODY_TOO_LARGE = "ERR_BUFFER_TOO_LARGE"; // node:zlib's code past maxOutputLength; a plain body past the cap says the same
+const DEFLATE_ZLIB_CMF = 0x78; // RFC 1950: a zlib stream starts with CMF 0x78 (deflate, 32K window); else raw deflate
+function decodeOne(body: Buffer, coding: string): Buffer {
+  // node:zlib only when a body is encoded: a static import costs every server start about 2 ms.
+  const { brotliDecompressSync, gunzipSync, inflateRawSync, inflateSync } = process.getBuiltinModule("node:zlib") as typeof import("node:zlib");
+  const cap = { maxOutputLength: FETCH_DECODED_MAX_BYTES };
+  if (coding === "gzip" || coding === "x-gzip") return gunzipSync(body, cap);
+  if (coding === "deflate") return body[0] === DEFLATE_ZLIB_CMF ? inflateSync(body, cap) : inflateRawSync(body, cap);
+  if (coding === "br") return brotliDecompressSync(body, cap);
+  throw fail("content-encoding " + coding);
+}
+/** The body as the origin sent it, with each content-encoding undone, last applied first. identity is no coding. */
+function decodeBody(body: Buffer, header: string | undefined): Buffer {
+  if (header === undefined) return body;
+  const codings = header.split(",").map((c) => c.trim().toLowerCase()).filter((c) => c !== "" && c !== "identity");
+  let out = body;
+  try {
+    for (let i = codings.length - 1; i >= 0; i -= 1) out = decodeOne(out, codings[i]);
+  } catch (err) {
+    throw err instanceof CtxError ? err : fail(causeCode(err));
+  }
+  return out;
+}
+
+// #1602 D-1602-FETCH-CHARSET-1: the text of a fetched body by the charset it declares: the content-type parameter, else
+// (html) a <meta charset> or http-equiv content charset in the first 1024 bytes (the HTML prescan window). UTF-8, no
+// charset or a label TextDecoder does not know is read as UTF-8, as before.
+const META_PRESCAN_BYTES = 1024;
+const CHARSET_PARAM = "charset=";
+const UTF8_LABELS: ReadonlySet<string> = new Set(["utf-8", "utf8", "unicode-1-1-utf-8"]);
+const LABEL_END = new Set(['"', "'", ";", ">", "/", " ", "\t", "\n", "\r", "\f"]);
+function charsetAfter(text: string, at: number): string {
+  let i = at;
+  while (i < text.length && (text[i] === '"' || text[i] === "'" || text[i] === " ")) i += 1;
+  let j = i;
+  while (j < text.length && !LABEL_END.has(text[j])) j += 1;
+  return text.slice(i, j);
+}
+function headerCharset(contentType: string): string {
+  const lower = contentType.toLowerCase();
+  const at = lower.indexOf(CHARSET_PARAM);
+  return at < 0 ? "" : charsetAfter(lower, at + CHARSET_PARAM.length);
+}
+function metaCharset(body: Buffer): string {
+  const head = body.subarray(0, META_PRESCAN_BYTES).toString("latin1").toLowerCase();
+  for (let at = head.indexOf("<meta"); at >= 0; at = head.indexOf("<meta", at + 1)) {
+    const end = head.indexOf(">", at);
+    const tag = head.slice(at, end < 0 ? head.length : end);
+    const c = tag.indexOf(CHARSET_PARAM);
+    if (c >= 0) return charsetAfter(tag, c + CHARSET_PARAM.length);
+  }
+  return "";
+}
+export function bodyText(body: Buffer, contentType: string, html: boolean): string {
+  const label = headerCharset(contentType) || (html ? metaCharset(body) : "");
+  if (label === "" || UTF8_LABELS.has(label)) return body.toString("utf8");
+  let decoder: TextDecoder;
+  try { decoder = new TextDecoder(label); } catch { return body.toString("utf8"); } // a label the WHATWG list does not know
+  return decoder.encoding === "utf-8" ? body.toString("utf8") : decoder.decode(body);
 }
 
 type Target = { host: string; port: number; address: string };
@@ -177,12 +250,22 @@ function noProxy(u: URL): boolean {
 }
 
 // Step 1: per-scheme proxy env, upper case first; an http:// or https:// proxy (https: TLS to the proxy, #1518).
+// #1617 D-1617-PROXY-CREDENTIAL-1: a credential with a bare "%" (not a %-escape) is a bad proxy setting: the same
+// FETCH_FAILED line as a proxy URL that does not parse, never a raw URIError out of safeFetch.
+function credential(part: string): string {
+  try {
+    return decodeURIComponent(part);
+  } catch {
+    throw fail("ERR_INVALID_URL");
+  }
+}
+
 function pickProxy(u: URL): Proxy | undefined {
   const raw = envValue(u.protocol === "https:" ? "HTTPS_PROXY" : "HTTP_PROXY");
   if (raw === undefined || noProxy(u)) return undefined;
   const p = parseUrl(raw.includes("://") ? raw : "http://" + raw);
   const auth = p.username === "" ? undefined
-    : "Basic " + Buffer.from(decodeURIComponent(p.username) + ":" + decodeURIComponent(p.password)).toString("base64");
+    : "Basic " + Buffer.from(credential(p.username) + ":" + credential(p.password)).toString("base64");
   return { url: p, auth };
 }
 
@@ -323,10 +406,19 @@ function request(u: URL, conn: Target, proxy: Proxy | undefined, signal: AbortSi
   });
 }
 
+// #1611 D-1611-COLLECT-BOUND-1: a plain body has the bound a compressed one has decoded (FETCH_DECODED_MAX_BYTES), and the
+// same line; past it the socket is closed and nothing is kept.
 function readBody(res: http.IncomingMessage): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const parts: Buffer[] = [];
-    res.on("data", (b: Buffer) => parts.push(b));
+    let size = 0;
+    res.on("data", (b: Buffer) => {
+      size += b.length;
+      if (size <= FETCH_DECODED_MAX_BYTES) return void parts.push(b);
+      parts.length = 0;
+      reject(fail(BODY_TOO_LARGE));
+      res.destroy();
+    });
     res.on("end", () => resolve(Buffer.concat(parts)));
     res.on("error", (err) => reject(fail(causeCode(err))));
     res.on("aborted", () => reject(fail("ECONNRESET")));
@@ -364,7 +456,7 @@ export async function safeFetch(url: string, signal: AbortSignal): Promise<{ bod
       // D-1380-FETCH-UA-1: name the host that refused, so the user knows which hop failed.
       throw fail(status + " from " + bare(current.hostname));
     }
-    const body = await readBody(res);
+    const body = decodeBody(await readBody(res), res.headers["content-encoding"]);
     // finalUrl labels the indexed source and is echoed in replies: never carry userinfo (a secret).
     const shown = new URL(current.href);
     shown.username = "";

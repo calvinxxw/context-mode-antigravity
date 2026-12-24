@@ -1,6 +1,6 @@
 {
   "name": "context-mode",
-  "version": "2.2.22",
+  "version": "2.2.24",
   "description": "Context window saver for 12 coding agents. Local and free: sandboxed code execution, FTS5 search, session continuity.",
   "author": {
     "name": "Mert Koseoglu",
@@ -28,8 +28,6 @@
     "fts5",
     "pi-package"
   ],
-  "mcpServers": "./.codex-plugin/mcp.json",
-  "hooks": "./.codex-plugin/hooks.json",
   "skills": "./skills/",
   "interface": {
     "displayName": "context-mode",

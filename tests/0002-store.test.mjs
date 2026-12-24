@@ -4,8 +4,9 @@ import { describe, test } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import path, { join } from "node:path";
 import { dataRootOf, resolveConfigDir } from "../src/core/project/config-dir.ts";
 import { hookLogPath } from "../src/core/hooks/fallback.ts";
@@ -14,7 +15,7 @@ import { closeDb, metaGet, metaSet, metaTake, openDb, withWrite } from "../src/c
 import { DB_TIMEOUT_MS, RECALL_QUERY_MAX_TERMS, SCHEMA_VERSION as CONSTANTS_SCHEMA_VERSION } from "../src/core/contracts/constants.ts";
 import * as C from "../src/core/contracts/constants.ts";
 import { DatabaseSync } from "node:sqlite";
-import { DDL, DDL_V2, DDL_V3, SCHEMA_VERSION, applyMigrations } from "../src/core/store/schema.ts";
+import { DDL, DDL_V2, DDL_V3, SCHEMA_VERSION, applyMigrations, stepsAfter } from "../src/core/store/schema.ts";
 import { createHash } from "node:crypto";
 import { sha256Hex } from "../src/core/project/sha256.ts";
 import { finishReserved, reserveSource } from "../src/core/store/fts.ts";
@@ -22,7 +23,8 @@ import * as fts from "../src/core/store/fts.ts";
 import * as dispatch from "../src/core/hooks/dispatch.ts";
 import { appendEvent } from "../src/core/journal/append.ts";
 import { ownJournal } from "../src/core/journal/own-call.ts";
-import { writeOrSpool } from "../src/core/hooks/spool.ts";
+import { drain, isBusy, spool, writeOrSpool } from "../src/core/hooks/spool.ts";
+import { readRecallRows } from "../src/core/journal/read.ts";
 import { listLiveOwners, removeOwnerPid, writeOwnerPid } from "../src/core/store/owners.ts";
 import { writeHostSession } from "../src/core/store/host-session.ts";
 import { cleanupProject, sweepDeadProjects } from "../src/core/store/cleanup.ts";
@@ -94,6 +96,36 @@ describe("ADR-0002: config dir resolution", { concurrency: CONC }, () => {
       assert.equal(dataRootOf({ HOME: home }, home), join(home, ".context-mode"));
       assert.equal(hookLogPath({ HOME: home, CONTEXT_MODE_DATA_DIR: want }), join(want, "hook-errors.log"));
     } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  // #1606 D-1606-DATA-DIR-HOME-1: the server, the hooks and the CLI run in different working directories, so a relative
+  // CONTEXT_MODE_DATA_DIR resolved against each cwd split the store. A relative value (or one that starts with ~) is read
+  // under the home directory, the same root for every process.
+  test("[#1606] D-1606-DATA-DIR-HOME-1 a relative or ~ CONTEXT_MODE_DATA_DIR is the same dir under home from every cwd", () => {
+    // realpathSync.native: resolveConfigDir answers the long form; Windows tmpdir() can be an 8.3 short name (RUNNER~1).
+    const home = realpathSync.native(mkdtempSync(join(tmpdir(), "cm-1606-")));
+    const before = process.cwd();
+    try {
+      const roots = [];
+      for (const cwd of ["a", "b"]) {
+        mkdirSync(join(home, cwd), { recursive: true });
+        process.chdir(join(home, cwd));
+        roots.push(dataRootOf({ HOME: home, CONTEXT_MODE_DATA_DIR: "relative-store" }, home));
+        roots.push(dataRootOf({ HOME: home, CONTEXT_MODE_DATA_DIR: "relative-store" }, ""));
+        roots.push(hookLogPath({ HOME: home, CONTEXT_MODE_DATA_DIR: "relative-store" }));
+        roots.push(resolveConfigDir({ HOME: home, CONTEXT_MODE_DATA_DIR: "relative-store" }));
+      }
+      const want = join(home, "relative-store");
+      assert.deepEqual(roots, [want, want, join(want, "hook-errors.log"), want, want, want, join(want, "hook-errors.log"), want]);
+      assert.equal(existsSync(join(home, "a", "relative-store")), false, "no store inside a project folder");
+      assert.equal(dataRootOf({ HOME: home, CONTEXT_MODE_DATA_DIR: "~/cm-data" }, home), join(home, "cm-data"));
+      assert.equal(dataRootOf({ HOME: home, CONTEXT_MODE_DATA_DIR: "~" }, home), home);
+      const abs = join(home, "abs-store");
+      assert.equal(dataRootOf({ HOME: home, CONTEXT_MODE_DATA_DIR: abs }, home), abs, "an absolute value stays as it is");
+    } finally {
+      process.chdir(before);
       rmSync(home, { recursive: true, force: true });
     }
   });
@@ -884,6 +916,82 @@ describe("ADR-0002: schema", { concurrency: CONC }, () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  // #1587: two openers of an older store read user_version before the write lock; the second ran the steps again on the
+  // schema the first had just migrated, and V7's ADD COLUMN threw a raw "duplicate column name: unit_lo".
+  test("[#1587] D-1587-MIGRATE-REREAD-1: a second opener that read the old version before the first migrated finds the store current, no error", () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-1587-"));
+    try {
+      const path = join(root, "context.db");
+      const seed = new DatabaseSync(path);
+      for (const step of stepsAfter(0).filter((x) => x.version <= 6)) seed.exec(step.sql);
+      seed.exec("PRAGMA user_version = 6");
+      seed.close();
+      const a = new DatabaseSync(path, { timeout: DB_TIMEOUT_MS });
+      const b = new DatabaseSync(path, { timeout: DB_TIMEOUT_MS });
+      try {
+        const readA = a.prepare("PRAGMA user_version").get().user_version;
+        const readB = b.prepare("PRAGMA user_version").get().user_version; // both read 6 before either takes the lock
+        applyMigrations(a, readA);
+        applyMigrations(b, readB);
+        assert.equal(b.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
+        assert.equal(b.prepare("SELECT count(*) AS n FROM pragma_table_info('sources') WHERE name = 'unit_lo'").get().n, 1);
+      } finally {
+        a.close();
+        b.close();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("ADR-0002: an open in a call or a hook never rebuilds the chunk tables (#1597)", { concurrency: CONC }, () => {
+  // #1597 D-1597-REBUILD-DEFER-1: steps 3 (chunks rebuilt with title and porter) and 4 (every chunk copied into the trigram
+  // table) grow with the table; an in-call or hook open of a store below version 3 ran both in place (6.7 s on 20k chunks,
+  // over a hook budget). Such an open now stops before them; no read works on that version, so the hook spools its rows
+  // (the busy path) and a tool call answers one line; a plain open (the MCP server, doctor) or the after-reply build runs them.
+  function seedV2(root, chunks) {
+    const dbPath = join(root, "projects", "k".repeat(16), "context.db");
+    mkdirSync(path.dirname(dbPath), { recursive: true });
+    const db = new DatabaseSync(dbPath);
+    for (const step of stepsAfter(0).filter((x) => x.version <= 2)) db.exec(step.sql);
+    db.exec("PRAGMA journal_mode = WAL; PRAGMA user_version = 2");
+    db.prepare("INSERT INTO sources(id, session_id, worktree, agent, kind, label, bytes_total, chunk_count, created_ts, created_at, accessed_ts) VALUES (1, 's', ?, 'claude-code', 'content', 'doc', 1, ?, 1, '1', 1)").run(root, chunks);
+    const ins = db.prepare("INSERT INTO chunks(source_id, session_id, worktree, agent, ord, body) VALUES (1, 's', ?, 'claude-code', ?, ?)");
+    db.exec("BEGIN");
+    for (let i = 0; i < chunks; i++) ins.run(root, i, "chunk " + i + " zebrafinch body text " + "w".repeat(200));
+    db.exec("COMMIT");
+    db.close();
+    return { dbPath, project: { projectKey: "k".repeat(16), projectDir: path.dirname(dbPath), dbPath, worktree: root, containmentRoot: root, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR" } };
+  }
+  const versionOf = (dbPath) => { const d = new DatabaseSync(dbPath, { readOnly: true }); try { return d.prepare("PRAGMA user_version").get().user_version; } finally { d.close(); } };
+
+  test("[#1597] D-1597-REBUILD-DEFER-1 an in-call or hook open of a version-2 store stops before steps 3 and 4; a plain open runs them and keeps every chunk", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-1597-")));
+    try {
+      const { dbPath, project } = seedV2(root, 2000);
+      const raw = new DatabaseSync(dbPath, { timeout: DB_TIMEOUT_MS });
+      try { applyMigrations(raw, 2, { inCall: true }); } finally { raw.close(); }
+      assert.equal(versionOf(dbPath), 2, "an in-call migration stops before the chunk rebuild");
+      await assert.rejects(openDb(project, { inHook: true }), (e) => {
+        assert.ok(e instanceof CtxError && e.code === "STORE_MIGRATING", String(e));
+        assert.ok(isBusy(e), "the hook write path spools on it, as on a held lock");
+        return true;
+      });
+      assert.equal(versionOf(dbPath), 2);
+      const h = await openDb(project);
+      try {
+        assert.equal(versionOf(dbPath), SCHEMA_VERSION);
+        assert.equal(h.raw.prepare("SELECT count(*) AS n FROM chunks").get().n, 2000, "every chunk kept");
+        assert.equal(h.raw.prepare("SELECT count(*) AS n FROM chunks WHERE chunks MATCH 'zebrafinch'").get().n, 2000);
+      } finally { closeDb(h); }
+      const again = await openDb(project, { inHook: true });
+      closeDb(again);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("ADR-0002: a hook open never builds an index over the existing rows (#1457)", { concurrency: CONC }, () => {
@@ -1376,6 +1484,34 @@ describe("ADR-0002: source reserve", { concurrency: CONC }, () => {
     return n;
   }
 
+  // #1580: a spooled row the drain applies after a compaction's boundary, taken by its hook before that compaction,
+  // was never in the live context the boundary stands for. The drain notes its seq as late; recall reads it.
+  test("[#1580] D-1580-SPOOL-COMPACT-1: the drain notes a row taken before the compaction as late, and recall reads it", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-1580-late-"));
+    try {
+      const p = project(root);
+      const db = await openDb(p);
+      const row = (sid, body) => ({ session_id: sid, worktree: root, agent: "claude-code", kind: "prompt", tool: null, key: null, path: null,
+        ok: 1, exit_code: null, bytes: body.length, body, turn: 1, sandbox_bytes: 0, returned_bytes: 0 });
+      const taken = Date.now() - 5000;
+      appendEvent(db, row("s-late", "before the compaction"));
+      spool(p, { t: "row", row: row("s-late", "spooled before the compaction"), at: taken });
+      spool(p, { t: "row", row: row("s-late", "taken after the compaction"), at: Date.now() + 60_000 });
+      const boundary = { seq: 1, source: 0, at: Date.now() };
+      metaSet(db, C.COMPACTED_META_PREFIX + "s-late", JSON.stringify(boundary));
+      drain(p, db);
+      const after = JSON.parse(metaGet(db, C.COMPACTED_META_PREFIX + "s-late"));
+      const seqOf = (body) => db.raw.prepare("SELECT seq FROM events WHERE body = ?").get(body).seq;
+      assert.deepEqual(after, { ...boundary, late: [seqOf("spooled before the compaction")] });
+      const bodies = readRecallRows(db, "s-late", root, 10, after.seq, after.late).map((r) => r.body);
+      assert.deepEqual(bodies, ["spooled before the compaction", "before the compaction"]);
+      assert.deepEqual(readRecallRows(db, "s-late", root, 10, after.seq).map((r) => r.body), ["before the compaction"], "no late list: the rows as before");
+      closeDb(db);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("[D-WIN-EXIT-1] writeOrSpool stores one output (source row, chunks, line units) in one COMMIT", async () => {
     const root = mkdtempSync(join(tmpdir(), "cm-one-commit-"));
     try {
@@ -1582,6 +1718,35 @@ describe("ADR-0002: retention cleanup and dead-project sweep", { concurrency: CO
       const left = db.raw.prepare("SELECT session_id FROM sources ORDER BY session_id").all().map((r) => r.session_id);
       assert.deepEqual(left, ["active", "fresh", "hosted"], "deleted " + result.deletedSources);
       assert.equal(result.deletedSources, 2);
+      closeDb(db);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // #1586: the warm-session search over seq assumed created_at grows with seq. A spooled hook row keeps the time the hook
+  // took it (D-1401-SPOOL-1), so a row applied late has a high seq and an old created_at; the search jumped past a live
+  // session's only recent row and retention deleted that session's sources. The search reads the time each row reached
+  // the store (accessed_at), which grows with seq.
+  test("[#1586] D-1586-WARM-APPLIED-1: a late spooled row never hides a live session's recent row from the warm set", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-cleanup-1586-"));
+    const configDir = join(root, "cm-config");
+    try {
+      const project = fakeProjectUnderConfig(configDir, "9".repeat(16));
+      const db = await openDb(project);
+      const now = Date.now();
+      writeOwnerPid(configDir, project.projectKey, "srv-live");
+      const ownerFile = join(configDir, "projects", project.projectKey, "owners", "srv-live.pid");
+      const since = now - 3600_000;
+      utimesSync(ownerFile, new Date(since), new Date(since)); // the live server started an hour ago
+      insertSource(db, { session_id: "LIVE", accessed_ts: now - (C.RETENTION_IDLE_DAYS + 10) * C.MS_PER_DAY });
+      const row = (sid) => ({ session_id: sid, worktree: "w", agent: "claude-code", kind: "prompt", tool: null, key: null, path: null,
+        ok: 1, exit_code: null, bytes: 1, body: "x", turn: 1, sandbox_bytes: 0, returned_bytes: 0 });
+      appendEvent(db, row("LIVE"), since + 500); // the live session's one row since the owner started
+      appendEvent(db, row("OTHER"), since - 9000); // a spooled row of another session, applied now, taken before
+      const result = cleanupProject(db, configDir);
+      const left = db.raw.prepare("SELECT session_id FROM sources").all().map((r) => r.session_id);
+      assert.deepEqual(left, ["LIVE"], "deleted " + result.deletedSources);
       closeDb(db);
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -2024,6 +2189,11 @@ describe("ADR-0002: retention cleanup and dead-project sweep", { concurrency: CO
       const templates = { many: seed1524(root, "many", ROWS_1524), one: seed1524(root, "one", 1) };
       const kept = { sources: LIVE_1524, expired: 0, chunks: LIVE_1524 * ROWS_1524, units: LIVE_1524 * ROWS_1524, orphanChunks: 0, orphanUnits: 0, triGone: 0, triKept: LIVE_1524 * ROWS_1524, porterKept: LIVE_1524 * ROWS_1524 };
       const ms = { many: Infinity, one: Infinity };
+      const statements = { many: [], one: [] };
+      // D-1524-RETENTION-TIMING-1 (CI 50727460964, windows-latest node 26: 386 ms vs 93 ms): deleting 250 source rows,
+      // their index entries and 250 distinct FTS terms writes 3.8x the WAL bytes of one source (1030032 vs 271952 B),
+      // so on a slow runner disk the COMMIT's flush made the ratio track bytes, not retention's work. The flush is off
+      // for the timed run only (the bytes still go through SQLite); the work is measured, as on a fast disk.
       // Lowest of 3 runs each, in turns, each on a fresh copy of its template (a load burst only adds time to one run).
       for (let run = 0; run < 3; run++) {
         for (const name of ["many", "one"]) {
@@ -2032,9 +2202,16 @@ describe("ADR-0002: retention cleanup and dead-project sweep", { concurrency: CO
           for (const s of ["", "-wal"]) if (existsSync(templates[name].dbPath + s)) writeFileSync(project.dbPath + s, readFileSync(templates[name].dbPath + s));
           const db = await openDb(project);
           try {
+            db.raw.exec("PRAGMA synchronous = OFF");
+            // The statements retention prepares: one pass per table is the same list for 250 sources and for one.
+            const prepare = db.raw.prepare;
+            const seen = [];
+            db.raw.prepare = function (sql, ...rest) { seen.push(sql); return prepare.call(this, sql, ...rest); };
             const t0 = performance.now();
-            const result = cleanupProject(db, configDir);
+            let result;
+            try { result = cleanupProject(db, configDir); } finally { db.raw.prepare = prepare; }
             ms[name] = Math.min(ms[name], performance.now() - t0);
+            statements[name].push(seen.length);
             assert.equal(result.deletedSources, name === "many" ? ROWS_1524 : 1);
             assert.deepEqual(store1524(db.raw), kept, name + ": the expired sources and all their rows go, every recent row stays");
           } finally {
@@ -2042,10 +2219,45 @@ describe("ADR-0002: retention cleanup and dead-project sweep", { concurrency: CO
           }
         }
       }
+      assert.deepEqual(statements.many, statements.one, "retention prepares one statement list, whatever the count of expired sources");
       assert.ok(ms.many < 3 * ms.one + 50, "retention cost grows with the count of expired sources: " + ROWS_1524 + " sources " + Math.round(ms.many) + " ms, one source with the same rows " + Math.round(ms.one) + " ms");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  // D-1524-RETENTION-TIMING-1 (CI run 50727460964, windows-latest node 26: "250 sources 386 ms, one source with the same
+  // rows 93 ms"). The 250 one-row sources write 3.8x the WAL bytes of one 250-row source (1030032 vs 271952 B: 249 more
+  // source rows, their index entries, 250 distinct FTS terms). On a runner disk whose flush costs per byte the COMMIT made
+  // the ratio follow those bytes. The preload stands in for that disk on every OS: a synchronous COMMIT waits 1 ms per
+  // 1500 B it added to the WAL. The cost check above must hold there too: it measures retention's work, not the flush.
+  test("[D-1524-RETENTION-TIMING-1] the #1524 cost check holds on a disk whose flush costs per byte written", { timeout: 240000 }, (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "cm-1524-flush-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const preload = join(dir, "slow-flush.mjs");
+    writeFileSync(preload, [
+      "import { DatabaseSync } from 'node:sqlite';",
+      "import { statSync } from 'node:fs';",
+      "const nap = new Int32Array(new SharedArrayBuffer(4));",
+      "const exec = DatabaseSync.prototype.exec;",
+      "DatabaseSync.prototype.exec = function (sql) {",
+      "  if (sql !== 'COMMIT') return exec.call(this, sql);",
+      "  const wal = this.prepare('PRAGMA database_list').get().file + '-wal';",
+      "  const sync = this.prepare('PRAGMA synchronous').get().synchronous;",
+      "  const before = statSync(wal, { throwIfNoEntry: false })?.size ?? 0;",
+      "  const out = exec.call(this, sql);",
+      "  const grew = (statSync(wal, { throwIfNoEntry: false })?.size ?? 0) - before;",
+      "  if (sync > 0 && grew > 0) Atomics.wait(nap, 0, 0, grew / 1500);",
+      "  return out;",
+      "};",
+    ].join("\n"));
+    const r = spawnSync(process.execPath, ["--import", pathToFileURL(preload).href, "--test", "--test-reporter=tap",
+      "--test-name-pattern=cleanupProject deletes many small expired sources", fileURLToPath(import.meta.url)], {
+      // NODE_TEST_CONTEXT would make the child report to this runner's protocol instead of TAP on its stdout.
+      encoding: "utf8", timeout: 200000, env: Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "NODE_TEST_CONTEXT")),
+    });
+    assert.equal(r.status, 0, (r.stdout.split("\n").filter((l) => l.includes("retention cost") || l.includes("# ")).join("\n") || r.stdout.slice(-2000)) + r.stderr.slice(-1000));
+    assert.ok(r.stdout.includes("# pass 1"), r.stdout.slice(-2000));
   });
 });
 
@@ -2108,6 +2320,95 @@ describe("ADR-0002: close and WAL checkpoint (GP8, GP9)", () => {
       });
       assert.deepEqual(seen, []);
     } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  // #1623 (D-1623-HOOK-NO-CKPT-1): the hook process runs under the host's 5 s limit, which counts until it exits. A
+  // checkpoint copies the whole WAL backlog, so its time grows with the WAL, not with the hook's own write: on a 6 GB store
+  // with a 2.2 GB WAL the prompt row's COMMIT took 3.5-4.1 s (SQLite's autocheckpoint), and a last-connection close
+  // copies it at exit. ADR-0002 Q6: the servers checkpoint. These tests run the real hook entry on a small store.
+  const HOOK_ENTRY = join(import.meta.dirname, "..", "src", "entries", "hook.ts");
+  const PAGE_ROW = 4000; // one meta row near a 4 KB page, so each row is one WAL frame or more
+
+  function hookStore(tag) {
+    const root = mkdtempSync(join(tmpdir(), "cm-ckpt-hook-" + tag + "-"));
+    const repo = join(root, "repo");
+    mkdirSync(repo);
+    execFileSync("git", ["init", "-q", repo]);
+    const env = { PATH: process.env.PATH, HOME: root, USERPROFILE: root, CLAUDE_PROJECT_DIR: repo };
+    const prompt = (sid) => {
+      const r = spawnSync(process.execPath, [HOOK_ENTRY, "--agent", "claude-code"], {
+        input: JSON.stringify({ session_id: sid, cwd: repo, hook_event_name: "UserPromptSubmit", prompt: "go on with the next step" }),
+        env, encoding: "utf8",
+      });
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stderr, "");
+    };
+    prompt("make"); // creates context.db at the current schema
+    const projects = join(root, ".context-mode", "projects");
+    const dbPath = join(projects, readdirSync(projects)[0], "context.db");
+    return { root, dbPath, prompt };
+  }
+
+  // Frames of `rows` meta rows in the WAL, from a process that exits without closing its handle (as a killed hook, or
+  // the server's exit path, D-WIN-EXIT-1, leave them): no other connection is open afterwards.
+  function leaveWal(dbPath, rows) {
+    const code = "const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync(process.argv[1]);" +
+      "db.exec('PRAGMA wal_autocheckpoint = 0; BEGIN'); const s = db.prepare('INSERT INTO meta(key, value) VALUES (?, ?)');" +
+      "for (let i = 0; i < Number(process.argv[2]); i++) s.run('t1623:' + i, 'x'.repeat(" + PAGE_ROW + "));" +
+      "db.exec('COMMIT'); process.exit(0);";
+    execFileSync(process.execPath, ["-e", code, dbPath, String(rows)]);
+    assert.ok(existsSync(dbPath + "-wal"), "the writer left its WAL");
+  }
+
+  const sizeOf = (p) => statSync(p).size;
+  const metaRows = (dbPath) => {
+    const db = new DatabaseSync(dbPath);
+    try { return Number(db.prepare("SELECT count(*) AS n FROM meta WHERE key LIKE 't1623:%'").get().n); } finally { db.close(); }
+  };
+  const prompts = (db, sid) => Number(db.prepare("SELECT count(*) AS n FROM events WHERE session_id = ? AND kind = 'prompt'").get(sid).n);
+
+  test("#1623 a hook process never checkpoints the WAL backlog of a store a server holds open: its commit copies no frame", () => {
+    const s = hookStore("held");
+    const server = new DatabaseSync(s.dbPath); // the MCP server's journal connection stays open for the session
+    try {
+      server.exec("PRAGMA wal_autocheckpoint = 0");
+      server.exec("BEGIN");
+      const ins = server.prepare("INSERT INTO meta(key, value) VALUES (?, ?)");
+      for (let i = 0; i < 2000; i++) ins.run("t1623:" + i, "x".repeat(PAGE_ROW)); // 2000 frames: past SQLite's 1000-page autocheckpoint
+      server.exec("COMMIT");
+      const before = sizeOf(s.dbPath);
+      s.prompt("held");
+      assert.equal(prompts(server, "held"), 1, "the hook's prompt row landed");
+      assert.equal(sizeOf(s.dbPath), before, "the hook copied WAL frames into context.db (a checkpoint inside the hook's limit)");
+      const ck = server.prepare("PRAGMA wal_checkpoint(PASSIVE)").get();
+      assert.ok(ck.checkpointed > 2000, "the server's checkpoint copies the backlog: " + JSON.stringify(ck));
+      assert.ok(sizeOf(s.dbPath) > before);
+    } finally {
+      server.close();
+      rmSync(s.root, { recursive: true, force: true });
+    }
+  });
+
+  test("#1623 a hook that is the store's last connection leaves a WAL over HOOK_EXIT_WAL_MAX_BYTES to the next server; a smaller one it still checkpoints", () => {
+    const s = hookStore("last");
+    try {
+      const big = Math.ceil(C.HOOK_EXIT_WAL_MAX_BYTES / PAGE_ROW) + 64;
+      leaveWal(s.dbPath, big);
+      assert.ok(sizeOf(s.dbPath + "-wal") > C.HOOK_EXIT_WAL_MAX_BYTES);
+      const before = sizeOf(s.dbPath);
+      s.prompt("big");
+      assert.ok(existsSync(s.dbPath + "-wal"), "the hook's exit checkpointed and removed a WAL over the bound");
+      assert.equal(sizeOf(s.dbPath), before, "the hook's exit copied the WAL into context.db");
+      assert.equal(metaRows(s.dbPath), big, "the next open replays the WAL: every row is there");
+
+      const t = hookStore("small"); // the rule for a small WAL is unchanged: the last close checkpoints it and removes it
+      try {
+        leaveWal(t.dbPath, 50);
+        t.prompt("small");
+        assert.equal(existsSync(t.dbPath + "-wal"), false, "a small WAL is checkpointed by the hook's last close");
+        assert.equal(metaRows(t.dbPath), 50);
+      } finally { rmSync(t.root, { recursive: true, force: true }); }
+    } finally { rmSync(s.root, { recursive: true, force: true }); }
   });
 });
 

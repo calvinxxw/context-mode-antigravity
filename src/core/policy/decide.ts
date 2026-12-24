@@ -12,20 +12,20 @@ import {
   DENY_EXEC_TOOL, DENY_INTENT_DEFAULT, DENY_PREFIX, DENY_RUN_HERE_LINE, DENY_TOOL_LABEL, DENY_WEBFETCH_JOIN,
   DENY_WEBFETCH_TOOLS, DENY_WHAT, DENY_WHAT_SUFFIX, DUMP_BYTE_FLAGS, DUMP_COUNT_COMMANDS, DUMP_COUNT_FLAGS, FETCH_CALL, FETCH_QUOTES,
   HTTP_SCHEME, INLINE_HTTP_CALLS, JQ_COMMAND, JQ_WHITELIST, LOOPBACK_HOSTS, NEVER_DENY_HOSTS,
-  OUTPUT_CAP, PARSE_ERROR_DENY_LINE, prefixToolNames, POLICY_UNREADABLE_LINE, POLICY_UNREADABLE_WARNING,
+  OUTPUT_CAP, PARSE_ERROR_DENY_LINE, PATH_RANGE_AGENT, prefixToolNames, POLICY_UNREADABLE_LINE, POLICY_UNREADABLE_WARNING,
   READ_PATH_KEYS, READ_PATH_LIST_KEY, REQUIRE_SECURITY_ENV, SED_COMMAND, SED_QUIET_FLAGS, SHELL_DUMP_COMMANDS, SHELL_FAMILY,
   USER_ASK_REASON_PREFIX, USER_DENY_REASON_PREFIX,
 } from "../contracts/constants.ts";
 import type { AdapterRow, CanonicalHookEvent, Decision, DenyKind, SimpleCommand, ProjectContext } from "../contracts/types.ts";
 import { dumpRunsThenReplaces, hasReplace } from "../../adapters/table.ts";
-import { parseShell } from "./parse.ts";
+import { parseShell, toolName } from "./parse.ts";
 import { psDumpFiles } from "./powershell.ts";
 import { isScriptCall, isSubagentCall } from "./subagent.ts";
 import { unwrap } from "./unwrap.ts";
 import { codeTextHit, denyPatternFromAny, matchesAnyDenyPattern } from "./user-deny.ts";
 import {
   ANTIGRAVITY_DOC_DENY_MESSAGE, ANTIGRAVITY_READ_DENY_MESSAGE, ANTIGRAVITY_READ_DENY_RANGE_MESSAGE,
-  ANTIGRAVITY_TRANSCRIPT_DENY_MESSAGE, READ_DENY_MESSAGE, READ_DENY_RANGE_MESSAGE,
+  ANTIGRAVITY_TRANSCRIPT_DENY_MESSAGE, READ_DENY_MESSAGE, READ_DENY_PATH_RANGE_MESSAGE, READ_DENY_RANGE_MESSAGE,
 } from "./read-deny.ts";
 import { isOwnFile } from "./own-file.ts";
 import { isInsideAny } from "../project/contain.ts";
@@ -318,7 +318,7 @@ function onlyLoopbackHttp(raw: string): boolean {
 
 /** 5c, in the §6.1 order: curl/wget, inline HTTP, build tool. */
 function denyKind(c: SimpleCommand, ev: CanonicalHookEvent): DenyKind | null {
-  const name = c.argv0.toLowerCase();
+  const name = toolName(c.argv0); // D-1647-WIN-LAUNCHER-1
   const loopbackBypass = ev.agent === "antigravity" && onlyLoopbackHttp(c.raw);
   if (has(CURL_COMMANDS, name) && bodyReachesOutput(name as "curl" | "wget", c)) return loopbackBypass ? null : "curl";
   if (inlineHttp(c.raw)) return loopbackBypass ? null : "http";
@@ -399,9 +399,12 @@ function bigDeny(ev: CanonicalHookEvent, row: AdapterRow, cwd: string, p: string
   const abs = resolve(cwd, p);
   if (size <= cap || isOwnFile(ev.agent, cwd, p)) return null;
   if (!executeCanOpen(root, abs)) {
+    // #1620 D-1620-OMP-RANGE-HINT-1: OMP's read has no offset or limit; the range goes in the path.
     const rangeMsg = ev.agent === "antigravity"
       ? ANTIGRAVITY_READ_DENY_RANGE_MESSAGE(abs, size)
-      : READ_DENY_RANGE_MESSAGE(abs, size);
+      : ev.agent === PATH_RANGE_AGENT
+        ? READ_DENY_PATH_RANGE_MESSAGE(abs, size)
+        : READ_DENY_RANGE_MESSAGE(abs, size);
     return deny(rangeMsg);
   }
   const msg = ev.agent === "antigravity" && cap === ANTIGRAVITY_READ_CAP

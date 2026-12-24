@@ -15,7 +15,7 @@ import { claudeDirOf, hostUpdateCommand, copilotDirOf, geminiDirOf, kiroDirOf, o
 import { detectV1 } from "../ops/detect-v1.ts";
 import { regenerateHostConfig, type HostFileWriter } from "../ops/host-write.ts";
 import { ownBundleDir } from "../ops/bundle-dir.ts";
-import { resolvePluginRoot } from "../ops/plugin-root.ts";
+import { loadedPluginRoot } from "../ops/plugin-root.ts";
 import { runUninstall } from "../ops/uninstall.ts";
 import { removeV1, type V1Removal } from "../ops/v1-remove.ts";
 import { unknownField } from "./search.ts";
@@ -51,7 +51,7 @@ function pluginRootRow(adapter: AdapterRow, env: NodeJS.ProcessEnv): UpgradeChan
   const own = bundleDir();
   let root: string;
   try {
-    root = resolvePluginRoot(adapter, env);
+    root = loadedPluginRoot(adapter, env); // #1624 D-1624-LINKED-EXT-1: a linked extension's root is its source
   } catch (err) {
     if (err instanceof CtxError && err.code === "PLUGIN_ROOT_MISSING") return [row(UPGRADE_PLUGIN_ROOT_AREA, UPGRADE_NOT_FOUND, own)];
     throw err;
@@ -60,7 +60,7 @@ function pluginRootRow(adapter: AdapterRow, env: NodeJS.ProcessEnv): UpgradeChan
 }
 
 function hostRow(adapter: AdapterRow, env: NodeJS.ProcessEnv, hostMajor: number | undefined): UpgradeChangeRow {
-  return row(UPGRADE_HOST_AREA, "", hostUpdateCommand(adapter.id, env, process.platform, hostMajor)); // #1338: the profile words come from one function, shared with doctor D1
+  return row(UPGRADE_HOST_AREA, "", hostUpdateCommand(adapter.id, env, process.platform, hostMajor, bundleDir())); // #1338: the profile words come from one function, shared with doctor D1
 }
 
 // Steps 4-7. Step 4 is the agent's own update command (the user runs it); step 5 rewrites only context-mode's own

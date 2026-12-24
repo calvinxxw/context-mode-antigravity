@@ -113,6 +113,21 @@ createInterface({ input: process.stdin }).on("line", (l) => {
     assert.ok(String(a.reason).includes("chat.useHooks"), a.reason);
   });
 
+  test("[#1615] D-1615-GATE-FIX-1: chat.useHooks false: doctor and setup print the setting to change as the Fix, not setup", async (t) => {
+    const want = (s) => `set chat.useHooks to true in ${s.user}`;
+    const s = sandbox(t);
+    assert.equal((await setup(s)).status, "PASS");
+    put(s.user, { "chat.useHooks": false });
+    const d = await doctor(s);
+    assert.equal(d.status, "FAIL", JSON.stringify(d, null, 2));
+    assert.equal(d.fix, want(s));
+    const s2 = sandbox(t);
+    put(s2.user, { "chat.useHooks": false });
+    const a = await setup(s2);
+    assert.equal(a.status, "FAIL", JSON.stringify(a, null, 2));
+    assert.equal(a.fix, want(s2));
+  });
+
   test("[D-NI-VSCODE-GATE-1] doctor: chat.useHooks false in the workspace .vscode/settings.json wins over the user value", async (t) => {
     const s = sandbox(t);
     put(s.user, { "chat.useHooks": true });
@@ -121,7 +136,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
     const before = process.cwd();
     process.chdir(ws);
     try {
-      assert.equal(vscodeSettingsGate(s.env, s.home, ws, path.join(s.root, "none.json"))?.includes(path.join(".vscode", "settings.json")), true);
+      assert.equal(vscodeSettingsGate(s.env, s.home, ws, path.join(s.root, "none.json"))?.detail.includes(path.join(".vscode", "settings.json")), true);
       // the reverse: a workspace true wins over a user false
       put(s.user, { "chat.useHooks": false });
       put(path.join(ws, ".vscode", "settings.json"), { "chat.useHooks": true });
@@ -144,8 +159,10 @@ createInterface({ input: process.stdin }).on("line", (l) => {
     for (const key of ["allowManagedHooksOnly", "strictPluginOnlyCustomization"]) {
       const s = sandbox(t);
       const managed = put(path.join(s.root, "managed-settings.json"), { [key]: true });
-      const line = vscodeSettingsGate(s.env, s.home, s.root, managed);
+      const gate = vscodeSettingsGate(s.env, s.home, s.root, managed);
+      const line = gate?.detail;
       assert.ok(line && line.includes(managed) && line.includes(key), String(line));
+      assert.equal(gate.fix, `an administrator must change ${key} in ${managed}`); // #1615
     }
     const s = sandbox(t);
     const off = put(path.join(s.root, "managed-settings.json"), { allowManagedHooksOnly: false, strictPluginOnlyCustomization: false });
@@ -272,6 +289,28 @@ rl.on("line", (l) => {
     const a = await doctor(s);
     assert.equal(a.status, "FAIL", JSON.stringify(a, null, 2));
     assert.ok(regDetail(a).includes("admin"), regDetail(a));
+  });
+
+  // #1594 D-1594-GEMINI-ADMIN-WINNER-1: gemini-cli 0.74.1 mergeSettings(system, systemDefaults, user, workspace) is
+  // customDeepMerge(schemaDefaults, systemDefaults, user, workspace, system): the last scope that sets a key wins, and
+  // ExtensionManager.loadExtensions reads the merged admin.extensions.enabled. A false the system file overrides loads the
+  // extension; the gate judges that merged value and names the file that wins.
+  test("[#1594] D-1594-GEMINI-ADMIN-WINNER-1 doctor: admin.extensions.enabled false in system-defaults.json and true in the system settings PASSes; a winning false FAILs and names its file", SKIP_SH, async (t) => {
+    const s = sandbox(t);
+    const defaults = put(path.join(path.dirname(s.system), "system-defaults.json"), { admin: { extensions: { enabled: false } } });
+    put(s.system, { admin: { extensions: { enabled: true } } });
+    const a = await doctor(s);
+    assert.equal(a.status, "PASS", JSON.stringify(a, null, 2));
+    put(s.system, {});
+    put(s.user, { admin: { extensions: { enabled: true } } });
+    assert.equal((await doctor(s)).status, "PASS", "the user scope sits above the defaults");
+    put(s.user, {});
+    const b = await doctor(s);
+    assert.equal(b.status, "FAIL", JSON.stringify(b, null, 2));
+    assert.ok(regDetail(b).includes(`${defaults}: admin.extensions.enabled is false`), regDetail(b));
+    put(s.user, { admin: { extensions: { enabled: false } } });
+    put(s.system, { admin: { extensions: { enabled: false } } });
+    assert.ok(regDetail(await doctor(s)).includes(`${s.system}: admin.extensions.enabled is false`), "the system file wins");
   });
 
   test("[D-NI-GEMINI-GATE-1] doctor: hooksConfig.enabled=false in the workspace settings of the current folder is a FAIL", SKIP_SH, async (t) => {

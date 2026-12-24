@@ -26,7 +26,7 @@ import { liveClaudeInstall } from "../core/ops/plugin-root.ts";
 import { channelOf, compareVersions } from "../core/ops/doctor-env.ts";
 import { isNativeOpencodeEntry, opencodeMcpOwn, OPENCODE_PACKAGE_DIR_HINT, opencodeDirPlugin, opencodeDirPlugins, opencodePluginDirs, opencodeProjectDir } from "../core/ops/doctor-config.ts";
 import { atomicWriteFile, renameWithRetry, unlinkWithRetry } from "../core/ops/atomic-file.ts";
-import { editHostConfigText, hostConfigValueAt, parseHostConfig, parseReason } from "../core/ops/host-config.ts";
+import { editHostConfigText, hostConfigValueAt, parseHostConfig, parseReason, type HostGate } from "../core/ops/host-config.ts";
 import { OMP_DISABLED_SERVERS_KEY, ompImportFiles, ompImportsUs } from "../core/ops/omp-import.ts";
 import { hostLayout, hostText, withLayout } from "../core/ops/host-text.ts";
 import { AGENT_FLAG, BACKUP_DIR, COMMAND_SKILLS, HOOK_BUNDLE, SERVER_BUNDLE, LOCK_FILE, SKILL_FILE, assertWritable, buildRegistry, configEdits, hookCommandString, renderSkill } from "./registry.ts";
@@ -53,7 +53,11 @@ const V1_HOOK_MARK = "context-mode hook";
 
 export type AgentStatus = "PASS" | "FAIL" | "SKIPPED";
 export interface Change { file?: string; path?: string; before?: unknown; after?: unknown; command?: string[]; }
-export interface Check { name: string; ok: boolean; warn?: boolean; detail?: string; overheadP95Ms?: number; wallP95Ms?: number; bareP95Ms?: number; }
+export interface Check {
+  name: string; ok: boolean; warn?: boolean; detail?: string; overheadP95Ms?: number; wallP95Ms?: number; bareP95Ms?: number;
+  /** #1615 D-1615-GATE-FIX-1: a host setting failed this check; the user's fix, since setup only reads that setting. */
+  fix?: string;
+}
 export interface AgentResult {
   id: AgentId; status: AgentStatus; reason?: string; v1: V1Finding[]; changes: Change[]; checks: Check[]; rolledBack?: boolean;
   /** OPEN-ITEMS H8, #1335: the host CLI file setup and doctor ran for this agent (absolute PATH file that passed the check). */
@@ -237,14 +241,17 @@ function chainEdit(prior: FileEdit, text: string, changes: Change[]): void {
   }
 }
 
+const JSONC_HOOK_FILES: ReadonlySet<string> = new Set(["gemini", "qwen"]);
 /** Rewrite (D4) or drop v1 hook commands in a hooks/settings JSON file; other entries stay as they are.
  *  D-R144-GW-KEEP-1: only the `hooks` value is written (key editor span edit), so every other key keeps its bytes and
  *  --remove can undo `hooks` alone in a file someone changed after setup (the Gateway env keys in ~/.claude/settings.json). */
 function planHookFile(row: CheckRow, hf: HookFile): FileEdit | undefined {
   const before = readOr(hf.file);
   if (before === undefined) return undefined;
+  // #1607 D-1607-JSONC-HOOKFILE-1: Gemini and Qwen read settings.json as JSONC (their gates here do the same).
+  const format: HostConfigFormat = JSONC_HOOK_FILES.has(row.id) ? "jsonc" : "json";
   let doc: unknown;
-  try { doc = JSON.parse(before); } catch (e) { throw new Error(parseFail(row, hf.file, e)); }
+  try { doc = parseHostConfig(row.id, hf.file, before, format); } catch (e) { throw new Error(parseFail(row, hf.file, e)); }
   if (!isObj(doc) || !isObj(doc.hooks)) return undefined;
   const changes: Change[] = [];
   const want = hookCommandString(row);
@@ -274,9 +281,9 @@ function planHookFile(row: CheckRow, hf: HookFile): FileEdit | undefined {
   }
   if (!changes.length) return undefined;
   let res;
-  try { res = editHostConfigText(row.id, hf.file, before, "json", [[["hooks"], doc.hooks]]); }
+  try { res = editHostConfigText(row.id, hf.file, before, format, [[["hooks"], doc.hooks]]); }
   catch (e) { if (e instanceof CtxError) throw new Error(parseFail(row, hf.file, e)); throw e; }
-  return { file: hf.file, before, after: res.text, changes, keys: res.edits.map((e) => ({ file: hf.file, ...e })), format: "json" };
+  return { file: hf.file, before, after: res.text, changes, keys: res.edits.map((e) => ({ file: hf.file, ...e })), format };
 }
 
 // Z-WIN-4 (D-WIN-HOOKMERGE-1): an own hook command is found by a stable marker, not by the full command string. The
@@ -604,7 +611,8 @@ function opencodeListCheck(bin: string, major: number, env: SetupContext["env"])
  *  D-SETUP-COPILOT-SHIM-1 (#1360): VS Code's `copilot` launcher (copilot_shim) is on PATH with no Copilot CLI behind it;
  *  with no terminal it prints "GitHub Copilot CLI was not found. ..." and exits 127. All its variants share that prefix. */
 export const HOST_BROKEN_PREFIX = "host broken: run ";
-const HOST_BROKEN: Partial<Record<string, readonly { text: string; prefix: string; fix: string; cause?: string; alt?: { word: string; fix: string } }[]>> = {
+type HostBrokenEntry = { text: string; prefix: string; fix: string; cause?: string; alt?: { word: string; fix: string } };
+const HOST_BROKEN: Partial<Record<string, readonly HostBrokenEntry[]>> = {
   copilot: [
     { text: "no platform package found", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @github/copilot" },
     { text: "GitHub Copilot CLI was not found", prefix: "copilot not installed: run ", fix: "npm install -g @github/copilot" },
@@ -635,6 +643,19 @@ const HOST_BROKEN: Partial<Record<string, readonly { text: string; prefix: strin
     { text: "Cannot find module", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @google/gemini-cli@latest" },
     { text: "Cannot find package", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @google/gemini-cli@latest" },
   ],
+  // #1622 D-1622-HOST-BROKEN-CLAUDE-PI-1: @anthropic-ai/claude-code 2.x ships bin/claude.exe as a placeholder that its
+  // postinstall replaces with the native binary; with the script skipped the placeholder prints "Error: claude native
+  // binary not installed." and its own reinstall line, exit 126. The fix is that line as Claude Code prints it (npm 12
+  // skips install scripts without --allow-scripts), so it stays npm's form.
+  claude: [
+    { text: "claude native binary not installed", prefix: HOST_BROKEN_PREFIX, fix: "npm i -g @anthropic-ai/claude-code --allow-scripts=@anthropic-ai/claude-code" },
+  ],
+  // #1622: pi 1.x runs node on dist/bundle/cli.js, so a gone entry file (CJS) or a bundle import that is gone (ESM) stops
+  // Node before pi runs, as for codex, qwen and gemini.
+  pi: [
+    { text: "Cannot find module", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @earendil-works/pi-coding-agent@latest" },
+    { text: "Cannot find package", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @earendil-works/pi-coding-agent@latest" },
+  ],
   // #1557 D-1557-WIN-EXE-1: Windows' own text for an exe it cannot run (ERROR_EXE_MACHINE_TYPE_MISMATCH) names the exe path;
   // the package dir in it picks the reinstall: opencode-ai is OpenCode 1.19, @opencode/cli is OpenCode 2.
   opencode: [
@@ -659,8 +680,17 @@ function nativeFix(fix: string, file: string | undefined): string {
   const bun = file !== undefined && path.resolve(file).split(path.sep).includes(BUN_HOME_DIR);
   return bun && fix.startsWith(NPM_GLOBAL_ADD) ? BUN_GLOBAL_ADD + fix.slice(NPM_GLOBAL_ADD.length) : fix;
 }
+/** #1609 D-1609-BUN-SHIM-1: Bun's Windows bin shim (~/.bun/bin/<name>.exe, bun_shim_impl) reads <name>.bunx next to it.
+ *  With that file gone or torn it prints "error: could not find|open|read bin metadata ..." or "bin metadata is corrupt"
+ *  and no host command runs. The host's own npm reinstall line, in Bun's form, is the fix. */
+const BUN_SHIM_TEXT = "bin metadata";
+function bunShimEntry(bin: string, out: string): HostBrokenEntry | undefined {
+  if (!out.includes(BUN_SHIM_TEXT)) return undefined;
+  const npm = HOST_BROKEN[bin]?.find((e) => e.fix.startsWith(NPM_GLOBAL_ADD));
+  return npm && { text: BUN_SHIM_TEXT, prefix: HOST_BROKEN_PREFIX, fix: BUN_GLOBAL_ADD + npm.fix.slice(NPM_GLOBAL_ADD.length) };
+}
 function hostBroken(bin: string, out: string, env: SetupContext["env"]): string | undefined {
-  const b = HOST_BROKEN[bin]?.find((e) => out.includes(e.text));
+  const b = HOST_BROKEN[bin]?.find((e) => out.includes(e.text)) ?? bunShimEntry(bin, out);
   if (!b) return undefined;
   const lines = out.trim().split("\n");
   // cause: the host's own reason is the first non-empty line after this marker line, not the line with the text
@@ -1175,7 +1205,7 @@ type NativeState = "enabled" | "disabled" | undefined;
  *  extension on disk is missing from a list that answered with an error (D-1378-GEMINI-LIST-ERR-1). */
 /** disk: #1378 D-1378-GEMINI-DISK-1, the list did not answer but the extension is on disk; doctor checks it there. */
 /** listed: the list check read from the host's own record when its list missed the budget (D-1510-ZCODE-LIST-DISK-1). */
-interface NativeStatus { state: NativeState; workspaceOff: boolean; hookGate?: string; stopped?: string; disk?: DiskExtension; listed?: Check }
+interface NativeStatus { state: NativeState; workspaceOff: boolean; hookGate?: HostGate; stopped?: string; disk?: DiskExtension; listed?: Check }
 
 /** #1510 D-1510-ZCODE-LIST-DISK-1: ZCode's install record <home>/.zcode/cli/plugins/installed_plugins.json { plugins: [{ id,
  *  installPath, marketplace }] } (zai-org/ZCode installedPluginRoots.ts: an entry counts with all three strings and an absolute
@@ -1235,8 +1265,9 @@ function jsonState(n: NativePlugin, text: string): NativeStatus {
   // dropped their replies. The fix is the host's own update command.
   const hooks = Array.isArray(mine.hookDetails) ? mine.hookDetails : [];
   const own = `${AGENT_FLAG} ${n.bin}`;
+  const update = `${n.bin} plugins update ${n.plugin}`;
   const hookGate = hooks.some((h) => isObj(h) && typeof h.command === "string" && h.command.includes(own)) ? undefined
-    : `the installed ${n.plugin} runs no ${own} hook; run: ${n.bin} plugins update ${n.plugin}`;
+    : { detail: `the installed ${n.plugin} runs no ${own} hook; run: ${update}`, fix: update };
   return { state: "enabled", workspaceOff: false, hookGate };
 }
 
@@ -1252,7 +1283,7 @@ function agyJsonState(n: NativePlugin, text: string): NativeStatus {
   const hooksText = pluginPath ? readOr(path.join(pluginPath, n.hooksVia)) : undefined;
   const own = `${AGENT_FLAG} antigravity`;
   const hookGate = hooksText !== undefined && hooksText.includes(own) ? undefined
-    : `the installed ${n.plugin} plugin runs no ${own} hook; reinstall with: ${NATIVE_INSTALL.antigravity[0]}`;
+    : { detail: `the installed ${n.plugin} plugin runs no ${own} hook; reinstall with: ${NATIVE_INSTALL.antigravity[0]}`, fix: NATIVE_INSTALL.antigravity[0] };
   return { state: "enabled", workspaceOff: false, hookGate };
 }
 
@@ -1416,12 +1447,13 @@ async function nativeResult(row: CheckRow, ctx: SetupContext, apply?: { run: Run
   } else res.checks = await verifyRow(nativeRow(row, n), ctx, listed && (() => ({ check: listed, status: undefined })));
   if (n.hookTrust) res.checks = withHookTrust(res.checks, hooks, !!apply?.dryRun);
   const gate = n.format === "extension" ? extensionGate(n, ctx, workspaceOff) : undefined;
-  res.checks = withHookGate(res.checks, gate?.detail);
+  res.checks = withHookGate(res.checks, gate);
   if (n.format === "json" || n.format === "agy-json") res.checks = withHookGate(res.checks, hookGate);
   const bad = res.checks.filter((c) => !c.ok);
   if (bad.length) {
     res.status = "FAIL"; res.reason = bad.map((c) => `${c.name}: ${c.detail}`).join("; ");
-    if (bad.length === 1 && gate?.fix) res.fix = gate.fix;
+    const fix = gateFixOf(bad);
+    if (fix) res.fix = fix;
     if (apply && !apply.dryRun && res.changes.length) { apply.run.rollback(row.id, ctx.env); res.rolledBack = true; }
   }
   return res;
@@ -1518,31 +1550,42 @@ function trustPluginHooks(row: CheckRow, ctx: SetupContext, apply: { run: Run; d
  *  nothing gates them). */
 function extensionGate(n: NativePlugin, ctx: SetupContext, workspaceOff: boolean): { detail: string; fix?: string } | undefined {
   if (n.bin === "qwen") { // D-NI-QWEN-GATE-1
-    if (workspaceOff && n.enable) return { detail: `qwen runs no hook: context-mode is disabled for this workspace; run ${n.bin} ${n.enable.join(" ")}` };
+    const enable = n.enable && `${n.bin} ${n.enable.join(" ")}`;
+    if (workspaceOff && enable) return { detail: `qwen runs no hook: context-mode is disabled for this workspace; run ${enable}`, fix: enable };
     // #1546 D-1546-QWEN-FIRST-GATE-1: the scope that wins Qwen's merge, and Qwen's own command for it by its version
     return qwenHooksGate(ctx.env, ctx.home, ctx.cwd ?? process.cwd(), hostPkgVersion(hostBin(n.bin, ctx.env).file, QWEN_PKG));
   }
-  const detail = geminiGate(n, ctx, workspaceOff);
-  return detail === undefined ? undefined : { detail };
+  return geminiGate(n, ctx, workspaceOff);
 }
 
 /** D-NI-GEMINI-GATE-1: why gemini would not run an installed, enabled extension's hooks (undefined: nothing gates them). */
-function geminiGate(n: NativePlugin, ctx: SetupContext, workspaceOff: boolean): string | undefined {
+function geminiGate(n: NativePlugin, ctx: SetupContext, workspaceOff: boolean): HostGate | undefined {
   if (n.bin !== "gemini") return undefined;
   const file = hostBin(n.bin, ctx.env).file;
   const version = hostPkgVersion(file, GEMINI_PKG);
   const update = HOST_UPDATE[n.bin];
   if (version !== undefined && update && !geminiLoadsExtensionHooks(version)) {
-    return `gemini ${version} runs extension hooks from ${GEMINI_HOOKS_FROM} on: run ${hostUpdateFix(update, file)} (gemini ${version} at ${file})`;
+    const fix = hostUpdateFix(update, file);
+    return { detail: `gemini ${version} runs extension hooks from ${GEMINI_HOOKS_FROM} on: run ${fix} (gemini ${version} at ${file})`, fix };
   }
-  if (workspaceOff && n.enable) return `gemini lists context-mode disabled for this workspace, so it runs no hook; run ${n.bin} ${n.enable.join(" ")} --scope workspace`;
+  if (workspaceOff && n.enable) {
+    const fix = `${n.bin} ${n.enable.join(" ")} --scope workspace`;
+    return { detail: `gemini lists context-mode disabled for this workspace, so it runs no hook; run ${fix}`, fix };
+  }
   return geminiSettingsGate(ctx.env, ctx.home, process.cwd(), version);
 }
 
-/** hook-registered says FAIL when a host setting stops the installed hooks. */
-function withHookGate(checks: Check[], detail: string | undefined): Check[] {
-  if (detail === undefined) return checks;
-  return checks.map((c) => c.name === "hook-registered" ? { name: c.name, ok: false, detail } : c);
+/** hook-registered says FAIL when a host setting stops the installed hooks; the check carries the gate's fix (#1615). */
+function withHookGate(checks: Check[], gate: { detail: string; fix?: string } | undefined): Check[] {
+  if (gate === undefined) return checks;
+  const { detail, fix } = gate;
+  return checks.map((c) => c.name === "hook-registered" ? { name: c.name, ok: false, detail, ...(fix ? { fix } : {}) } : c);
+}
+
+/** #1615 D-1615-GATE-FIX-1: when the one bad check is a host setting, its fix is the Fix line, not the setup command
+ *  (setup only reads that setting, so it would FAIL the same way and name itself again). */
+function gateFixOf(bad: readonly Check[]): string | undefined {
+  return bad.length === 1 ? bad[0].fix : undefined;
 }
 
 const UNTRUSTED_FIX = CODEX_UNTRUSTED_FIX;
@@ -1999,7 +2042,7 @@ async function setupRow(row: CheckRow, ctx: SetupContext, run: Run, dryRun: bool
     res.checks = await verifyRow(row, ctx, verifyList);
     // #1539, #1546: a first link goes through this path, not nativeResult, so the gemini and qwen gates run here too.
     const gate = row.nativePlugin?.format === "extension" ? extensionGate(row.nativePlugin, ctx, false) : undefined;
-    res.checks = withHookGate(res.checks, gate?.detail);
+    res.checks = withHookGate(res.checks, gate);
     if (plan.refresh.length) { // the re-check: a copy that is still old after the host's update
       const w = copyWarn(row, ctx.pkgDir, refreshNotes);
       if (w) res.checks = res.checks.map((c) => (c.name === "copy" ? w : c));
@@ -2010,7 +2053,7 @@ async function setupRow(row: CheckRow, ctx: SetupContext, run: Run, dryRun: bool
     // setup never edits. A rollback would leave no MCP entry and a Fix: line that says setup again (a loop).
     const keep = bad.length === 1 && bad[0].name === "hook-registered" ? fixLineOf(row) : undefined;
     if (keep) return { ...res, status: "FAIL", reason: `${bad[0].name}: ${bad[0].detail}`, fix: keep };
-    if (bad.length === 1) gateFix = gate?.fix;
+    gateFix = gateFixOf(bad);
     if (bad.length) throw new Error(bad.map((c) => `${c.name}: ${c.detail}`).join("; "));
   } catch (e) {
     const fix = fixLineOf(row) ?? gateFix; // before the rollback: it reads the files as setup left them
@@ -2068,7 +2111,7 @@ export async function runDoctor(opts: SetupOptions): Promise<SetupResult> {
       else {
         res.checks = await verifyRow(row, ctx, list);
         const bad = res.checks.filter((c) => !c.ok);
-        if (bad.length) { res.status = "FAIL"; res.reason = bad.map((c) => `${c.name}: ${c.detail}`).join("; "); const fix = fixLineOf(row); if (fix) res.fix = fix; }
+        if (bad.length) { res.status = "FAIL"; res.reason = bad.map((c) => `${c.name}: ${c.detail}`).join("; "); const fix = fixLineOf(row) ?? gateFixOf(bad); if (fix) res.fix = fix; }
       }
     }
     agents.push(res);

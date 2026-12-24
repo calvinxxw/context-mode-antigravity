@@ -5,6 +5,7 @@ import { after, before, describe, test } from "node:test";
 import { SETUP_NODE } from "../src/setup/registry.ts"; // D-STABLE-NODE-1
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -234,6 +235,20 @@ describe("ADR-0019 cli", () => {
       assert.match(b.stderr, /--agents needs a value/);
     });
 
+    // #1634 D-1634-AGENTS-EMPTY-1: an --agents value that names no agent (",", " , ") is a usage error, as an unknown
+    // name is; never "No agents found" with exit 0, which a script reads as success. Nothing is written.
+    test("[#1634] D-1634-AGENTS-EMPTY-1: --agents with no agent name in it is a usage error (2) that names the flag", (t) => {
+      const s = sandbox(t);
+      const before = snapshot(s.home);
+      for (const [cmd, v] of [["doctor", ","], ["setup", " , "], ["upgrade", ",,"]]) {
+        const r = run(s, [cmd, "--yes", "--agents", v]);
+        assert.equal(r.status, 2, `${cmd} --agents "${v}": ${r.stdout}${r.stderr}`);
+        assert.ok(r.stderr.includes("--agents names no agent."), r.stderr);
+        assert.equal(r.stdout.includes("No agents found"), false, r.stdout);
+      }
+      assert.deepEqual(snapshot(s.home), before);
+    });
+
     test("[D-UNSUPPORTED-HOSTS-1] cli/setup: every unsupported host name gets the clear line, exit 2, nothing written; unknown names list the supported agents", (t) => {
       const s = sandbox(t);
       const before = snapshot(s.home);
@@ -421,12 +436,101 @@ describe("ADR-0019 cli", () => {
 
     // ---------- upgrade ----------
 
+    /** #1601: what npm i -g leaves: a copy of the package with its version and a SHA256SUMS over every file (as build/hash.mjs). */
+    function npmRoot(s, version) {
+      const root = path.join(s.root, "npmroot");
+      const dir = path.join(root, "context-mode");
+      cpSync(s.pkg, dir, { recursive: true });
+      writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "context-mode", version, type: "module" }));
+      const lines = [];
+      const walk = (d, pre) => {
+        for (const e of readdirSync(d, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+          const rel = pre === "" ? e.name : `${pre}/${e.name}`;
+          if (e.isDirectory()) walk(path.join(d, e.name), rel);
+          else lines.push(`${createHash("sha256").update(readFileSync(path.join(d, e.name))).digest("hex")}  ${rel}`);
+        }
+      };
+      walk(dir, "");
+      writeFileSync(path.join(dir, "SHA256SUMS"), lines.join("\n") + "\n");
+      fakeBin(s, "npm", `echo "npm $*" >> "$LOG"\nif [ "$1" = root ]; then echo "${root}"; fi\nexit 0`);
+      return dir;
+    }
+
+    // #1634 D-1634-NPM-TIMEOUT-1: upgrade's npm steps end at a named timeout, as the gh steps do; a stuck npm is a
+    // timeout the FAIL line names, never a CLI that waits forever.
+    test("[#1634] D-1634-NPM-TIMEOUT-1: an npm step of upgrade that hangs ends at its timeout and says so", { skip: process.platform === "win32" && "fake npm is an sh script" }, async (t) => {
+      const { npmStep } = await import("../src/cli/commands.ts");
+      const { NPM_INSTALL_TIMEOUT_MS, NPM_ROOT_TIMEOUT_MS } = await import("../src/core/contracts/constants.ts");
+      assert.ok(NPM_INSTALL_TIMEOUT_MS > 0 && NPM_ROOT_TIMEOUT_MS > 0 && NPM_ROOT_TIMEOUT_MS <= NPM_INSTALL_TIMEOUT_MS);
+      const s = sandbox(t);
+      fakeBin(s, "npm", "exec sleep 30");
+      const npm = path.join(s.bin, "npm");
+      const t0 = Date.now();
+      const r = npmStep(npm, ["i", "-g", "context-mode@latest"], s.env, 300);
+      assert.ok(Date.now() - t0 < 10_000, "the step ends at its timeout");
+      assert.equal(r.timedOut, true);
+      assert.equal(r.why, "did not finish in 0.3 s");
+      fakeBin(s, "npm", `echo "/r"; echo "boom" >&2; exit 3`);
+      const ok = npmStep(npm, ["root", "-g"], s.env, 10_000);
+      assert.deepEqual([ok.status, ok.timedOut, ok.stdout.trim(), ok.why], [3, false, "/r", "boom"]);
+    });
+
+    // #1600 D-1600-UPGRADE-NODE-1: upgrade on a Node below the floor says the one NODE_TOO_OLD line before npm runs, as
+    // setup and doctor do (D-NODE-OLD-1); the working install stays.
+    test("[#1600] cli/upgrade on Node v23.9.0 prints one NODE_TOO_OLD line and runs no npm", (t) => {
+      const s = sandbox(t);
+      fakeBin(s, "npm", `echo "npm $*" >> "$LOG"\nexit 0`);
+      const pre = path.join(s.root, "oldnode.cjs");
+      writeFileSync(pre, "Object.defineProperty(process, 'version', { value: 'v23.9.0' });");
+      const r = run(s, ["upgrade", "--yes"], { env: { NODE_OPTIONS: `--require ${pre}` } });
+      assert.equal(r.status, 1, r.stderr);
+      assert.equal(r.stderr, `context-mode: Context Mode needs Node 24.15.0 or newer; you have v23.9.0 (${process.execPath}). Fix: nvm install 24, or install it from https://nodejs.org; put it first on PATH, then restart the agent.\n`);
+      assert.equal(existsSync(s.env.LOG), false, "npm never ran");
+    });
+
+    // #1601 D-1601-UPGRADE-READBACK-1: upgrade reads back what npm installed. An older version than the one that ran (a
+    // lagging mirror) on the same channel is a FAIL that names both versions and the way back, and runs no repair.
+    test("[#1601] cli/upgrade: npm installing an older version than the one that ran is a FAIL with the way back, no repair", { skip: process.platform === "win32" && "fake npm is an sh script" }, (t) => {
+      const s = sandbox(t);
+      const f = codexHome(s);
+      writeFileSync(path.join(s.pkg, "package.json"), JSON.stringify({ name: "context-mode", version: "2.2.22", type: "module" }));
+      npmRoot(s, "2.2.20");
+      const r = run(s, ["upgrade", "--yes"]);
+      assert.equal(r.status, 1, r.stdout + r.stderr);
+      assert.ok(r.stderr.includes("FAIL upgrade: npm i -g context-mode@latest installed 2.2.20, older than the 2.2.22 that ran. Fix: npm i -g context-mode@2.2.22"), r.stderr);
+      assert.equal(readFileSync(f, "utf8"), CODEX_V1, "no repair ran");
+    });
+
+    // #1601: a torn install (a file gone or changed after npm exited 0) fails its SHA256SUMS: FAIL, no repair.
+    test("[#1601] cli/upgrade: an install that does not match its SHA256SUMS is a FAIL, no repair", { skip: process.platform === "win32" && "fake npm is an sh script" }, (t) => {
+      const s = sandbox(t);
+      const f = codexHome(s);
+      const dir = npmRoot(s, "2.0.1");
+      rmSync(path.join(dir, "hook.mjs"));
+      const r = run(s, ["upgrade", "--yes"]);
+      assert.equal(r.status, 1, r.stdout + r.stderr);
+      assert.ok(r.stderr.includes(`FAIL upgrade: ${dir} does not match its SHA256SUMS after npm i -g context-mode@latest. Fix: npm i -g context-mode@latest`), r.stderr);
+      assert.equal(readFileSync(f, "utf8"), CODEX_V1, "no repair ran");
+    });
+
+    // #1600: upgrade names the version it replaces and the one it installed; a repair that fails names the way back.
+    test("[#1600] cli/upgrade: names old -> new, and a failed repair prints the reinstall of the old version", { skip: process.platform === "win32" && "fake npm is an sh script" }, (t) => {
+      const s = sandbox(t);
+      codexHome(s);
+      npmRoot(s, "2.0.1");
+      const ok = run(s, ["upgrade", "--yes"]);
+      assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+      assert.ok(ok.stderr.includes("context-mode 2.0.0 -> 2.0.1"), ok.stderr);
+      const bad = run(s, ["upgrade", "--yes"], { env: { CM_FAKE_BROKEN: "1" } });
+      assert.equal(bad.status, 1, bad.stdout + bad.stderr);
+      assert.ok(bad.stderr.includes("To go back to 2.0.0: npm i -g context-mode@2.0.0"), bad.stderr);
+    });
+
     test("[M7] cli/upgrade: npm i -g context-mode@<tag>, then the new package runs setup --repair", { skip: process.platform === "win32" && "fake npm is an sh script" }, (t) => {
       const s = sandbox(t);
       const f = codexHome(s);
       const root = path.join(s.root, "npmroot");
-      cpSync(s.pkg, path.join(root, "context-mode"), { recursive: true });
-      fakeBin(s, "npm", `echo "npm $*" >> "$LOG"\nif [ "$1" = root ]; then echo "${root}"; fi\nexit 0`);
+      npmRoot(s, "2.0.0");
       const dry = run(s, ["upgrade", "--dry-run", "--tag", "next"]);
       assert.equal(dry.status, 0, dry.stderr);
       assert.match(dry.stdout, /npm i -g context-mode@next/);

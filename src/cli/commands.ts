@@ -15,7 +15,10 @@ import type { AgentId } from "../core/contracts/agents.ts";
 import { dataRootOf, homeDirOf } from "../core/project/config-dir.ts";
 import { formUrl } from "../core/ops/doctor-issue.ts";
 import { formatError } from "../core/contracts/errors.ts";
+import { NPM_INSTALL_TIMEOUT_MS, NPM_ROOT_TIMEOUT_MS } from "../core/contracts/constants.ts";
 import { nodeTooOld } from "../core/hooks/fallback.ts";
+import { bundleVersion, compareVersions } from "../core/ops/doctor-env.ts";
+import { verifySums } from "../core/ops/verify-sums.ts";
 import { buildRegistry, detectAgents, LOCK_HELD, printPlan, printText, runDoctor, runRemove, runSetup } from "../setup/index.ts";
 import type { AgentResult, SetupContext, SetupResult } from "../setup/index.ts";
 import { HELP, parseFlags, UsageError, type Command, type Flags } from "./args.ts";
@@ -367,6 +370,14 @@ function channelOf(version: string): string {
   return pre === "" ? "latest" : pre;
 }
 
+/** #1634 D-1634-NPM-TIMEOUT-1: one npm step of upgrade, ended at its timeout; `why` is the reason a FAIL line names. */
+export function npmStep(npm: string, args: readonly string[], env: NodeJS.ProcessEnv, timeoutMs: number): { status: number | null; stdout: string; timedOut: boolean; why: string } {
+  const r = spawnSync(npm, [...args], { env, encoding: "utf8", shell: process.platform === "win32", windowsHide: true, timeout: timeoutMs });
+  const timedOut = (r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
+  const why = timedOut ? `did not finish in ${timeoutMs / 1000} s` : (`${r.stderr ?? ""}`.trim().split("\n").pop() ?? "") || (r.error?.message ?? "");
+  return { status: r.status, stdout: `${r.stdout ?? ""}`, timedOut, why };
+}
+
 async function upgrade(ui: Ui): Promise<number> {
   const { f } = ui;
   const npm = process.platform === "win32" ? "npm.cmd" : "npm";
@@ -374,6 +385,9 @@ async function upgrade(ui: Ui): Promise<number> {
   const install = `npm i -g ${spec}`;
   const agentArgs = f.agents ? ["--agents", f.agents.join(",")] : [];
   const repairArgs = ["setup", "--repair", "--yes", ...agentArgs, ...(f.json ? ["--json"] : []), ...(f.quiet ? ["--quiet"] : [])];
+  // #1600 D-1600-UPGRADE-NODE-1: Node first, as setup and doctor (D-NODE-OLD-1): npm would replace a working install
+  // whose repair then refuses on the same Node.
+  if (nodeTooOld(process.version)) { err(`context-mode: ${formatError("NODE_TOO_OLD", { v: process.version, file: process.execPath })}`); return EXIT_FAIL; }
   if (f.dryRun) { out(install); out(`context-mode ${repairArgs.join(" ")}`); return EXIT_OK; }
   if (!f.yes) {
     const p = ui.clack;
@@ -382,23 +396,41 @@ async function upgrade(ui: Ui): Promise<number> {
     if (p.isCancel(ok)) return EXIT_SIGINT;
     if (!ok) return EXIT_OK;
   }
-  const shell = process.platform === "win32";
   progress(ui, `running ${install}`);
-  const r = spawnSync(npm, ["i", "-g", spec], { env: ui.ctx.env, encoding: "utf8", shell, windowsHide: true });
+  const r = npmStep(npm, ["i", "-g", spec], ui.ctx.env, NPM_INSTALL_TIMEOUT_MS);
+  if (r.timedOut) { err(`FAIL upgrade: ${install} ${r.why}. Fix: ${install}`); return EXIT_FAIL; }
   if (r.status !== 0) {
-    const why = (`${r.stderr ?? ""}`.trim().split("\n").pop() ?? "") || (r.error?.message ?? "");
-    err(`FAIL upgrade: ${install} exited ${r.status ?? "?"}${why ? `: ${why}` : ""}. Fix: ${install}`);
+    err(`FAIL upgrade: ${install} exited ${r.status ?? "?"}${r.why ? `: ${r.why}` : ""}. Fix: ${install}`);
     return EXIT_FAIL;
   }
-  const root = `${spawnSync(npm, ["root", "-g"], { env: ui.ctx.env, encoding: "utf8", shell, windowsHide: true }).stdout ?? ""}`.trim();
+  const rootStep = npmStep(npm, ["root", "-g"], ui.ctx.env, NPM_ROOT_TIMEOUT_MS);
+  if (rootStep.timedOut) { err(`FAIL upgrade: npm root -g ${rootStep.why} after ${install}. Fix: ${install}`); return EXIT_FAIL; }
+  const root = rootStep.stdout.trim();
   const cli = path.join(root, "context-mode", "cli.mjs");
   if (!root || !existsSync(cli)) {
     err(`FAIL upgrade: ${cli} not found after ${install}. Fix: ${install}`);
     return EXIT_FAIL;
   }
+  // #1601 D-1601-UPGRADE-READBACK-1: read back what npm installed. A torn install fails its SHA256SUMS; on the running
+  // channel (no --tag) an older version than the one that ran (a lagging mirror) is a downgrade. Neither gets a repair.
+  const dir = path.dirname(cli);
+  try { verifySums(dir); } catch {
+    err(`FAIL upgrade: ${dir} does not match its SHA256SUMS after ${install}. Fix: ${install}`);
+    return EXIT_FAIL;
+  }
+  const had = ui.env.version;
+  const back = `npm i -g context-mode@${had}`;
+  const got = bundleVersion(dir) ?? "?";
+  if (f.tag === undefined && compareVersions(got, had) === -1) {
+    err(`FAIL upgrade: ${install} installed ${got}, older than the ${had} that ran. Fix: ${back}`);
+    return EXIT_FAIL;
+  }
+  progress(ui, `context-mode ${had} -> ${got}`); // #1600: the version replaced, for the way back
   progress(ui, `running context-mode ${repairArgs.join(" ")}`);
   const c = spawnSync(process.execPath, [cli, ...repairArgs], { env: ui.ctx.env, stdio: "inherit", windowsHide: true });
-  return c.status ?? (c.signal === "SIGINT" ? EXIT_SIGINT : EXIT_FAIL);
+  const code = c.status ?? (c.signal === "SIGINT" ? EXIT_SIGINT : EXIT_FAIL);
+  if (code !== EXIT_OK && code !== EXIT_SIGINT) err(`To go back to ${had}: ${back}`);
+  return code;
 }
 
 /** Entry for setup, doctor and upgrade. Returns the exit code; never throws. */

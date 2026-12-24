@@ -37,6 +37,8 @@
       ".antigravity-plugin",
       ".claude-plugin",
       ".codex-plugin",
+      ".github",
+      ".omp-plugin",
       ".zcode-plugin",
       "LICENSE",
       "README.md",

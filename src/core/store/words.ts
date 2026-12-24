@@ -6,6 +6,9 @@
 
 // Unicode 17.0 letters and digits (\p{L}, \p{N}) at or above U+0080: flat [lo, hi] pairs, ascending.
 // ASCII is checked in isWordChar. Generated once by a loop over /[\p{L}\p{N}]/u; the test checks every code point.
+// #1618 D-1618-WORD-TABLE-UNICODE-1: the table is fixed, so a token is the same on every runtime. A runtime with newer
+// Unicode data has every letter here and more; the test checks both ways only on the table's own version.
+export const WORD_TABLE_UNICODE = "17.0";
 const WORD_RANGES: readonly number[] = Object.freeze([
   0x00aa, 0x00aa, 0x00b2, 0x00b3, 0x00b5, 0x00b5, 0x00b9, 0x00ba, 0x00bc, 0x00be, 0x00c0, 0x00d6,
   0x00d8, 0x00f6, 0x00f8, 0x02c1, 0x02c6, 0x02d1, 0x02e0, 0x02e4, 0x02ec, 0x02ec, 0x02ee, 0x02ee,
@@ -153,6 +156,14 @@ export function isWordChar(cp: number): boolean {
     else return true;
   }
   return false;
+}
+
+/** #1584 D-1584-CJK-SHORT-1: a letter of a script written without spaces between words, which unicode61 keeps as one
+ *  token per run: Han (with the extensions and compatibility block), Hiragana, Katakana, Hangul. */
+export function isCjkLetter(cp: number): boolean {
+  return (cp >= 0x3040 && cp <= 0x30ff) || (cp >= 0x3400 && cp <= 0x4dbf) || (cp >= 0x4e00 && cp <= 0x9fff) ||
+    (cp >= 0x1100 && cp <= 0x11ff) || (cp >= 0x3130 && cp <= 0x318f) || (cp >= 0xac00 && cp <= 0xd7af) ||
+    (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0x20000 && cp <= 0x3134f);
 }
 
 /** NUL or a character of the JS whitespace set (the same set as \s). */

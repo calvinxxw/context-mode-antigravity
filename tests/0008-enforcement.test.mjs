@@ -937,7 +937,7 @@ describe("ADR-0008 security rules (ported from v1)", { concurrency: CONC }, () =
 
   // D-R54-OWN-FILE-LINK-1 (#1345, EarthChen): "~/.claude/skills/<skill> as a symlink to a dir outside ~/.claude": the Read
   // of a 24,051 B reference .md is denied, the same file in a real dir is allowed. A link the user made in their own config
-  // dir counts; data through the link and the link target by its own path keep the normal rules.
+  // dir counts; data through the link keeps the normal rules (the link target by its own path counts too since #1578).
   test("D-R54-OWN-FILE-LINK-1: a skill file over the cap under a symlinked skill dir is never denied (#1345)", () => {
     const { root, cfg, done } = ownLayout();
     const ext = realpathSync(mkdtempSync(join(tmpdir(), "cm-1345t-")));
@@ -954,7 +954,8 @@ describe("ADR-0008 security rules (ported from v1)", { concurrency: CONC }, () =
       assert.equal(decide(ev("Bash", { command: "cat " + ref }, root), CODEX_ROW(), [], root).kind, "allow", "cat linked ref");
       assert.equal(failureOutput("claude-code", { hook_event_name: "PreToolUse", tool_name: "Read", tool_input: { file_path: ref }, cwd: root }, new Error("x")).stdout?.includes("deny") ?? false, false, "fallback linked ref");
       assert.equal(decide(ev("Read", { file_path: join(cfg, "skills", "linked", "references", "log.jsonl") }, root), CC, [], root).kind, "deny", "data through the link");
-      assert.equal(decide(ev("Read", { file_path: join(target, "references", "api.md") }, root), CC, [], root).kind, "deny", "the target by its own path");
+      // D-1578-OWN-LINK-SOURCE-1 (#1578): the target by its own path is the same installed skill.
+      assert.deepEqual(decide(ev("Read", { file_path: join(target, "references", "api.md") }, root), CC, [], root), { kind: "allow" }, "the target by its own path");
       // isOwnFile gets the path as the tool gave it, before path.resolve: resolve folds "linked/.." to "skills", but the OS
       // reads <link target>/../outside.md, which is outside every own dir (review r54 cc-skill-symlink round 2).
       writeFileSync(join(ext, "outside.md"), "# rule line\n".repeat(2000));
@@ -967,6 +968,47 @@ describe("ADR-0008 security rules (ported from v1)", { concurrency: CONC }, () =
     } finally {
       done();
       rmSync(ext, { recursive: true, force: true });
+    }
+  });
+
+  // #1578 (Codex, Skillshare): one copy of a skill, linked into each agent's skills dir. `cat .codex/skills/demo/SKILL.md`
+  // passed whole (D-R54-OWN-FILE-LINK-1), the same file by its source path was denied as an 18,000 B file over the cap.
+  // D-1578-OWN-LINK-SOURCE-1: a Markdown file inside the target of a link in the agent's skills dir (or of the skills dir
+  // itself) is that agent's own skill file by either path. Other Markdown next to the skill and data in it keep the rules.
+  test("[#1578] D-1578-OWN-LINK-SOURCE-1: a linked skill read by its source path passes whole; files next to it keep the rules", () => {
+    const { root, cfg, done } = ownLayout();
+    const ext = realpathSync(mkdtempSync(join(tmpdir(), "cm-1578s-")));
+    const codexHome = realpathSync(mkdtempSync(join(tmpdir(), "cm-1578c-")));
+    const oldCodex = process.env.CODEX_HOME;
+    try {
+      const big = "instruction\n".repeat(1500);
+      for (const f of [join(ext, "skills", "demo", "SKILL.md"), join(ext, "skills", "demo", "log.jsonl"), join(ext, "notes.md"), join(ext, "skills", "other", "SKILL.md"), join(ext, "shared", "tool", "SKILL.md")]) {
+        mkdirSync(join(f, ".."), { recursive: true });
+        writeFileSync(f, big);
+      }
+      symlinkSync(join(ext, "skills", "demo"), join(cfg, "skills", "demo"));
+      const source = join(ext, "skills", "demo", "SKILL.md");
+      assert.deepEqual(decide(ev("Read", { file_path: source }, root), CC, [], root), { kind: "allow" }, "the source path of a linked skill");
+      assert.equal(decide(ev("Bash", { command: "cat " + source }, root), CODEX_ROW(), [], root).kind, "allow", "cat the source path");
+      assert.equal(decide(ev("Bash", { command: "cat " + join(cfg, "skills", "demo", "SKILL.md") }, root), CODEX_ROW(), [], root).kind, "allow", "cat through the link (#1345)");
+      assert.equal(failureOutput("claude-code", { hook_event_name: "PreToolUse", tool_name: "Read", tool_input: { file_path: source }, cwd: root }, new Error("x")).stdout?.includes("deny") ?? false, false, "fallback");
+      assert.equal(isOwnFile("claude-code", join(ext, "skills"), join("demo", "SKILL.md")), true, "a relative source path");
+      assert.equal(decide(ev("Read", { file_path: join(ext, "skills", "demo", "log.jsonl") }, root), CC, [], root).kind, "deny", "data in the linked skill");
+      assert.equal(decide(ev("Read", { file_path: join(ext, "notes.md") }, root), CC, [], root).kind, "deny", "Markdown next to the skill dir");
+      assert.equal(decide(ev("Read", { file_path: join(ext, "skills", "other", "SKILL.md") }, root), CC, [], root).kind, "deny", "a skill that is not linked");
+      assert.equal(isOwnFile("codex", root, source, { HOME: root, CODEX_HOME: codexHome }), false, "another agent's link does not count");
+      // Codex, the reporter's host: its skills dir is itself a link to the shared copy.
+      process.env.CODEX_HOME = codexHome;
+      symlinkSync(join(ext, "shared"), join(codexHome, "skills"));
+      const tool = join(ext, "shared", "tool", "SKILL.md");
+      const cx = { event: "PreToolUse", agent: "codex", sessionId: "s", cwd: root, tool: { name: "Bash", canonicalName: "Bash", input: { command: "cat " + tool } } };
+      assert.equal(decide(cx, CODEX_ROW(), [], root).kind, "allow", "codex: cat the source of a linked skills dir");
+      assert.equal(decide({ ...cx, tool: { ...cx.tool, input: { command: "cat " + join(ext, "notes.md") } } }, CODEX_ROW(), [], root).kind, "deny", "codex: an unrelated file");
+    } finally {
+      if (oldCodex === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = oldCodex;
+      done();
+      rmSync(ext, { recursive: true, force: true });
+      rmSync(codexHome, { recursive: true, force: true });
     }
   });
 
@@ -992,6 +1034,53 @@ describe("ADR-0008 security rules (ported from v1)", { concurrency: CONC }, () =
         }
       }
       assert.equal(decide(ev("Read", { file_path: files.outside }, root), CC, [], root).reason, READ_DENY_RANGE_MESSAGE(files.outside, 24000));
+    } finally { done(); }
+  });
+
+  // #1620 (OMP 19.8.6, 2.2.23, win32): the deny for a big file outside the project said "Read <path> in parts with offset
+  // and limit". OMP's read schema has `path` only (additionalProperties: false) and takes the range inline
+  // (D-1392-OMP-RANGE-1), so that call cannot be made. On OMP the deny shows one literal read call with the range in path,
+  // a call the hook allows; the hook-fail redirect and the startup instructions name no offset/limit either. Other hosts
+  // keep their text (golden test above).
+  test("[#1620] D-1620-OMP-RANGE-HINT-1: on OMP the range deny shows read({path:\"<file>:1-200\"}), and that call is allowed", async () => {
+    const { READ_DENY_PATH_RANGE_MESSAGE } = await import("../src/core/policy/read-deny.ts");
+    const { HOOK_FAIL_REDIRECT } = await import("../src/core/contracts/constants.ts");
+    const { INSTRUCTIONS } = await import("../src/prompt/_generated.ts");
+    const { rangedPathSuffix } = await import("../src/core/hooks/dispatch.ts");
+    const omp = getAdapter("omp");
+    const shownRead = (reason) => {
+      const at = reason.indexOf("read({");
+      assert.notEqual(at, -1, "one literal read call: " + reason);
+      return JSON.parse(reason.slice(at + "read(".length, reason.indexOf("})", at) + 1));
+    };
+    const { root, files, done } = ownLayout();
+    try {
+      const pay = (input) => ({ type: "tool_call", sessionId: "s", cwd: root, toolName: "read", input });
+      const d = decide(omp.decode(pay({ path: files.outside })), omp, [], root);
+      assert.equal(d.kind, "deny");
+      assert.equal(d.reason.includes("offset"), false, d.reason);
+      const call = shownRead(d.reason);
+      assert.deepEqual(Object.keys(call), ["path"], "OMP read takes path only: " + d.reason);
+      assert.equal(call.path, files.outside + ":1-200");
+      assert.equal(rangedPathSuffix(call.path), true, call.path);
+      assert.deepEqual(decide(omp.decode(pay(call)), omp, [], root), { kind: "allow" }, "the shown call is allowed");
+      assert.equal(d.reason, READ_DENY_PATH_RANGE_MESSAGE(files.outside, 24000));
+      // the claude-code text stays as it was
+      assert.equal(decide(ev("Read", { file_path: files.outside }, root), CC, [], root).reason, READ_DENY_RANGE_MESSAGE(files.outside, 24000));
+      // a Windows path with a backslash and a quote goes in JSON-escaped, so the shown call parses back to the path
+      const win = 'C:\\Users\\u\\"odd".txt';
+      assert.equal(shownRead(READ_DENY_PATH_RANGE_MESSAGE(win, 300000)).path, win + ":1-200");
+      // same size as the text it replaces, within 4 B (savings do not drop)
+      const fixed = (m) => Buffer.byteLength(m("/p", 1));
+      assert.ok(fixed(READ_DENY_PATH_RANGE_MESSAGE) <= fixed(READ_DENY_RANGE_MESSAGE) + 4, `${fixed(READ_DENY_PATH_RANGE_MESSAGE)} vs ${fixed(READ_DENY_RANGE_MESSAGE)}`);
+      // the hook-fail redirect on OMP names the path range, not offset and limit
+      const fail = failureOutput("omp", pay({ path: files.inside }), new Error("x")).stdout;
+      assert.ok(fail.includes(":1-200"), fail);
+      assert.equal(fail.includes("offset and limit"), false, fail);
+      assert.ok(failureOutput("claude-code", { hook_event_name: "PreToolUse", tool_name: "Read", cwd: root, tool_input: { file_path: files.inside } }, new Error("x")).stdout.includes(HOOK_FAIL_REDIRECT.read.slice(0, 40)));
+      // one startup text for every host (ADR-0007): it names a line range, not one host's parameters
+      assert.equal(INSTRUCTIONS.includes("offset and limit"), false, INSTRUCTIONS);
+      assert.ok(INSTRUCTIONS.includes("line range"), INSTRUCTIONS);
     } finally { done(); }
   });
 });
@@ -1865,6 +1954,17 @@ describe("ADR-0001 PreToolUse routing (ported from v1)", () => {
     for (const c of ["./gradlew build", "gradle test", "mvn package", "./mvnw verify", "sbt compile", "./sbt test"]) assert.equal(kind(c), "deny", c);
   });
 
+  // #1647 D-1647-WIN-LAUNCHER-1: on Windows the build tools and curl/wget are typed with their launcher names
+  // (mvn.cmd, gradlew.bat, curl.exe) or as a quoted Windows path. They are the same commands: the same size-guess
+  // deny, and the same silent-to-file and bounded-sink allows. Other words that only contain the name stay allowed.
+  test("[#1647] D-1647-WIN-LAUNCHER-1: Windows launcher names (.cmd, .bat, .exe, a quoted Windows path) are the same build and curl commands", () => {
+    for (const c of ["mvn.cmd package", "./mvnw.cmd verify", "gradle.bat test", "./gradlew.bat build", "GRADLEW.BAT build", "sbt.bat compile",
+      '"C:\\Program Files\\Maven\\bin\\mvn.cmd" package', "curl.exe -s https://x.io/a.json", "wget.exe -qO- https://x.io/d.json",
+      "sudo mvn.cmd package"]) assert.equal(kind(c), "deny", c);
+    for (const c of ["curl.exe -sL -o out.bin https://x.io/f", "curl.exe -s https://x.io | head -c 200", "curl.exe -s https://x.io | head.exe -c 200",
+      "wget.exe -q -O out.tar https://x.io/f", "echo mvn.cmd", "mvn.cmdx package", "ls gradlew.bat.bak", "notepad.exe build.gradle"]) assert.notEqual(kind(c), "deny", c);
+  });
+
   test("core-routing: build-tool names inside quotes or longer words are not builds", () => {
     for (const c of ['echo "run gradle build later"', "ls gradle-wrapper-config", "echo mvnDocker"]) assert.notEqual(kind(c), "deny", c);
   });
@@ -1965,7 +2065,7 @@ describe("ADR-0008 privacy: network call sites in src (D-PRIVACY-NET-1)", { conc
   const ALLOWED = {
     "src/cli/commands.ts": ['spawnSync("gh"', "spawnSync(npm"], // gh issue create after a keypress (debug report); npm i -g in `context-mode upgrade`
     "src/core/contracts/constants.ts": ["fetch(", "GIT_LS_REMOTE", "GIT_CLONE_ARGS"], // the constants themselves (FETCH_CALL is a deny pattern)
-    "src/core/ops/doctor-env.ts": ["fetch(", "GIT_LS_REMOTE"], // doctor D1: GET registry.npmjs.org/-/package/context-mode/dist-tags; after an npm failure, git ls-remote --tags --refs <release repo> v* (D-DOCTOR-D1-TAGS-1)
+    "src/core/ops/doctor-env.ts": ["fetch(", "GIT_LS_REMOTE"], // doctor D1: GET <the registry npm uses: npm_config_registry or .npmrc, else registry.npmjs.org>/-/package/context-mode/dist-tags (#1645); after an npm failure, git ls-remote --tags --refs <release repo> v* (D-DOCTOR-D1-TAGS-1)
     "src/core/sandbox/fetch.ts": ["node:http", "node:net", "node:tls", "node:dns"], // ctx_index / ctx_fetch of a URL the agent asks for
   };
   const codeLines = (text) => text.split("\n").filter((l) => {

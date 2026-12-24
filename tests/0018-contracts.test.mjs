@@ -99,11 +99,11 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
 
     const VARS = {
       NODE_TOO_OLD: { v: "22.1.0", file: "/opt/node22/bin/node" }, NO_SQLITE: {}, DB_GONE: {}, NO_PROJECT: { kind: "spawn-cwd" },
-      UNKNOWN_FIELD: { f: "query" }, TIMEOUT: { ms: 600000 }, NO_RUNTIME: { lang: "python" },
+      UNKNOWN_FIELD: { f: "query" }, TIMEOUT: { ms: 600000 }, OUTPUT_TOO_LARGE: { bytes: 536870888 }, NO_RUNTIME: { lang: "python" },
       NO_GIT_BASH: {}, FETCH_FAILED: { code: "ENOTFOUND" }, SSRF: { host: "127.0.0.1" }, OUTSIDE_ROOT: { p: "/etc/passwd", root: "/repo" },
       INVALID_ARGS: { field: "offset", action: "drop offset with sort:\"timeline\"" }, ONE_OF_INPUT: { names: "code, file" },
-      SPAWN_FAILED: { detail: "ENOENT" },
-      DB_CORRUPT: {}, SCHEMA_STALE: { found: 2, want: 1 }, NO_GIT_DIR: { path: "/repo" }, NO_HOME: { name: "HOME" },
+      SPAWN_FAILED: { detail: "ENOENT" }, KILLED_BY_SIGNAL: { sig: "SIGKILL" },
+      DB_CORRUPT: {}, SCHEMA_STALE: { found: 2, want: 1 }, STORE_MIGRATING: { found: 2, want: 12 }, NO_GIT_DIR: { path: "/repo" }, NO_HOME: { name: "HOME" },
       // tools-ops additions (impl/07 A-T2)
       PLUGIN_ROOT_MISSING: { agent: "pi", path: "/home/u/.context-mode/plugins/pi/current" }, BUNDLE_HASH_MISMATCH: {},
       CONFIG_PARSE_FAILED: { agent: "codex", path: "/home/u/.codex/config.toml", format: "toml" },
@@ -115,6 +115,7 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
       NO_PROJECT: "Project source spawn-cwd is missing. Fix: run ctx_doctor.",
       UNKNOWN_FIELD: 'Unknown field "query". Fix: use "queries".',
       TIMEOUT: "Timed out after 600000 ms. Fix: pass background: true.",
+      OUTPUT_TOO_LARGE: "Output passed 536870888 bytes, more than one call can index; the command was stopped. Fix: write the output to a file and read it in parts.", // #1611
       NO_RUNTIME: "No python runtime on PATH. Fix: install it or pick another language.",
       NO_GIT_BASH: "Git Bash not found. Fix: install Git for Windows.",
       FETCH_FAILED: "Fetch failed: ENOTFOUND. Fix: check the URL or proxy.",
@@ -123,9 +124,11 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
       INVALID_ARGS: 'Invalid argument offset. Fix: drop offset with sort:"timeline".',
       ONE_OF_INPUT: "Pass exactly one of code, file. Fix: drop the extra field.",
       SPAWN_FAILED: "Failed to start the process: ENOENT. Fix: check the command and PATH.",
+      KILLED_BY_SIGNAL: "Killed by signal SIGKILL: the process started and the signal ended it. Fix: check what sent SIGKILL (the command itself, a memory limit or a timeout tool); the command and PATH are fine.", // #1605
       // store additions (DEVIATIONS D-M1-2)
       DB_CORRUPT: "context.db failed integrity_check. Fix: run ctx_doctor.",
       SCHEMA_STALE: "context.db schema is version 2, expected 1. Fix: run ctx_doctor.",
+      STORE_MIGRATING: "context.db moves from schema version 2 to 12 after this reply. Fix: call the tool again in a moment.", // #1597
       NO_GIT_DIR: "No git repository at /repo. Fix: run context-mode inside a git repository.",
       NO_HOME: "Env var HOME is not set. Fix: set HOME to your home directory.",
       // tools-ops additions (impl/07 §1 Errors, §2 Errors, §6 Errors; A-T2)
@@ -134,8 +137,8 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
       CONFIG_PARSE_FAILED: "codex config at /home/u/.codex/config.toml did not parse as toml. Fix: fix the syntax error and re-run ctx_upgrade.",
     };
 
-    test("ERROR_TEXT has exactly the 21 codes, each one line with '. Fix: ' (A-C6, impl/07 A-T2)", () => {
-      assert.equal(Object.keys(ERROR_TEXT).length, 21);
+    test("ERROR_TEXT has exactly the 24 codes (KILLED_BY_SIGNAL #1605, STORE_MIGRATING #1597, OUTPUT_TOO_LARGE #1611), each one line with '. Fix: ' (A-C6, impl/07 A-T2)", () => {
+      assert.equal(Object.keys(ERROR_TEXT).length, 24);
       assert.deepEqual(Object.keys(ERROR_TEXT).sort(), Object.keys(EXPECTED).sort());
       assert.ok(Object.isFrozen(ERROR_TEXT));
       for (const [code, text] of Object.entries(ERROR_TEXT)) {
@@ -473,7 +476,8 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
       assert.equal(C.PI_GIT_PACKAGE, "git:github.com/mksglu/context-mode@release");
       assert.equal(C.OPENCODE_GIT_SPEC, "git+https://github.com/mksglu/context-mode.git#release");
       // D-R44-UPGRADE-NATIVE-1 (#1309): every agent has its own update command; none names a branch or a dist-tag.
-      assert.equal(C.UPGRADE_HOST_COMMAND.codex, "codex plugin marketplace upgrade context-mode");
+      assert.equal(C.UPGRADE_HOST_COMMAND.codex, "codex plugin marketplace upgrade context-mode && context-mode setup --agents codex"); // #1599
+      assert.equal(C.UPGRADE_HOST_COMMAND.zcode, "zcode plugins update context-mode@context-mode"); // #1598
       assert.equal(C.UPGRADE_HOST_COMMAND.pi, "pi update --extensions");
       assert.equal(C.UPGRADE_HOST_COMMAND.opencode, "opencode plugin update");
       for (const id of AGENT_IDS) {

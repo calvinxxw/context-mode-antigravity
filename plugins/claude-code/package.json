@@ -17,6 +17,8 @@
     ".antigravity-plugin",
     ".claude-plugin",
     ".codex-plugin",
+    ".github",
+    ".omp-plugin",
     ".zcode-plugin",
     "LICENSE",
     "README.md",
@@ -80,5 +82,5 @@
     "url": "git+https://github.com/mksglu/context-mode.git"
   },
   "type": "module",
-  "version": "2.2.22"
+  "version": "2.2.24"
 }

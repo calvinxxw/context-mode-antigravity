@@ -3,7 +3,8 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, existsSync, readFileSync, realpathSync, writeFileSync, chmodSync, readdirSync, mkdirSync, symlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, totalmem } from "node:os";
+import { constants as bufferConstants } from "node:buffer";
 import { join, dirname, delimiter } from "node:path";
 import { test, describe, mock } from "node:test";
 import dc from "node:diagnostics_channel";
@@ -274,6 +275,66 @@ describe("PRD-v2 section 9: ctx_execute", { concurrency: CONC }, () => {
     }
   });
 
+  // #1612 D-1612-BG-TIMEOUT-1: a background run got no lifecycle after the handoff, so timeoutMs bounded only the
+  // launcher's start. An explicit timeoutMs now bounds the background tree (the group the reply's pid leads); without
+  // it the tree runs until it ends, as before (background is the way past EXEC_TIMEOUT_MS: the TIMEOUT fix line).
+  test("[#1612] D-1612-BG-TIMEOUT-1: background with timeoutMs ends its tree at the bound; without timeoutMs it keeps running", async () => {
+    if (process.platform === "win32") return;
+    const root = mkdtempSync(join(tmpdir(), "cm-bg1612-"));
+    const live = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const pids = [];
+    try {
+      const shellOf = async (f) => { for (let i = 0; i < 100 && !existsSync(f); i++) await wait(50); return Number(readFileSync(f, "utf8")); };
+      const boundF = join(root, "bound.pid");
+      const bound = await ctxExecute.handler({ language: "shell", code: `echo $$ > ${boundF}; sleep 30`, background: true, timeoutMs: 1500 }, ctxFor(root));
+      assert.equal(bound.isError, false, bound.text);
+      const boundPid = Number(bound.text.slice(C.BACKGROUND_REPLY_PREFIX.length));
+      const boundShell = await shellOf(boundF);
+      pids.push(boundPid, boundShell);
+      const freeF = join(root, "free.pid");
+      const free = await ctxExecute.handler({ language: "shell", code: `echo $$ > ${freeF}; sleep 30`, background: true }, ctxFor(root));
+      const freePid = Number(free.text.slice(C.BACKGROUND_REPLY_PREFIX.length));
+      pids.push(freePid, await shellOf(freeF));
+      const t0 = Date.now();
+      while ((live(boundPid) || live(boundShell)) && Date.now() - t0 < 6000) await wait(50);
+      assert.equal(live(boundShell), false, "the command a timeoutMs of 1500 bounds is gone");
+      assert.equal(live(boundPid), false, "and the launcher that leads its group");
+      assert.equal(live(freePid), true, "a background run without timeoutMs keeps running");
+    } finally {
+      for (const p of pids) { try { process.kill(-p, "SIGKILL"); } catch {} try { process.kill(p, "SIGKILL"); } catch {} }
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // #1611 D-1611-COLLECT-BOUND-1: runProcess kept every output chunk with no bound. Past V8's longest string no output
+  // can be decoded, indexed or searched (the call failed at toString after holding it all), so collection stops there:
+  // the tree is killed, nothing is kept, and the reply is one line.
+  test("[#1611] D-1611-COLLECT-BOUND-1: runProcess stops a child at maxBytes, keeps nothing and kills its tree", async () => {
+    const MiB = 1024 * 1024;
+    const t0 = Date.now();
+    const r = await runProcess([process.execPath, "-e", `const c = Buffer.alloc(${MiB}, 97); let n = 0; const w = () => { while (n < 64) { n++; if (!process.stdout.write(c)) return process.stdout.once("drain", w); } setTimeout(() => {}, 30000); }; w();`],
+      { cwd: tmpdir(), env: { PATH: process.env.PATH ?? "" }, signal: new AbortController().signal, timeoutMs: 60000, maxBytes: 4 * MiB });
+    assert.equal(r.killed, "output");
+    assert.equal(r.stdout.length + r.stderr.length, 0, "nothing past the bound is kept");
+    assert.ok(Date.now() - t0 < 10000, `stopped at the bound, not the child's end: ${Date.now() - t0} ms`);
+    assert.equal(C.COLLECT_MAX_BYTES, bufferConstants.MAX_STRING_LENGTH);
+  });
+
+  test("[#1611] D-1611-COLLECT-BOUND-1: ctx_execute output past COLLECT_MAX_BYTES is one line, not a failed toString", { skip: totalmem() < 3 * 1024 ** 3 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-1611-"));
+    try {
+      const LIMIT = bufferConstants.MAX_STRING_LENGTH; // the longest string V8 makes; C.COLLECT_MAX_BYTES is this
+      const n = Math.ceil((LIMIT + 1) / (1024 * 1024)) + 1;
+      const code = `const c = Buffer.alloc(1048576, 97); let n = 0; const w = () => { while (n < ${n}) { n++; if (!process.stdout.write(c)) return process.stdout.once("drain", w); } }; w();`;
+      const out = await ctxExecute.handler({ language: "javascript", code }, ctxFor(root));
+      assert.equal(out.isError, true, out.text.slice(0, 200));
+      assert.equal(out.text, formatError("OUTPUT_TOO_LARGE", { bytes: LIMIT }));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   // D-R44-OC-BG-1 (#1310, opencode-2): Bun keeps "--" in execArgv, so the launcher drops it before it adds its own.
   test("[D-R44-OC-BG-1] ctx_execute background:true runs under a host whose execArgv holds the -- separator", async () => {
     if (process.platform === "win32") return;
@@ -281,7 +342,7 @@ describe("PRD-v2 section 9: ctx_execute", { concurrency: CONC }, () => {
     try {
       const mark = join(root, "ran.txt");
       const { LAUNCHER } = await import("../src/core/tools/execute.ts");
-      const r = spawnSync(process.execPath, ["-e", 'process.execArgv.push("--");' + LAUNCHER, "--", "start", "", "/bin/sh", "-c", `echo ok > ${mark}`], { encoding: "utf8" });
+      const r = spawnSync(process.execPath, ["-e", 'process.execArgv.push("--");' + LAUNCHER, "--", "start", "", "0", "/bin/sh", "-c", `echo ok > ${mark}`], { encoding: "utf8" });
       assert.equal(r.status, 0, r.stderr);
       assert.ok(Number.isSafeInteger(Number(r.stdout)), r.stdout);
       for (let i = 0; i < 50 && !existsSync(mark); i++) await new Promise((res) => setTimeout(res, 100));
@@ -587,6 +648,44 @@ describe("PRD-v2 section 9: ctx_batch", { concurrency: CONC }, () => {
     }
   });
 
+  // #1604 D-1604-BATCH-EXITS-1: every non-zero exit is named, not only the last one's, and when the batch stops early the
+  // commands that never started are named by position (the caller holds its list), so "No hits." is not read as "ran".
+  test("[#1604] D-1604-BATCH-EXITS-1 ctx_batch names a non-zero exit before the last command, and the commands a stop left unrun", { skip: process.platform === "win32" && "sh exit codes and kill" }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-1604-"));
+    try {
+      const a = await ctxBatch.handler({ commands: ["echo outA; exit 3", "echo outB"], queries: ["outA", "outB"] }, ctxFor(root));
+      assert.equal(a.isError, false, a.text);
+      assert.ok(a.text.startsWith("exit 3 (command 1)\n"), a.text);
+      const b = await ctxBatch.handler({ commands: ["echo outC; exit 4", "echo outD; exit 5"], queries: ["outC"] }, ctxFor(root));
+      assert.ok(b.text.startsWith("exit 4 (command 1)\nexit 5\n"), b.text);
+      const { runBatch } = await import("../src/core/tools/batch.ts");
+      const c = await runBatch({ commands: ["echo first-1604", "sleep 3600", "echo third-1604", "echo fourth-1604"], queries: ["first-1604"] }, ctxFor(root), 800, C.RETENTION_SIZE_CAP_BYTES);
+      assert.ok(c.text.includes("Not run: commands 3 to 4."), c.text);
+      const ok = await ctxBatch.handler({ commands: ["echo fine-1604"], queries: ["fine-1604"] }, ctxFor(root));
+      assert.ok(!ok.text.includes("exit ") && !ok.text.includes("Not run"), ok.text);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // #1605 D-1605-BATCH-SIGNAL-1: a shell that started and was ended by a signal is named as that, not as a spawn failure.
+  test("[#1605] D-1605-BATCH-SIGNAL-1 ctx_batch and ctx_execute name a signal death, not \"Failed to start the process\"", { skip: process.platform === "win32" && "POSIX signals" }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-1605-"));
+    try {
+      const b = await ctxBatch.handler({ commands: ["kill -9 $$", "echo never-ran-marker"], queries: ["never-ran-marker"] }, ctxFor(root));
+      assert.ok(!b.text.includes("Failed to start the process"), b.text);
+      assert.ok(b.text.includes("Killed by signal SIGKILL: the process started and the signal ended it."), b.text);
+      assert.ok(b.text.includes("Not run: command 2."), b.text);
+      const { ctxExecute } = await import("../src/core/tools/execute.ts");
+      const e = await ctxExecute.handler({ language: "shell", code: "kill -TERM $$" }, ctxFor(root));
+      assert.equal(e.isError, true, e.text);
+      assert.ok(!e.text.includes("Failed to start the process"), e.text);
+      assert.ok(e.text.includes("Killed by signal SIGTERM"), e.text);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("ctx_batch: reply stays inside OUTPUT_CAP and every output byte is indexed", async () => {
     const root = mkdtempSync(join(tmpdir(), "cm-ba7-"));
     try {
@@ -728,6 +827,36 @@ describe("PRD-v2 section 9: runProcess", () => {
     assert.equal(out.stdout.toString("utf8").trim(), "hi");
     assert.equal(out.exitCode, 0);
     assert.equal(out.killed, null);
+  });
+
+  // #1577: with no input the child's stdin was a pipe ended at once, a socket on Unix (libuv socketpair). rg with no
+  // path reads a readable stdin (a file, FIFO or socket) instead of ./, so `rg -l needle_xyz` in ctx_execute and
+  // ctx_batch searched an empty stdin: exit 1, 0 B, no error. D-1577-STDIN-NULL-1: no input -> the null device, as
+  // `< /dev/null` in a terminal; a read still ends at once. Given input is still written and read.
+  test("[#1577] D-1577-STDIN-NULL-1: with no input the child's stdin is the null device; given input still arrives", async () => {
+    const probe = 'const fs = require("node:fs"); const s = fs.fstatSync(0); console.log(JSON.stringify({ char: s.isCharacterDevice(), socket: s.isSocket(), fifo: s.isFIFO(), file: s.isFile(), read: fs.readFileSync(0, "utf8") }))';
+    const run = (stdin) => runProcess([process.execPath, "-e", probe], { cwd: process.cwd(), env: buildChildEnv(process.env), signal: new AbortController().signal, timeoutMs: 10000, ...(stdin === undefined ? {} : { stdin }) });
+    const none = await run();
+    assert.equal(none.exitCode, 0, none.stderr.toString());
+    const got = JSON.parse(none.stdout.toString());
+    assert.equal(got.read, "", "a read of stdin ends at once with nothing");
+    if (process.platform !== "win32") assert.deepEqual(got, { char: true, socket: false, fifo: false, file: false, read: "" }, "stdin is the null device, not a socket");
+    const given = await run("abc");
+    assert.equal(JSON.parse(given.stdout.toString()).read, "abc");
+    const rg = spawnSync("rg", ["--version"], { encoding: "utf8" });
+    if (rg.status !== 0) return; // the E2E half needs ripgrep on PATH
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-1577-")));
+    try {
+      mkdirSync(join(root, "sub"));
+      writeFileSync(join(root, "sub", "a.py"), "needle_xyz = 1\n");
+      const ctx = { project: { projectKey: "1".repeat(16), projectDir: join(root, ".p"), dbPath: join(root, ".p", "context.db"), worktree: root, containmentRoot: root, agent: "pi", source: "env:CLAUDE_PROJECT_DIR" }, sessionId: "s1", turn: 1, signal: new AbortController().signal };
+      const ex = await ctxExecute.handler({ language: "shell", code: "rg -l needle_xyz" }, ctx);
+      assert.equal(ex.text.trim().split("\\").join("/"), "sub/a.py", "ctx_execute: rg with no path searches the working directory");
+      const b = await ctxBatch.handler({ commands: ["rg -l needle_xyz"], queries: ["needle"] }, ctx);
+      assert.ok(b.text.includes("sub/a.py"), "ctx_batch: " + b.text);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("runProcess shell:false never routes through a parent shell string", async () => {

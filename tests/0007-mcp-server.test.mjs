@@ -4,7 +4,7 @@
 import { describe, test, before, after } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
 import assert from "node:assert/strict";
-import { spawnSync, execFileSync } from "node:child_process";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, realpathSync, readdirSync, existsSync, chmodSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -162,6 +162,42 @@ describe("ADR-0004 server entry and exit guard", () => {
     d.sent({ jsonrpc: "2.0", id: 4, result: {} });
     assert.equal(calls.length, 3, "done runs once");
     assert.ok(C.EXIT_DRAIN_MS < C.EXIT_SIGTERM_MS);
+  });
+
+  // #1639: two requests in flight under one id (a multiplexing client) were one entry, so the first reply made the drain
+  // idle and the exit could cut the second reply. #1640: a notification carrying an id (notifications/progress) entered
+  // the set and held the exit the whole EXIT_DRAIN_MS, waiting for a reply notifications never get.
+  test("[#1639 #1640] D-1639-DRAIN-COUNT-1: the drain counts each request with an id, and a notification is never a request", (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { requestDrain } = lifecycle;
+    const calls = [];
+    const d = requestDrain();
+    d.read({ jsonrpc: "2.0", id: 7, method: "tools/call" });
+    d.read({ jsonrpc: "2.0", id: 7, method: "tools/call" });
+    d.whenIdle(() => calls.push("idle-dup"));
+    d.sent({ jsonrpc: "2.0", id: 7, result: {} });
+    assert.deepEqual(calls, [], "one of the two id-7 requests still waits for its reply");
+    d.sent({ jsonrpc: "2.0", id: 7, result: {} });
+    assert.deepEqual(calls, ["idle-dup"]);
+    // a cancel settles one request of the id, not both
+    d.read({ jsonrpc: "2.0", id: 8, method: "tools/call" });
+    d.read({ jsonrpc: "2.0", id: 8, method: "tools/call" });
+    d.read({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 8 } });
+    d.whenIdle(() => calls.push("idle-cancel"));
+    assert.deepEqual(calls, ["idle-dup"]);
+    d.sent({ jsonrpc: "2.0", id: 8, result: {} });
+    assert.deepEqual(calls, ["idle-dup", "idle-cancel"]);
+    // a reply with no request read (or a second reply) never goes below zero
+    d.sent({ jsonrpc: "2.0", id: 8, result: {} });
+    d.read({ jsonrpc: "2.0", id: 9, method: "tools/call" });
+    d.whenIdle(() => calls.push("idle-9"));
+    assert.deepEqual(calls, ["idle-dup", "idle-cancel"], "id 9 still waits");
+    d.sent({ jsonrpc: "2.0", id: 9, result: {} });
+    assert.deepEqual(calls, ["idle-dup", "idle-cancel", "idle-9"]);
+    // #1640: a progress notification with an id is idle at once, no EXIT_DRAIN_MS wait
+    d.read({ jsonrpc: "2.0", id: 5, method: "notifications/progress", params: { progressToken: 1, progress: 1 } });
+    d.whenIdle(() => calls.push("idle-progress"));
+    assert.deepEqual(calls, ["idle-dup", "idle-cancel", "idle-9", "idle-progress"]);
   });
 
   // D-CR2-SID-1: the MCP server uses the session id the hooks journal under, when the host exposes it.
@@ -425,6 +461,40 @@ describe("ADR-0007 call shape on every host", () => {
     const init = await hello(client);
     assert.ok(init.capabilities.experimental?.[SANDBOX_META] !== undefined, JSON.stringify(init.capabilities));
     await client.close();
+  });
+
+  // #1642: serverInfo said version "dev" in every install. The bundle's own package.json holds the installed version
+  // (ctx_doctor D1 reads it), so initialize names it.
+  test("[#1642] D-1642-SERVER-VERSION-1: initialize names the bundle's package.json version in serverInfo", async (t) => {
+    const client = codexClient(repo);
+    t.after(() => client.kill());
+    const init = await hello(client);
+    const { readFileSync: readText } = await import("node:fs");
+    const want = JSON.parse(readText(join(bundleDir, "package.json"), "utf8")).version;
+    assert.equal(init.serverInfo?.version, want, JSON.stringify(init.serverInfo));
+    assert.notEqual(want, "dev");
+    await client.close();
+  });
+
+  // #1641: resolveAgent re-runs per tool call (A3), and printed "context-mode: unknown --agent <x>" on each one, so a
+  // long session with a mistyped value filled stderr with one line per call. The line goes out once per value.
+  test("[#1641] D-1641-AGENT-ONCE-1: an unknown --agent is reported once, however many tool calls follow", { timeout: 60000 }, async () => {
+    const { spawn } = await import("node:child_process");
+    const child = spawn(process.execPath, [join(bundleDir, "server.mjs"), "--agent", "bogus"], { cwd: repo, env: { ...process.env, HOME: root, USERPROFILE: root, CLAUDE_PROJECT_DIR: repo }, stdio: ["pipe", "pipe", "pipe"] });
+    let err = "";
+    let out = "";
+    child.stderr.on("data", (d) => { err += d; });
+    child.stdout.on("data", (d) => { out += d; });
+    const frames = [{ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" } } },
+      { jsonrpc: "2.0", method: "notifications/initialized" },
+      ...[2, 3, 4].map((id) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "ctx_stats", arguments: {} } }))];
+    for (const f of frames) child.stdin.write(JSON.stringify(f) + "\n");
+    for (const end = Date.now() + 30000; out.split("\n").filter((l) => l.includes('"id":4')).length === 0 && Date.now() < end; ) await new Promise((r) => setTimeout(r, 50));
+    child.stdin.end();
+    await new Promise((r) => child.once("exit", r));
+    assert.ok(out.includes('"id":4'), "the calls were answered: " + out.slice(0, 400));
+    const lines = err.split("\n").filter((l) => l.includes("unknown --agent bogus"));
+    assert.equal(lines.length, 1, err);
   });
 
   test("codex native plugin: started in the plugin dir, a relative path resolves in the _meta workspace (ctx_index application.log)", async (t) => {
@@ -931,6 +1001,31 @@ describe("ADR-0007 call shape on every host", () => {
     await client.close();
   });
 
+  // #1633: the session id guard took "\\" (on POSIX a plain file name character, so a folder named "a\\b" with the
+  // scratchpad layout under it was granted), and a claude-<uid> folder this uid owns but cannot list threw out of the
+  // call (readdirSync), so a path= call outside the project failed with an internal error, not the boundary line.
+  const AS_USER = posixOnly.skip || (process.getuid() === 0 && "a root user lists every folder");
+  test("[#1633] D-1633-SCRATCHPAD-GUARD-1: a session id with a backslash gets no scratchpad, and an unlistable user folder is no scratchpad", { skip: AS_USER }, async (t) => {
+    const s = ccScratch(t, "a\\b", "log.md", "# Log\n");
+    let client = await ccClient(t, s.env);
+    let res = await ccCall(client, "ctx_index", { path: join(s.pad, "log.md") }, [repo]);
+    await client.close();
+    assert.equal(res.r.isError, true, "a backslash id is never a Claude Code session id: " + res.r.content[0].text);
+    const u = ccScratch(t, "sess-1633", "log.md", "# Log\n");
+    const userDir = join(u.tmpRoot, `claude-${process.getuid()}`);
+    client = await ccClient(t, u.env);
+    chmodSync(userDir, 0o300);
+    try {
+      res = await ccCall(client, "ctx_index", { path: join(u.tmpRoot, "loose.md") }, [repo]);
+    } finally {
+      chmodSync(userDir, 0o700);
+      await client.close();
+    }
+    assert.equal(res.r.isError, true, res.r.content[0].text);
+    assert.equal(res.r.content[0].text.includes("Internal error"), false, "the boundary line, not an internal error: " + res.r.content[0].text);
+    assert.ok(oneLine(res.r.content[0].text), res.r.content[0].text);
+  });
+
   // #1491: Claude Code 2.1.337 and later (2.1.346 in the report) can put the scratchpad at
   // <CLAUDE_CODE_TMPDIR or /tmp>/claude-<uid>/s/<12 digits>/scratchpad instead. The 12 digits come from the session id;
   // Claude Code 2.1.337 cli: b8t(sid) = String(sha256(sid.toLowerCase()).readBigUInt64BE() % 10n**12n).padStart(12, "0").
@@ -1113,6 +1208,32 @@ describe("ADR-0007 call shape on every host", () => {
     await client.close();
   });
 
+  // #1646 D-1646-COPILOT-SESSION-CWD-1: Copilot CLI (1.0.129, probed live) starts a plugin's MCP server in the plugin dir
+  // (cwd ${PLUGIN_ROOT}), lists no roots and sends no workspace in _meta; the session's folder is the env var
+  // COPILOT_SESSION_CWD. A copilot-cli server spawned in its own bundle dir takes that folder as the project; without it
+  // the bundle dir is still never a project (NO_PROJECT).
+  test("[#1646] D-1646-COPILOT-SESSION-CWD-1: copilot-cli started in its bundle dir takes COPILOT_SESSION_CWD as the project", { timeout: 60000 }, async (t) => {
+    const work = join(root, "ws-1646");
+    mkdirSync(work);
+    execFileSync("git", ["init", "-q", work]);
+    writeFileSync(join(work, "notes-1646.md"), "# Notes\nthe workspace file of #1646\n");
+    const base = { HOME: root, USERPROFILE: root, PATH: process.env.PATH ?? "" };
+    const client = spawnBundle(join(bundleDir, "server.mjs"), { ...base, COPILOT_SESSION_CWD: work }, ["--agent", "copilot-cli"], { cwd: bundleDir });
+    t.after(() => client.kill());
+    await hello1529(client, "copilot-cli");
+    const idx = await client.request("tools/call", { name: "ctx_index", arguments: { path: "notes-1646.md" } });
+    assert.notEqual(idx.isError, true, idx.content[0].text);
+    const doc = await client.request("tools/call", { name: "ctx_doctor", arguments: {} });
+    assert.ok(doc.content[0].text.includes("| D7 project and worktree | PASS |"), doc.content[0].text);
+    await client.close();
+    const bare = spawnBundle(join(bundleDir, "server.mjs"), base, ["--agent", "copilot-cli"], { cwd: bundleDir });
+    t.after(() => bare.kill());
+    await hello1529(bare, "copilot-cli");
+    const none = await bare.request("tools/call", { name: "ctx_index", arguments: { content: "one line", source: "t-1646" } });
+    assert.equal(none.content[0].text, ERROR_TEXT.NO_PROJECT.replace("<kind>", "arg:--agent+cwd"), "no session folder: still no project");
+    await bare.close();
+  });
+
   // D-WIN-EXIT-1 (CI runs 48820781929, 48527793063: "bundle did not exit in 2000ms" on windows-latest). The trace of all 31
   // red probe runs: stdin EOF, then shutdown's closeDb ran PRAGMA wal_checkpoint(PASSIVE) and the last-connection close,
   // each a sync fsync on the main thread; a throttled runner disk took 0.38-4.9 s, past GP9 "exit < 2 s"
@@ -1179,6 +1300,35 @@ describe("ADR-0007 call shape on every host", () => {
     }
   });
 
+  // #1581: a frame over the SDK transport's 10 MB read cap closed the transport, which stopped reading the stdin copy
+  // (D-1561-EXIT-DRAIN-1); the pipe's backpressure then held process.stdin, so its 'end' never came and the exit guard
+  // never ran: no reply, no log, no exit. A transport that closes under the server now stops the server, and the cause
+  // goes to stderr.
+  test("[#1581] D-1581-TRANSPORT-LOST-1: a frame over the read cap ends the server with the cause on stderr, stdin still open", { timeout: 60000 }, async () => {
+    const work = join(root, "oversize-frame");
+    mkdirSync(work);
+    execFileSync("git", ["init", "-q", work]);
+    const child = spawn(process.execPath, [join(bundleDir, "server.mjs"), "--agent", "claude-code"], {
+      cwd: work, env: { ...process.env, HOME: root, USERPROFILE: root }, stdio: ["pipe", "pipe", "pipe"],
+    });
+    child.stdin.on("error", () => {}); // the server stops reading: the rest of the big write fails
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d) => { out += d; });
+    child.stderr.on("data", (d) => { err += d; });
+    const exited = new Promise((resolve) => child.once("exit", (code, signal) => resolve({ code, signal })));
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "oversize", version: "0" } } }) + "\n");
+    for (const end = Date.now() + 20000; !out.includes('"id":1') && Date.now() < end; ) await new Promise((r) => setTimeout(r, 25));
+    assert.ok(out.includes('"id":1'), "initialize reply: " + out + err);
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "ctx_index", arguments: { content: "x".repeat(11 * 1024 * 1024), source: "big" } } }) + "\n");
+    const t0 = Date.now();
+    const done = await Promise.race([exited, new Promise((r) => setTimeout(() => r(null), 15000))]);
+    if (done === null) child.kill("SIGKILL");
+    assert.notEqual(done, null, "the server is still running 15 s after the frame, with stdin open (stderr: " + err.slice(0, 300) + ")");
+    assert.ok(Date.now() - t0 < 1000 + C.EXIT_SIGTERM_MS * 2, "exit took " + (Date.now() - t0) + " ms");
+    assert.ok(err.includes("context-mode: MCP transport"), "stderr names the cause: " + err.slice(0, 300));
+  });
+
   // D-WIN-EXIT-1 open item, T-F5 (CI probe run 49312616594: 1 in 350 Windows closes over 2000 ms). The trace of all 4 slow
   // closes: the own-call journal row of a cancelled ctx_execute was in its COMMIT (one WAL fsync, synchronous FULL) when
   // stdin EOF came; that COMMIT took 1.6-4.6 s on the main thread, so 'end' and SIGTERM waited for it. The preload stands
@@ -1226,6 +1376,53 @@ describe("ADR-0007 call shape on every host", () => {
     } finally {
       db.close();
     }
+  });
+
+  // #1614 D-1614-JOURNAL-WAIT-1: the reply waited on its own journal row with no clock, so a writer thread stuck in its
+  // COMMIT (a stalled disk, a wedged worker) left the call unanswered and its computed reply lost. The preload stands in
+  // for that writer: the COMMIT of the ctx_index row sleeps 20 s. The reply goes out once the bound passes, unchanged,
+  // and the row still lands when the writer comes back.
+  test("[#1614] D-1614-JOURNAL-WAIT-1: a stuck journal writer bounds the reply wait; the reply is intact and the row lands later", { timeout: 90000 }, async (t) => {
+    const work = join(root, "journal-stall");
+    mkdirSync(work);
+    execFileSync("git", ["init", "-q", work]);
+    const STALL_MS = 20000;
+    const preload = join(root, "stuck-journal-commit.mjs");
+    writeFileSync(preload, [
+      "import { DatabaseSync, StatementSync } from 'node:sqlite';",
+      "let row = false;",
+      "const nap = new Int32Array(new SharedArrayBuffer(4));",
+      "const run = StatementSync.prototype.run;",
+      "StatementSync.prototype.run = function (...a) { if (this.sourceSQL.startsWith('INSERT INTO events') && a[4] === 'ctx_index') row = true; return run.apply(this, a); };",
+      "const exec = DatabaseSync.prototype.exec;",
+      `DatabaseSync.prototype.exec = function (sql) { if (row && sql === 'COMMIT') { row = false; Atomics.wait(nap, 0, 0, ${STALL_MS}); } return exec.call(this, sql); };`,
+    ].join("\n"));
+    const env = { HOME: root, USERPROFILE: root, NODE_OPTIONS: "--import=" + pathToFileURL(preload).href };
+    const projects = join(root, ".context-mode", "projects");
+    const had = existsSync(projects) ? readdirSync(projects) : [];
+    const client = spawnBundle(join(bundleDir, "server.mjs"), env, ["--agent", "opencode"], { cwd: work });
+    t.after(() => client.kill());
+    await client.request("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "journal-stall", version: "0" } });
+    const t0 = Date.now();
+    const r = await client.request("tools/call", { name: "ctx_index", arguments: { content: "JOURNAL_STALL_CANARY value=1614", source: "stall" } });
+    const ms = Date.now() - t0;
+    assert.notEqual(r.isError, true, r.content[0].text);
+    assert.ok(r.content[0].text.startsWith("Indexed 1 source(s)"), r.content[0].text);
+    const BOUND_MS = 2 * C.DB_TIMEOUT_MS; // past twice SQLite's busy wait the writer is stuck, not busy
+    assert.ok(ms >= BOUND_MS - 500 && ms < STALL_MS - 2000, `the reply waits the bound, not the stuck COMMIT: ${ms} ms`);
+    assert.equal(C.JOURNAL_REPLY_WAIT_MS, BOUND_MS);
+    const key = readdirSync(projects).filter((d) => !had.includes(d));
+    assert.equal(key.length, 1, key.join(","));
+    const { DatabaseSync } = await import("node:sqlite");
+    let n = 0;
+    for (const end = Date.now() + STALL_MS + 15000; n === 0 && Date.now() < end; await new Promise((res) => setTimeout(res, 250))) {
+      const db = new DatabaseSync(join(projects, key[0], "context.db"), { readOnly: true });
+      try { n = db.prepare("SELECT count(*) AS n FROM events WHERE tool = 'ctx_index'").get().n; } finally { db.close(); }
+    }
+    assert.equal(n, 1, "the row lands when the writer comes back");
+    const again = await client.request("tools/call", { name: "ctx_search", arguments: { queries: ["JOURNAL_STALL_CANARY"] } });
+    assert.ok(again.content[0].text.includes("value=1614"), again.content[0].text);
+    await client.close();
   });
 
   // D-ORPHAN-WAL-1 (tester, published next.34): "With the main DB deliberately removed and WAL left, doctor just repeats

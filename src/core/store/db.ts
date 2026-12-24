@@ -117,7 +117,7 @@ function createAtomically(sqlite: SqliteModule, path: string): void {
       // D-1501-BUN-VNODE-1: the temp name is new, so user_version is 0. No statement runs on this
       // handle: under Bun 1.4.3 node:sqlite a prepared statement outlives close() and the next open
       // of the published file fails with SQLITE_IOERR_VNODE ("disk I/O error").
-      applyMigrations(raw, 0);
+      applyMigrations(raw, 0, { privateFile: true });
     } finally {
       raw.close(); // last connection: SQLite checkpoints and removes the temp -wal/-shm
     }
@@ -195,9 +195,12 @@ export async function openDb(project: ProjectContext, opts?: { readOnly?: boolea
       raw = openReadOnly(sqlite, path);
     } else {
       raw = openWritable(sqlite, path, opts?.inHook === true || inCall);
-      if (inCall) {
+      if (inCall || opts?.inHook === true) {
         const at = readUserVersion(raw);
-        if (at < SCHEMA_VERSION) markPending(path, at);
+        if (inCall && at < SCHEMA_VERSION) markPending(path, at);
+        // #1597 D-1597-REBUILD-DEFER-1: the open stopped before a step that rebuilds the chunk tables; no read or write
+        // works on this version. A hook spools (isBusy); a plain open or the after-reply build runs the steps.
+        if (!readable(at)) { raw.close(); throw new CtxError("STORE_MIGRATING", { found: at, want: SCHEMA_VERSION }); }
       }
     }
     return { raw, projectKey: project.projectKey, path, ...(opts?.readOnly === true ? { readOnly: true } : {}) };
