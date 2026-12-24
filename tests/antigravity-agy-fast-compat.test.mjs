@@ -8,6 +8,7 @@ import { decode, POST_CHECK_TOOL_NAMES, POST_EDIT_TOOL_NAMES, PRE_CONTEXT_TOOL_N
 import { getAdapter } from "../src/adapters/table.ts";
 import { ANTIGRAVITY_DOC_RANGE_MAX_LINES, ANTIGRAVITY_DOC_READ_CAP, ANTIGRAVITY_EXEC_TIMEOUT_MS, ANTIGRAVITY_READ_CAP, ANTIGRAVITY_TRANSCRIPT_RANGE_MAX_LINES, OUTPUT_CAP } from "../src/core/contracts/constants.ts";
 import { handleHook } from "../src/core/hooks/dispatch.ts";
+import { failureOutput } from "../src/core/hooks/fallback.ts";
 import { readSessionEvents } from "../src/core/journal/read.ts";
 import { composeMatcher } from "../src/core/ops/doctor-config.ts";
 import { decide } from "../src/core/policy/decide.ts";
@@ -15,6 +16,7 @@ import { readAntigravityContext, writeAntigravityContext } from "../src/core/pro
 import { resolveProject } from "../src/core/project/resolve.ts";
 import { closeDb, openDb } from "../src/core/store/db.ts";
 import { ctxExecute } from "../src/core/tools/execute.ts";
+import { ANTIGRAVITY_INSTRUCTIONS } from "../src/entries/server.ts";
 
 function tmp(t) {
   const dir = mkdtempSync(path.join(tmpdir(), "cm-agy-compat-"));
@@ -785,5 +787,169 @@ describe("Antigravity × agy-fast compatibility patches", () => {
     } finally {
       closeDb(db);
     }
+  });
+
+  test("Patch K: Antigravity PostToolUse matcher skips read-only tools while PreToolUse keeps them", () => {
+    const row = getAdapter("antigravity");
+    const preRe = new RegExp(buildMatcher(row, "PreToolUse"));
+    const postRe = new RegExp(buildMatcher(row, "PostToolUse"));
+    assert.equal(buildMatcher(row, "PostToolUse"), composeMatcher(row, "PostToolUse"));
+
+    for (const readOnly of ["read_file", "view_file", "grep_search", "read_url_content"]) {
+      assert.equal(preRe.test(readOnly), true, `PreToolUse must match ${readOnly}`);
+      assert.equal(postRe.test(readOnly), false, `PostToolUse must skip read-only ${readOnly}`);
+    }
+    for (const tracked of ["run_command", "edit_file", "write_file", "mcp_agy-fast_fast_apply_edits", "mcp_agy-fast_fast_run_checks", "call_mcp_tool", "mcp_context-mode_ctx_execute"]) {
+      assert.equal(postRe.test(tracked), true, `PostToolUse must match ${tracked}`);
+    }
+  });
+
+  test("Patch L: Antigravity MCP instructions avoid Claude-only wording and PostToolUse-replace claims", () => {
+    assert.ok(ANTIGRAVITY_INSTRUCTIONS.includes("StartLine/EndLine"), ANTIGRAVITY_INSTRUCTIONS);
+    assert.ok(ANTIGRAVITY_INSTRUCTIONS.includes("ctx_index"), ANTIGRAVITY_INSTRUCTIONS);
+    assert.ok(ANTIGRAVITY_INSTRUCTIONS.includes("ctx_execute"), ANTIGRAVITY_INSTRUCTIONS);
+    assert.ok(!ANTIGRAVITY_INSTRUCTIONS.includes("offset and limit"), ANTIGRAVITY_INSTRUCTIONS);
+    assert.ok(!ANTIGRAVITY_INSTRUCTIONS.includes("cut to its best-matching parts"), ANTIGRAVITY_INSTRUCTIONS);
+  });
+
+  test("Patch M: ByteOffset code continuation, workspace GEMINI.md <=24 KB rule cap, and fallback parity", (t) => {
+    const work = tmp(t);
+    const agyRow = getAdapter("antigravity");
+
+    const hugeCode = path.join(work, "big.ts");
+    writeFileSync(hugeCode, "const x = 1;\n".repeat(4500)); // ~58 KB
+    const bigDoc = path.join(work, "spec.md");
+    writeFileSync(bigDoc, "doc line\n".repeat(3000)); // ~27 KB
+    const geminiOk = path.join(work, "GEMINI.md");
+    writeFileSync(geminiOk, "rule line\n".repeat(2200)); // 22 KB (<= 24 KB rule cap)
+    const transcript = path.join(work, "transcript.jsonl");
+    writeFileSync(transcript, '{"k":1}\n'.repeat(3000)); // ~24 KB
+
+    // ByteOffset > 0 allows code continuation over 46 KB
+    assert.equal(decide(decode({
+      hookEventName: "PreToolUse",
+      conversationId: "c-bo",
+      cwd: work,
+      toolCall: { name: "read_file", args: { Path: hugeCode, ByteOffset: 46080 } },
+    }), agyRow, [], work).kind, "allow");
+
+    // ByteOffset does NOT bypass >20 KB in-workspace doc guard
+    assert.equal(decide(decode({
+      hookEventName: "PreToolUse",
+      conversationId: "c-bo",
+      cwd: work,
+      toolCall: { name: "read_file", args: { Path: bigDoc, ByteOffset: 1000 } },
+    }), agyRow, [], work).kind, "deny");
+
+    // Workspace-root GEMINI.md within Antigravity's 24 KB rule cap passes whole
+    assert.equal(decide(decode({
+      hookEventName: "PreToolUse",
+      conversationId: "c-bo",
+      cwd: work,
+      toolCall: { name: "read_file", args: { Path: geminiOk } },
+    }), agyRow, [], work).kind, "allow");
+
+    // fallback.ts mirrors doc (>20 KB / >250 lines), transcript (>50 lines), GEMINI.md, and ByteOffset parity
+    const fbDocDeny = JSON.parse(failureOutput("antigravity", {
+      hookEventName: "PreToolUse",
+      cwd: work,
+      toolCall: { name: "read_file", args: { Path: bigDoc, StartLine: 1, EndLine: 400 } },
+    }, new Error("boom"), work).stdout);
+    assert.equal(fbDocDeny.decision, "deny");
+
+    const fbDocAllow = JSON.parse(failureOutput("antigravity", {
+      hookEventName: "PreToolUse",
+      cwd: work,
+      toolCall: { name: "read_file", args: { Path: bigDoc, StartLine: 1, EndLine: 200 } },
+    }, new Error("boom"), work).stdout);
+    assert.equal(fbDocAllow.decision, "allow");
+
+    const fbTrDeny = JSON.parse(failureOutput("antigravity", {
+      hookEventName: "PreToolUse",
+      cwd: work,
+      toolCall: { name: "read_file", args: { Path: transcript, StartLine: 1, EndLine: 100 } },
+    }, new Error("boom"), work).stdout);
+    assert.equal(fbTrDeny.decision, "deny");
+
+    const fbByteOffsetAllow = JSON.parse(failureOutput("antigravity", {
+      hookEventName: "PreToolUse",
+      cwd: work,
+      toolCall: { name: "read_file", args: { Path: hugeCode, ByteOffset: 46080 } },
+    }, new Error("boom"), work).stdout);
+    assert.equal(fbByteOffsetAllow.decision, "allow");
+
+    const fbGeminiAllow = JSON.parse(failureOutput("antigravity", {
+      hookEventName: "PreToolUse",
+      cwd: work,
+      toolCall: { name: "read_file", args: { Path: geminiOk } },
+    }, new Error("boom"), work).stdout);
+    assert.equal(fbGeminiAllow.decision, "allow");
+  });
+
+  test("Patch N: agy-fast --cli local search/edit subcommands do not false-positive on inlineHttp", (t) => {
+    const work = tmp(t);
+    const agyRow = getAdapter("antigravity");
+
+    assert.equal(decide(decode({
+      hookEventName: "PreToolUse",
+      conversationId: "c-cli",
+      cwd: work,
+      toolCall: { name: "run_command", args: { CommandLine: 'agy-fast-mcp --cli search --text "requests.get("' } },
+    }), agyRow, [], work).kind, "allow");
+
+    assert.equal(decide(decode({
+      hookEventName: "PreToolUse",
+      conversationId: "c-cli",
+      cwd: work,
+      toolCall: {
+        name: "run_command",
+        args: { CommandLine: 'node "C:/Users/me/.gemini/config/plugins/agy-fast/dist/mcp-server.mjs" --cli edit --path a.ts --old "fetch(\'https://api.example.com\')" --new "ok"' },
+      },
+    }), agyRow, [], work).kind, "allow");
+
+    // External inline HTTP outside local search/edit CLI subcommands stays denied
+    assert.equal(decide(decode({
+      hookEventName: "PreToolUse",
+      conversationId: "c-cli",
+      cwd: work,
+      toolCall: { name: "run_command", args: { CommandLine: 'agy-fast-mcp --cli check "node -e \\"fetch(\'https://example.com\')\\""' } },
+    }), agyRow, [], work).kind, "deny");
+  });
+
+  test("Patch O: PostToolUse journals apply_edits verify command alongside edit rows", async (t) => {
+    const work = tmp(t);
+    const dataDir = tmp(t);
+    const env = { ...process.env, CONTEXT_MODE_DATA_DIR: dataDir };
+    const sessionId = "agy-apply-verify-session";
+
+    await handleHook("antigravity", {
+      hookEventName: "PostToolUse",
+      conversationId: sessionId,
+      cwd: work,
+      toolCall: {
+        name: "mcp_agy-fast_fast_apply_edits",
+        args: {
+          cwd: work,
+          edits: [{ path: "src/app.ts", hunks: [{ target: "a", replacement: "b" }] }],
+          verify: "npm run typecheck",
+        },
+      },
+    }, env);
+
+    const project = resolveProject("antigravity", { env, cwd: work, argv: [] });
+    let events = [];
+    for (let i = 0; i < 20; i++) {
+      const db = await openDb(project);
+      try {
+        events = readSessionEvents(db, sessionId);
+      } finally {
+        closeDb(db);
+      }
+      if (events.length >= 2) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.deepEqual(events.map((e) => `${e.kind}:${e.tool}`).sort(), ["cmd:Bash", "edit:Edit"]);
+    assert.equal(events.find((e) => e.kind === "edit")?.path, path.resolve(work, "src/app.ts"));
+    assert.ok(events.find((e) => e.kind === "cmd")?.key?.includes("typecheck"));
   });
 });

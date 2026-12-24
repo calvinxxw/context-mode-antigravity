@@ -35702,9 +35702,9 @@ function canonicalName(name, ownPrefix) {
   if (name.startsWith(ownPrefix)) return name.slice(ownPrefix.length);
   if (!name.startsWith(MCP_PREFIX)) return name;
   const rest = name.slice(MCP_PREFIX.length);
-  const sep5 = rest.indexOf(MCP_SEP);
-  if (sep5 < 0) return name;
-  return "mcp:" + rest.slice(0, sep5) + ":" + rest.slice(sep5 + MCP_SEP.length);
+  const sep6 = rest.indexOf(MCP_SEP);
+  if (sep6 < 0) return name;
+  return "mcp:" + rest.slice(0, sep6) + ":" + rest.slice(sep6 + MCP_SEP.length);
 }
 function outputOf(resp) {
   if (resp === void 0) return "";
@@ -36223,9 +36223,9 @@ function canonicalName4(name) {
   if (Object.hasOwn(NATIVE_TO_CANONICAL4, name)) return NATIVE_TO_CANONICAL4[name];
   if (!name.startsWith(MCP_PREFIX2)) return name;
   const rest = name.slice(MCP_PREFIX2.length);
-  const sep5 = rest.indexOf(MCP_SEP2);
-  if (sep5 <= 0 || sep5 === rest.length - 1) return name;
-  return "mcp:" + rest.slice(0, sep5) + ":" + rest.slice(sep5 + MCP_SEP2.length);
+  const sep6 = rest.indexOf(MCP_SEP2);
+  if (sep6 <= 0 || sep6 === rest.length - 1) return name;
+  return "mcp:" + rest.slice(0, sep6) + ":" + rest.slice(sep6 + MCP_SEP2.length);
 }
 var isNum2 = (v) => typeof v === "number" && Number.isFinite(v);
 function policyInput(name, canonical, input2) {
@@ -36357,9 +36357,9 @@ function canonicalName5(name) {
   if (Object.hasOwn(NATIVE_TO_CANONICAL5, name)) return NATIVE_TO_CANONICAL5[name];
   if (!name.startsWith(MCP_PREFIX3)) return name;
   const rest = name.slice(MCP_PREFIX3.length);
-  const sep5 = rest.indexOf(MCP_SEP3);
-  if (sep5 <= 0 || sep5 === rest.length - 1) return name;
-  return "mcp:" + rest.slice(0, sep5) + ":" + rest.slice(sep5 + MCP_SEP3.length);
+  const sep6 = rest.indexOf(MCP_SEP3);
+  if (sep6 <= 0 || sep6 === rest.length - 1) return name;
+  return "mcp:" + rest.slice(0, sep6) + ":" + rest.slice(sep6 + MCP_SEP3.length);
 }
 function readResult5(resp) {
   const text = resp === void 0 ? "" : typeof resp === "string" ? resp : JSON.stringify(resp);
@@ -36656,9 +36656,9 @@ function canonicalName6(name, args, event) {
   if (Object.hasOwn(NATIVE_TO_CANONICAL8, name)) return NATIVE_TO_CANONICAL8[name];
   if (!name.startsWith(MCP_PREFIX4)) return name;
   const rest = name.slice(MCP_PREFIX4.length);
-  const sep5 = rest.indexOf(MCP_SEP4);
-  if (sep5 <= 0 || sep5 === rest.length - 1) return name;
-  return "mcp:" + rest.slice(0, sep5) + ":" + rest.slice(sep5 + MCP_SEP4.length);
+  const sep6 = rest.indexOf(MCP_SEP4);
+  if (sep6 <= 0 || sep6 === rest.length - 1) return name;
+  return "mcp:" + rest.slice(0, sep6) + ":" + rest.slice(sep6 + MCP_SEP4.length);
 }
 function parseRecordItem(item) {
   if (isRecord3(item)) return item;
@@ -36690,6 +36690,17 @@ function extractRunChecksCommand(args) {
     if (cmd !== void 0) parts.push(cmd);
   }
   return parts.length > 0 ? parts.join(" && ") : void 0;
+}
+function extractVerifyCommand(args) {
+  const raw = own3(args, "verify");
+  const direct = str(raw);
+  if (direct !== void 0) return direct.trim() || void 0;
+  const rec = parseRecordItem(raw);
+  if (rec !== null) {
+    const cmd = str(own3(rec, "command"));
+    if (cmd !== void 0) return cmd.trim() || void 0;
+  }
+  return void 0;
 }
 function extractBatchEditPaths(args) {
   let editsRaw = own3(args, "edits");
@@ -36745,6 +36756,8 @@ function normalizeInput(name, canonical, args) {
       out.file_paths = batchPaths;
       if (own3(out, "file_path") === void 0) out.file_path = batchPaths[0];
     }
+    const verifyCmd = extractVerifyCommand(effectiveArgs);
+    if (verifyCmd !== void 0 && own3(out, "verify_command") === void 0) out.verify_command = verifyCmd;
   }
   return out;
 }
@@ -39064,7 +39077,7 @@ function UNSUPPORTED_HOST_LINE(name) {
 }
 function segmentsOf(dir) {
   let parts = [dir];
-  for (const sep5 of V1_PATH_SEPS) parts = parts.flatMap((p) => p.split(sep5));
+  for (const sep6 of V1_PATH_SEPS) parts = parts.flatMap((p) => p.split(sep6));
   return parts;
 }
 function hasRun(parts, run) {
@@ -42225,6 +42238,7 @@ function sweepDeadProjects(configDir) {
 
 // src/prompt/_generated.ts
 var INSTRUCTIONS = "context-mode keeps large output out of the conversation.\n\nWhen a step counts, sums, filters or finds something in over about 20 lines of data (logs, test or build output, big JSON or CSV, long files, web pages), use ctx_execute and print only the answer, not a raw Bash or Read result.\n\nA large tool result is indexed and cut to its best-matching parts; ctx_search finds the rest. A large file's Read is denied: read a line range, or ctx_execute with file set. Use normal tools for small output and edits.\n";
+var ANTIGRAVITY_INSTRUCTIONS = "context-mode keeps large output out of the conversation.\n\nUse ctx_index and ctx_search for large reference docs or manuals, and use ctx_execute (printing only the answer) for large logs, JSON, CSV, external HTTP fetches, heavy builds, or noisy command output.\n\nWhen a file read is denied as too large, read code in targeted StartLine/EndLine ranges or use ctx_execute with file set. Use normal tools for code files within the read limit, small command output, and edits.\n";
 var TOOL_DESCRIPTIONS = Object.freeze({
   ctx_execute: 'Example: `ctx_execute({language:"shell",code:"git log --oneline -5"})`. Required: language, code.\nWrite code that prints only the answer, not the raw data. Runs code on the host as the user, in the project directory (shell, powershell, javascript, typescript, python, or another runtime on PATH); only what the code prints comes back. For a large file, set `file` to its local path: the code gets it in the CTX_FILE environment variable. Set `intent` when output may be large: the matching sections come back and the full output is indexed for ctx_search. `timeoutMs` defaults to and caps at 600000; then the whole process tree is killed.',
   ctx_batch: 'Example: `ctx_batch({commands:["git log --oneline -5"],queries:["recent changes"]})`. Required: commands, queries.\nRuns several shell commands, then answers several search queries over their combined output, in one call. Use it to collect facts from more than one command at once, for example test results plus recent commits, when you need specific answers rather than the full text. Returns the matching sections and a one-line footer.',
@@ -43473,7 +43487,7 @@ var ctxBatch = Object.freeze({
 
 // src/core/tools/doctor.ts
 import { readdirSync as readdirSync10, readFileSync as readFileSync16, existsSync as existsSync18 } from "node:fs";
-import { basename as basename5, join as join21 } from "node:path";
+import { basename as basename6, join as join21 } from "node:path";
 
 // src/core/ops/doctor-config.ts
 import { existsSync as existsSync12, readdirSync as readdirSync8, readFileSync as readFileSync12 } from "node:fs";
@@ -46009,8 +46023,8 @@ function replaceToml(text, doc, path9, value) {
   let out = text;
   for (const [s, e, put] of cuts) out = out.slice(0, s) + put + out.slice(e);
   if (owned.length > 0 || block === "") return out;
-  const sep5 = out === "" ? "" : out.endsWith("\n\n") ? "" : out.endsWith("\n") ? "\n" : "\n\n";
-  return out + sep5 + block;
+  const sep6 = out === "" ? "" : out.endsWith("\n\n") ? "" : out.endsWith("\n") ? "\n" : "\n\n";
+  return out + sep6 + block;
 }
 var tableLike = (v) => v === void 0 || isPlainObject4(v);
 function setTomlText(text, path9, value) {
@@ -46051,7 +46065,7 @@ function serverScript() {
 function isNodeCommand(command) {
   if (typeof command !== "string") return false;
   let at = -1;
-  for (const sep5 of V1_PATH_SEPS) at = Math.max(at, command.lastIndexOf(sep5));
+  for (const sep6 of V1_PATH_SEPS) at = Math.max(at, command.lastIndexOf(sep6));
   const exe = command.slice(at + 1).toLowerCase();
   return exe === HOST_NODE_COMMAND || exe === HOST_NODE_COMMAND + EXE_SUFFIX;
 }
@@ -46204,7 +46218,7 @@ function isV2McpTable(v) {
   const first = Array.isArray(v[MCP_ARGS_FIELD]) ? v[MCP_ARGS_FIELD][0] : void 0;
   if (typeof first !== "string") return false;
   let at = -1;
-  for (const sep5 of V1_PATH_SEPS) at = Math.max(at, first.lastIndexOf(sep5));
+  for (const sep6 of V1_PATH_SEPS) at = Math.max(at, first.lastIndexOf(sep6));
   return first.slice(at + 1) === SERVER_ENTRY_FILE;
 }
 var listOf = (v) => Array.isArray(v) ? v : [];
@@ -46235,7 +46249,7 @@ function flatCommands(events, prefix) {
   return out;
 }
 var isV1Hook = (cmd) => cmd.includes(SERVER_KEY) && (V1_SCRIPT_NAMES.some((name) => cmd.includes(name)) || cmd.includes(V1_HOOK_COMMAND));
-var isCodexScript = (cmd) => V1_PATH_SEPS.some((sep5) => V1_CODEX_SCRIPT_NAMES.some((name) => cmd.includes(V1_CODEX_HOOKS_DIR.join(sep5) + sep5 + name)));
+var isCodexScript = (cmd) => V1_PATH_SEPS.some((sep6) => V1_CODEX_SCRIPT_NAMES.some((name) => cmd.includes(V1_CODEX_HOOKS_DIR.join(sep6) + sep6 + name)));
 function dataDir(dir, reason, out) {
   if (existsSync8(dir)) out.push(finding(dir, "", reason));
 }
@@ -46806,7 +46820,7 @@ function composeMatcher(row5, event) {
     return out;
   };
   const prefix = escape3(row5.toolNamePrefix);
-  const names = Object.values(row5.nativeTools).flat();
+  const names = event === POST_TOOL_USE && row5.id === "antigravity" ? [...row5.nativeTools.shell, ...row5.nativeTools.edit ?? []] : Object.values(row5.nativeTools).flat();
   const alts = [...names, prefix + OWN_TOOL_PREFIX + MATCHER_ANY];
   if (event === "PreToolUse" && row5.id === "antigravity") alts.push(...PRE_CONTEXT_TOOL_NAMES.map(escape3));
   if (event === POST_TOOL_USE && hasReplace(row5)) alts.push(MCP_ANY_MATCH);
@@ -46817,7 +46831,7 @@ function composeMatcher(row5, event) {
 }
 var lastSegment = (p) => {
   let at = -1;
-  for (const sep5 of V1_PATH_SEPS) at = Math.max(at, p.lastIndexOf(sep5));
+  for (const sep6 of V1_PATH_SEPS) at = Math.max(at, p.lastIndexOf(sep6));
   return p.slice(at + 1);
 };
 function splitHead(command) {
@@ -46843,7 +46857,7 @@ function isOwnCommand(command, agent, args) {
   if (!split.rest.endsWith(tail) || split.rest.length <= tail.length) return false;
   let script = split.rest.slice(0, split.rest.length - tail.length);
   if (script.startsWith(SHELL_QUOTE) && script.endsWith(SHELL_QUOTE) && script.length > 1) script = script.slice(1, -1);
-  return script === HOOK_ENTRY_FILE || HOOK_SCRIPT_SEPS.some((sep5) => script.endsWith(sep5 + HOOK_ENTRY_FILE));
+  return script === HOOK_ENTRY_FILE || HOOK_SCRIPT_SEPS.some((sep6) => script.endsWith(sep6 + HOOK_ENTRY_FILE));
 }
 function ownHooks(block, shape, timeoutKey, native, agent) {
   const out = [];
@@ -49961,7 +49975,7 @@ async function checkHookRoundTrip(i) {
 }
 
 // src/core/hooks/fallback.ts
-import { join as join17, resolve as resolve8 } from "node:path";
+import { basename as basename4, extname as extname3, join as join17, resolve as resolve8, sep as sep4 } from "node:path";
 
 // src/core/policy/read-media.ts
 import { extname } from "node:path";
@@ -50011,7 +50025,7 @@ function lastHookError(env) {
 
 // src/core/ops/db-heal.ts
 import { existsSync as existsSync16, mkdirSync as mkdirSync7 } from "node:fs";
-import { basename as basename4, dirname as dirname9, join as join18 } from "node:path";
+import { basename as basename5, dirname as dirname9, join as join18 } from "node:path";
 function integrityOk2(rows) {
   return rows.length === 1 && rows[0].integrity_check === INTEGRITY_OK;
 }
@@ -50071,7 +50085,7 @@ async function healOrphan(project, files, row5) {
   try {
     dir = makeOrphanDir(dirname9(project.dbPath));
     for (const f of files) {
-      const to = join18(dir, basename4(f.path));
+      const to = join18(dir, basename5(f.path));
       renameWithRetry(f.path, to);
       moved.push({ path: to, bytes: f.bytes });
     }
@@ -50365,7 +50379,7 @@ function indexText(db, ctx, sessionId, source, text, kind, chunks) {
 }
 
 // src/core/policy/user-deny.ts
-import { isAbsolute as isAbsolute9, join as join20, relative as relative4, sep as sep4 } from "node:path";
+import { isAbsolute as isAbsolute9, join as join20, relative as relative4, sep as sep5 } from "node:path";
 var { readFileSync: readFileSync15 } = process.getBuiltinModule("node:fs");
 var CLAUDE_DIR = ".claude";
 var LOCAL_SETTINGS = "settings.local.json";
@@ -50535,14 +50549,14 @@ function literalsPresent(glob, text) {
 }
 var DRIVE_PREFIX = /^[A-Za-z]:(?=\/)/;
 function toSlash(p) {
-  return sep4 === "/" ? p : p.split(sep4).join("/");
+  return sep5 === "/" ? p : p.split(sep5).join("/");
 }
 var DIR_ALL = "/**";
 var ANY_DIR = "**/";
 function relativeRuleHit(glob, absPath, projectDir) {
   if (projectDir === void 0) return false;
   const rel = relative4(projectDir, absPath);
-  if (rel === "" || rel === PARENT || rel.startsWith(PARENT + sep4) || isAbsolute9(rel)) return false;
+  if (rel === "" || rel === PARENT || rel.startsWith(PARENT + sep5) || isAbsolute9(rel)) return false;
   const anchored = glob.startsWith(PROJECT_ANCHOR);
   let g = anchored ? glob.slice(PROJECT_ANCHOR.length) : glob;
   while (g.endsWith("/")) g = g.slice(0, g.length - 1);
@@ -50635,7 +50649,7 @@ function ownServerId(configDir, projectKey) {
   if (!existsSync18(dir)) return "";
   for (const name of readdirSync10(dir)) {
     if (!name.endsWith(OWNER_PID_EXT)) continue;
-    if (readFileSync16(join21(dir, name), "utf8").trim() === String(process.pid)) return basename5(name, OWNER_PID_EXT);
+    if (readFileSync16(join21(dir, name), "utf8").trim() === String(process.pid)) return basename6(name, OWNER_PID_EXT);
   }
   return "";
 }
@@ -51042,7 +51056,7 @@ var ctxExecute = {
 
 // src/core/tools/index.ts
 import { existsSync as existsSync20, readFileSync as readFileSync19, statSync as statSync12 } from "node:fs";
-import { dirname as dirname13, extname as extname3, join as join25, relative as relative5, resolve as resolve10 } from "node:path";
+import { dirname as dirname13, extname as extname4, join as join25, relative as relative5, resolve as resolve10 } from "node:path";
 
 // src/core/index/walk.ts
 import { readdirSync as readdirSync11, readFileSync as readFileSync17, realpathSync as realpathSync11, statSync as statSync11 } from "node:fs";
@@ -56269,7 +56283,7 @@ function userLabel(label2) {
   return label2 === DECISION_SOURCE ? DECISION_USER_LABEL : label2;
 }
 function kindOfPath(p) {
-  return EXT_KIND[extname3(p).toLowerCase()] ?? "text";
+  return EXT_KIND[extname4(p).toLowerCase()] ?? "text";
 }
 function kindOfType(contentType) {
   const semi = contentType.indexOf(";");
@@ -58152,11 +58166,12 @@ async function startServer(argv, env) {
     };
   }
   function createServer() {
+    const serverInstructions = resolveAgent(argv, env) === "antigravity" ? ANTIGRAVITY_INSTRUCTIONS : INSTRUCTIONS;
     const server = new McpServer(
       { name: SERVER_KEY, version: serverVersion() },
       // #1642 D-1642-SERVER-VERSION-1
       {
-        instructions: INSTRUCTIONS,
+        instructions: serverInstructions,
         capabilities: { experimental: { [CODEX_SANDBOX_STATE_META]: {} } },
         cacheHints: {
           "tools/list": { ttlMs: TOOLS_TTL_MS, cacheScope: "public" },
@@ -58250,6 +58265,7 @@ if (isEntry(import.meta.main, process.argv[1], fileURLToPath3(import.meta.url)))
   await startServer(cliArgs, process.env);
 }
 export {
+  ANTIGRAVITY_INSTRUCTIONS,
   INSTRUCTIONS,
   sessionCwdOf,
   sessionIdOf,

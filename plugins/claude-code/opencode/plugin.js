@@ -209,6 +209,7 @@ var EXEC_TIMEOUT_MS = 6e5;
 var ANTIGRAVITY_EXEC_TIMEOUT_MS = 15e4;
 var ANTIGRAVITY_READ_CAP = 46080;
 var ANTIGRAVITY_DOC_READ_CAP = 20480;
+var ANTIGRAVITY_RULE_CAP_BYTES = 24e3;
 var ANTIGRAVITY_DOC_RANGE_MAX_LINES = 250;
 var ANTIGRAVITY_TRANSCRIPT_RANGE_MAX_LINES = 50;
 var ANTIGRAVITY_DOC_EXTS = Object.freeze([
@@ -1430,7 +1431,7 @@ var CtxError = class extends Error {
 };
 
 // src/core/hooks/dispatch.ts
-import { dirname as dirname4, isAbsolute as isAbsolute7, join as join11, relative as relative4, resolve as resolve9, sep as sep4 } from "node:path";
+import { dirname as dirname4, isAbsolute as isAbsolute7, join as join11, relative as relative4, resolve as resolve9, sep as sep5 } from "node:path";
 
 // src/core/contracts/agents.ts
 var AGENT_IDS = ["claude-code", "codex", "gemini", "qwen", "copilot-cli", "vscode", "kiro", "zcode", "pi", "opencode", "omp", "antigravity"];
@@ -1524,9 +1525,9 @@ function canonicalName(name, args, event) {
   if (Object.hasOwn(NATIVE_TO_CANONICAL2, name)) return NATIVE_TO_CANONICAL2[name];
   if (!name.startsWith(MCP_PREFIX)) return name;
   const rest = name.slice(MCP_PREFIX.length);
-  const sep6 = rest.indexOf(MCP_SEP);
-  if (sep6 <= 0 || sep6 === rest.length - 1) return name;
-  return "mcp:" + rest.slice(0, sep6) + ":" + rest.slice(sep6 + MCP_SEP.length);
+  const sep7 = rest.indexOf(MCP_SEP);
+  if (sep7 <= 0 || sep7 === rest.length - 1) return name;
+  return "mcp:" + rest.slice(0, sep7) + ":" + rest.slice(sep7 + MCP_SEP.length);
 }
 function parseRecordItem(item) {
   if (isRecord(item)) return item;
@@ -1558,6 +1559,17 @@ function extractRunChecksCommand(args) {
     if (cmd !== void 0) parts2.push(cmd);
   }
   return parts2.length > 0 ? parts2.join(" && ") : void 0;
+}
+function extractVerifyCommand(args) {
+  const raw = own(args, "verify");
+  const direct = str(raw);
+  if (direct !== void 0) return direct.trim() || void 0;
+  const rec = parseRecordItem(raw);
+  if (rec !== null) {
+    const cmd = str(own(rec, "command"));
+    if (cmd !== void 0) return cmd.trim() || void 0;
+  }
+  return void 0;
 }
 function extractBatchEditPaths(args) {
   let editsRaw = own(args, "edits");
@@ -1613,6 +1625,8 @@ function normalizeInput(name, canonical, args) {
       out.file_paths = batchPaths;
       if (own(out, "file_path") === void 0) out.file_path = batchPaths[0];
     }
+    const verifyCmd = extractVerifyCommand(effectiveArgs);
+    if (verifyCmd !== void 0 && own(out, "verify_command") === void 0) out.verify_command = verifyCmd;
   }
   return out;
 }
@@ -1713,9 +1727,9 @@ function canonicalName2(name, ownPrefix) {
   if (name.startsWith(ownPrefix)) return name.slice(ownPrefix.length);
   if (!name.startsWith(MCP_PREFIX2)) return name;
   const rest = name.slice(MCP_PREFIX2.length);
-  const sep6 = rest.indexOf(MCP_SEP2);
-  if (sep6 < 0) return name;
-  return "mcp:" + rest.slice(0, sep6) + ":" + rest.slice(sep6 + MCP_SEP2.length);
+  const sep7 = rest.indexOf(MCP_SEP2);
+  if (sep7 < 0) return name;
+  return "mcp:" + rest.slice(0, sep7) + ":" + rest.slice(sep7 + MCP_SEP2.length);
 }
 function outputOf(resp) {
   if (resp === void 0) return "";
@@ -2234,9 +2248,9 @@ function canonicalName5(name) {
   if (Object.hasOwn(NATIVE_TO_CANONICAL6, name)) return NATIVE_TO_CANONICAL6[name];
   if (!name.startsWith(MCP_PREFIX3)) return name;
   const rest = name.slice(MCP_PREFIX3.length);
-  const sep6 = rest.indexOf(MCP_SEP3);
-  if (sep6 <= 0 || sep6 === rest.length - 1) return name;
-  return "mcp:" + rest.slice(0, sep6) + ":" + rest.slice(sep6 + MCP_SEP3.length);
+  const sep7 = rest.indexOf(MCP_SEP3);
+  if (sep7 <= 0 || sep7 === rest.length - 1) return name;
+  return "mcp:" + rest.slice(0, sep7) + ":" + rest.slice(sep7 + MCP_SEP3.length);
 }
 var isNum2 = (v) => typeof v === "number" && Number.isFinite(v);
 function policyInput(name, canonical, input2) {
@@ -2368,9 +2382,9 @@ function canonicalName6(name) {
   if (Object.hasOwn(NATIVE_TO_CANONICAL7, name)) return NATIVE_TO_CANONICAL7[name];
   if (!name.startsWith(MCP_PREFIX4)) return name;
   const rest = name.slice(MCP_PREFIX4.length);
-  const sep6 = rest.indexOf(MCP_SEP4);
-  if (sep6 <= 0 || sep6 === rest.length - 1) return name;
-  return "mcp:" + rest.slice(0, sep6) + ":" + rest.slice(sep6 + MCP_SEP4.length);
+  const sep7 = rest.indexOf(MCP_SEP4);
+  if (sep7 <= 0 || sep7 === rest.length - 1) return name;
+  return "mcp:" + rest.slice(0, sep7) + ":" + rest.slice(sep7 + MCP_SEP4.length);
 }
 function readResult7(resp) {
   const text = resp === void 0 ? "" : typeof resp === "string" ? resp : JSON.stringify(resp);
@@ -5391,11 +5405,46 @@ function onlyLoopbackHttp(raw) {
   }
   return found > 0;
 }
+var AGY_FAST_CLI_NAMES = ["agy-fast-mcp", "agy-fast"];
+var AGY_FAST_CLI_NON_HTTP_SUBCMDS = [
+  "search",
+  "batch_search",
+  "outline",
+  "quick_outline",
+  "slice",
+  "read_slices",
+  "edit",
+  "apply_edits"
+];
+function isAgyFastCliLocalSubcommand(c) {
+  let base = c.argv0.toLowerCase();
+  const slash2 = Math.max(base.lastIndexOf("/"), base.lastIndexOf("\\"));
+  if (slash2 >= 0) base = base.slice(slash2 + 1);
+  for (const ext of [".exe", ".cmd", ".ps1", ".bat"]) {
+    if (base.endsWith(ext)) {
+      base = base.slice(0, base.length - ext.length);
+      break;
+    }
+  }
+  const cliIdx = c.args.indexOf("--cli");
+  if (cliIdx < 0 || cliIdx + 1 >= c.args.length) return false;
+  const sub = c.args[cliIdx + 1].toLowerCase();
+  if (!AGY_FAST_CLI_NON_HTTP_SUBCMDS.includes(sub)) return false;
+  if (AGY_FAST_CLI_NAMES.includes(base)) return true;
+  if (base === "node" && cliIdx >= 1) {
+    const script = c.args[cliIdx - 1].toLowerCase().replaceAll("\\", "/");
+    return script.endsWith("/mcp-server.mjs") && script.includes("agy-fast");
+  }
+  return false;
+}
 function denyKind(c, ev) {
   const name = toolName(c.argv0);
   const loopbackBypass = ev.agent === "antigravity" && onlyLoopbackHttp(c.raw);
   if (has(CURL_COMMANDS, name) && bodyReachesOutput(name, c)) return loopbackBypass ? null : "curl";
-  if (inlineHttp(c.raw)) return loopbackBypass ? null : "http";
+  if (inlineHttp(c.raw)) {
+    if (loopbackBypass || ev.agent === "antigravity" && isAgyFastCliLocalSubcommand(c)) return null;
+    return "http";
+  }
   if (has(BUILD_COMMANDS, name)) return "build";
   return null;
 }
@@ -5442,6 +5491,14 @@ function isAntigravityDoc(abs) {
 function isAntigravityTranscript(abs) {
   return ANTIGRAVITY_TRANSCRIPT_FILES.includes(basename2(abs).toLowerCase());
 }
+function isAntigravityWorkspaceRule(cwd, abs, size) {
+  if (size <= 0 || size > ANTIGRAVITY_RULE_CAP_BYTES) return false;
+  const target = resolve6(cwd, "GEMINI.md");
+  return process.platform === "win32" ? abs.toLowerCase() === target.toLowerCase() : abs === target;
+}
+function hasAntigravityByteOffset(input2) {
+  return typeof input2.ByteOffset === "number" && Number.isFinite(input2.ByteOffset) && input2.ByteOffset > 0;
+}
 function antigravityRangeSpan(input2) {
   const hasStart = present(input2.offset);
   const hasEnd = present(input2.limit);
@@ -5485,12 +5542,12 @@ function read(ev, row5, input2, root) {
         }
         continue;
       }
-      if (isAntigravityDoc(abs) && size > ANTIGRAVITY_DOC_READ_CAP && !isOwnFile(ev.agent, ev.cwd, p) && !isMediaRead(ev.agent, abs) && executeCanOpen(root, abs) && (span2 === null || span2 > ANTIGRAVITY_DOC_RANGE_MAX_LINES)) {
+      if (isAntigravityDoc(abs) && size > ANTIGRAVITY_DOC_READ_CAP && !isOwnFile(ev.agent, ev.cwd, p) && !isAntigravityWorkspaceRule(ev.cwd, abs, size) && !isMediaRead(ev.agent, abs) && executeCanOpen(root, abs) && (span2 === null || span2 > ANTIGRAVITY_DOC_RANGE_MAX_LINES)) {
         return deny(ANTIGRAVITY_DOC_DENY_MESSAGE(abs, size, row5.toolNamePrefix));
       }
     }
   }
-  if (!present(input2.offset) && !present(input2.limit)) {
+  if (!present(input2.offset) && !present(input2.limit) && !(ev.agent === "antigravity" && hasAntigravityByteOffset(input2))) {
     const cap = readCapFor(ev.agent);
     for (const p of readPaths(input2)) {
       const abs = resolve6(ev.cwd, p);
@@ -10287,11 +10344,11 @@ function shapeDigest(text, query, budget) {
   const picked = [];
   let used = 0;
   for (const i of order) {
-    const sep6 = picked.length > 0 ? bytes(SEP2) : 0;
-    const r = shape.units[i].render(budget - used - sep6);
-    if (r === null || used + sep6 + bytes(r) > budget) continue;
+    const sep7 = picked.length > 0 ? bytes(SEP2) : 0;
+    const r = shape.units[i].render(budget - used - sep7);
+    if (r === null || used + sep7 + bytes(r) > budget) continue;
     picked.push({ pos: shape.units[i].pos, text: r });
-    used += sep6 + bytes(r);
+    used += sep7 + bytes(r);
   }
   if (picked.length === 0) return null;
   picked.sort((a, b) => a.pos - b.pos);
@@ -10491,7 +10548,7 @@ function lineShape(text) {
 }
 
 // src/core/hooks/spool.ts
-import { basename as basename4, join as join10 } from "node:path";
+import { basename as basename5, join as join10 } from "node:path";
 
 // src/core/index/units.ts
 function indentOf(line) {
@@ -10526,7 +10583,7 @@ function buildUnits(text) {
 }
 
 // src/core/hooks/fallback.ts
-import { join as join9, resolve as resolve8 } from "node:path";
+import { basename as basename4, extname as extname5, join as join9, resolve as resolve8, sep as sep4 } from "node:path";
 var fs2 = process.getBuiltinModule("node:fs");
 function isRec(v) {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -10649,19 +10706,60 @@ function isPreTool(row5, event) {
   const e = event.toLowerCase();
   return HOOK_FAIL_PRE_EVENTS.includes(e) || (row5.eventMap.PreToolUse ?? "").toLowerCase() === e;
 }
-function bigFile(abs, cap = OUTPUT_CAP) {
+function fileSize2(abs) {
   try {
     const st = fs2.statSync(abs);
-    return st.isFile() && st.size > cap;
+    return st.isFile() ? st.size : -1;
   } catch {
-    return false;
+    return -1;
   }
 }
+function insideCwd(cwd, abs) {
+  if (cwd === "") return false;
+  const root = resolve8(cwd);
+  const a = process.platform === "win32" ? abs.toLowerCase() : abs;
+  const r = process.platform === "win32" ? root.toLowerCase() : root;
+  const prefix = r.endsWith(sep4) ? r : r + sep4;
+  return a === r || a.startsWith(prefix);
+}
+function antigravitySpan(input2) {
+  const startRaw = input2.StartLine ?? input2.offset;
+  const endRaw = input2.EndLine ?? input2.limit;
+  if ((startRaw ?? null) === null && (endRaw ?? null) === null) return null;
+  const start = typeof startRaw === "number" && Number.isFinite(startRaw) ? startRaw : void 0;
+  const end = typeof endRaw === "number" && Number.isFinite(endRaw) ? endRaw : void 0;
+  if (start !== void 0 && end !== void 0) return end >= start ? end - start + 1 : 1;
+  if (end !== void 0) return end > 0 ? end : 1;
+  return Number.POSITIVE_INFINITY;
+}
 function bigRead(agent, input2, cwd) {
-  if ((input2.offset ?? null) !== null || (input2.limit ?? null) !== null || (input2.StartLine ?? null) !== null || (input2.EndLine ?? null) !== null) return false;
-  const cap = agent === "antigravity" ? ANTIGRAVITY_READ_CAP : OUTPUT_CAP;
   const many = Array.isArray(input2[READ_PATH_LIST_KEY]) ? input2[READ_PATH_LIST_KEY].filter((x) => typeof x === "string") : [];
-  return [firstString(input2, READ_PATH_KEYS), ...many].some((p) => p !== "" && bigFile(resolve8(cwd, p), cap) && !isMediaRead(agent, resolve8(cwd, p)) && !isOwnFile(agent, cwd, p));
+  const paths = [firstString(input2, READ_PATH_KEYS), ...many].filter((p) => p !== "");
+  if (paths.length === 0) return false;
+  if (agent === "antigravity") {
+    const span2 = antigravitySpan(input2);
+    const hasByteOffset = typeof input2.ByteOffset === "number" && Number.isFinite(input2.ByteOffset) && input2.ByteOffset > 0;
+    for (const p of paths) {
+      const abs = resolve8(cwd, p);
+      const size = fileSize2(abs);
+      if (size <= 0) continue;
+      if (ANTIGRAVITY_TRANSCRIPT_FILES.includes(basename4(abs).toLowerCase()) && size > OUTPUT_CAP) {
+        if (span2 === null || span2 > ANTIGRAVITY_TRANSCRIPT_RANGE_MAX_LINES) return true;
+        continue;
+      }
+      const isDoc = ANTIGRAVITY_DOC_EXTS.includes(extname5(abs).toLowerCase());
+      const wsRule = size <= ANTIGRAVITY_RULE_CAP_BYTES && (process.platform === "win32" ? abs.toLowerCase() === resolve8(cwd, "GEMINI.md").toLowerCase() : abs === resolve8(cwd, "GEMINI.md"));
+      if (isDoc && size > ANTIGRAVITY_DOC_READ_CAP && insideCwd(cwd, abs) && !isOwnFile(agent, cwd, p) && !wsRule && !isMediaRead(agent, abs) && (span2 === null || span2 > ANTIGRAVITY_DOC_RANGE_MAX_LINES)) {
+        return true;
+      }
+      if (span2 === null && !hasByteOffset && size > ANTIGRAVITY_READ_CAP && !isMediaRead(agent, abs) && !isOwnFile(agent, cwd, p)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if ((input2.offset ?? null) !== null || (input2.limit ?? null) !== null || (input2.StartLine ?? null) !== null || (input2.EndLine ?? null) !== null) return false;
+  return paths.some((p) => fileSize2(resolve8(cwd, p)) > OUTPUT_CAP && !isMediaRead(agent, resolve8(cwd, p)) && !isOwnFile(agent, cwd, p));
 }
 function allowOutput(agent) {
   try {
@@ -11074,7 +11172,7 @@ function writeDetached(project, op, what, chunks) {
 function indexAfterAnswer(project, db, op, chunks) {
   const base = spoolFile(project, op, true);
   const claimed = claimPath(base);
-  const key = SPOOL_DONE_META_PREFIX + basename4(base);
+  const key = SPOOL_DONE_META_PREFIX + basename5(base);
   let id2;
   try {
     id2 = withWrite(db, (h) => {
@@ -11189,7 +11287,7 @@ function drain(project, db) {
     }
     const cur = { op };
     try {
-      runOp(db, op, void 0, cur, { run, key: SPOOL_DONE_META_PREFIX + basename4(base) });
+      runOp(db, op, void 0, cur, { run, key: SPOOL_DONE_META_PREFIX + basename5(base) });
     } catch (err) {
       if (isBusy(err)) {
         ifClaimed(() => requeue(claimed, base, op, cur.op));
@@ -11733,6 +11831,27 @@ async function postToolUse(ev, row5, project, env, settle2) {
     if (k === null) return;
     const subagent = isSubagentCall(ev) ? ev.agentType || SUBAGENT_NO_TYPE : null;
     if (k === "edit" && tool.input.dryRun === true) return;
+    const journalVerify = () => {
+      const verifyCmd = str3(tool.input.verify_command);
+      if (k !== "edit" || verifyCmd === void 0 || verifyCmd.trim() === "") return;
+      appendDetached(project, ev.sessionId, {
+        session_id: ev.sessionId,
+        worktree: project.worktree,
+        agent: ev.agent,
+        kind: "cmd",
+        tool: SHELL_TOOL,
+        key: canonicalKey(SHELL_TOOL, verifyCmd),
+        path: null,
+        ok: result.isError ? 0 : 1,
+        exit_code: null,
+        bytes: 0,
+        body: "",
+        turn: ev.turn ?? 0,
+        sandbox_bytes: 0,
+        returned_bytes: 0,
+        subagent
+      });
+    };
     if (k === "edit") {
       const paths = editPathsOf(tool.input);
       if (paths.length > 1) {
@@ -11755,6 +11874,7 @@ async function postToolUse(ev, row5, project, env, settle2) {
             subagent
           });
         }
+        journalVerify();
         return;
       }
     }
@@ -11778,6 +11898,7 @@ async function postToolUse(ev, row5, project, env, settle2) {
       returned_bytes: returned,
       subagent
     });
+    journalVerify();
   };
   let decision;
   try {
@@ -11972,9 +12093,9 @@ function replaceBudget(handleLine, more) {
   return Math.max(0, REPLACE_RETURN_BYTES + Buffer.byteLength("\n" + more) - 1 - Buffer.byteLength(handleLine));
 }
 function hostToolResult(file2, sessionId, env) {
-  if (sessionId === "" || sessionId.includes(sep4) || sessionId.includes("/")) return false;
+  if (sessionId === "" || sessionId.includes(sep5) || sessionId.includes("/")) return false;
   const projects = join11(claudeDirOf(env, homeDirOf(env) ?? ""), PROJECTS_DIR_NAME);
-  const steps = relative4(projects, resolve9(file2)).split(sep4);
+  const steps = relative4(projects, resolve9(file2)).split(sep5);
   if (steps.length !== 4 || steps.includes("..") || steps.includes("")) return false;
   if (steps[1] !== sessionId || steps[2] !== CLAUDE_TOOL_RESULTS_DIR_NAME) return false;
   const st = lstatSync2(file2);
@@ -32914,7 +33035,7 @@ var ctxBatch = Object.freeze({
 
 // src/core/tools/doctor.ts
 import { readdirSync as readdirSync11, readFileSync as readFileSync19, existsSync as existsSync19 } from "node:fs";
-import { basename as basename7, join as join23 } from "node:path";
+import { basename as basename8, join as join23 } from "node:path";
 
 // src/core/ops/bundle-dir.ts
 import { existsSync as existsSync6 } from "node:fs";
@@ -35449,8 +35570,8 @@ function replaceToml(text, doc, path9, value) {
   let out = text;
   for (const [s, e, put] of cuts) out = out.slice(0, s) + put + out.slice(e);
   if (owned.length > 0 || block === "") return out;
-  const sep6 = out === "" ? "" : out.endsWith("\n\n") ? "" : out.endsWith("\n") ? "\n" : "\n\n";
-  return out + sep6 + block;
+  const sep7 = out === "" ? "" : out.endsWith("\n\n") ? "" : out.endsWith("\n") ? "\n" : "\n\n";
+  return out + sep7 + block;
 }
 var tableLike = (v) => v === void 0 || isPlainObject3(v);
 function setTomlText(text, path9, value) {
@@ -35491,7 +35612,7 @@ function serverScript() {
 function isNodeCommand(command) {
   if (typeof command !== "string") return false;
   let at2 = -1;
-  for (const sep6 of V1_PATH_SEPS) at2 = Math.max(at2, command.lastIndexOf(sep6));
+  for (const sep7 of V1_PATH_SEPS) at2 = Math.max(at2, command.lastIndexOf(sep7));
   const exe = command.slice(at2 + 1).toLowerCase();
   return exe === HOST_NODE_COMMAND || exe === HOST_NODE_COMMAND + EXE_SUFFIX;
 }
@@ -35644,7 +35765,7 @@ function isV2McpTable(v) {
   const first = Array.isArray(v[MCP_ARGS_FIELD]) ? v[MCP_ARGS_FIELD][0] : void 0;
   if (typeof first !== "string") return false;
   let at2 = -1;
-  for (const sep6 of V1_PATH_SEPS) at2 = Math.max(at2, first.lastIndexOf(sep6));
+  for (const sep7 of V1_PATH_SEPS) at2 = Math.max(at2, first.lastIndexOf(sep7));
   return first.slice(at2 + 1) === SERVER_ENTRY_FILE;
 }
 var listOf = (v) => Array.isArray(v) ? v : [];
@@ -35675,7 +35796,7 @@ function flatCommands(events, prefix) {
   return out;
 }
 var isV1Hook = (cmd) => cmd.includes(SERVER_KEY) && (V1_SCRIPT_NAMES.some((name) => cmd.includes(name)) || cmd.includes(V1_HOOK_COMMAND));
-var isCodexScript = (cmd) => V1_PATH_SEPS.some((sep6) => V1_CODEX_SCRIPT_NAMES.some((name) => cmd.includes(V1_CODEX_HOOKS_DIR.join(sep6) + sep6 + name)));
+var isCodexScript = (cmd) => V1_PATH_SEPS.some((sep7) => V1_CODEX_SCRIPT_NAMES.some((name) => cmd.includes(V1_CODEX_HOOKS_DIR.join(sep7) + sep7 + name)));
 function dataDir(dir, reason, out) {
   if (existsSync8(dir)) out.push(finding(dir, "", reason));
 }
@@ -35917,7 +36038,7 @@ function detectV1(agent, home, scope2 = {}) {
 
 // src/core/ops/plugin-root.ts
 import { existsSync as existsSync9, readdirSync as readdirSync8, readFileSync as readFileSync11, realpathSync as realpathSync5 } from "node:fs";
-import { dirname as dirname7, isAbsolute as isAbsolute8, join as join16, sep as sep5 } from "node:path";
+import { dirname as dirname7, isAbsolute as isAbsolute8, join as join16, sep as sep6 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 function missing(agent, path9) {
   return new CtxError("PLUGIN_ROOT_MISSING", { agent, path: path9 });
@@ -36013,7 +36134,7 @@ function marketplaceRoot(adapter, env, worktree) {
   if ("root" in choice) return choice.root;
   if ("installs" in choice) throw missing(adapter.id, choice.installs.map((r) => r.installPath).join(", "));
   const cacheReal = realOrNull(cache);
-  if (ownReal !== null && cacheReal !== null && ownReal.startsWith(cacheReal + sep5) && existsSync9(join16(ownReal, SERVER_ENTRY_FILE))) return ownReal;
+  if (ownReal !== null && cacheReal !== null && ownReal.startsWith(cacheReal + sep6) && existsSync9(join16(ownReal, SERVER_ENTRY_FILE))) return ownReal;
   const pattern = join16(cache, "*", PLUGIN_NAME);
   if (!existsSync9(cache)) throw missing(adapter.id, pattern);
   const found = readdirSync8(cache).sort().map((marketplace) => join16(cache, marketplace, PLUGIN_NAME)).filter((dir) => existsSync9(dir));
@@ -36533,7 +36654,7 @@ function composeMatcher(row5, event) {
     return out;
   };
   const prefix = escape2(row5.toolNamePrefix);
-  const names = Object.values(row5.nativeTools).flat();
+  const names = event === POST_TOOL_USE && row5.id === "antigravity" ? [...row5.nativeTools.shell, ...row5.nativeTools.edit ?? []] : Object.values(row5.nativeTools).flat();
   const alts = [...names, prefix + OWN_TOOL_PREFIX + MATCHER_ANY];
   if (event === "PreToolUse" && row5.id === "antigravity") alts.push(...PRE_CONTEXT_TOOL_NAMES.map(escape2));
   if (event === POST_TOOL_USE && hasReplace(row5)) alts.push(MCP_ANY_MATCH);
@@ -36544,7 +36665,7 @@ function composeMatcher(row5, event) {
 }
 var lastSegment = (p) => {
   let at2 = -1;
-  for (const sep6 of V1_PATH_SEPS) at2 = Math.max(at2, p.lastIndexOf(sep6));
+  for (const sep7 of V1_PATH_SEPS) at2 = Math.max(at2, p.lastIndexOf(sep7));
   return p.slice(at2 + 1);
 };
 function splitHead(command) {
@@ -36570,7 +36691,7 @@ function isOwnCommand(command, agent, args) {
   if (!split.rest.endsWith(tail) || split.rest.length <= tail.length) return false;
   let script = split.rest.slice(0, split.rest.length - tail.length);
   if (script.startsWith(SHELL_QUOTE) && script.endsWith(SHELL_QUOTE) && script.length > 1) script = script.slice(1, -1);
-  return script === HOOK_ENTRY_FILE || HOOK_SCRIPT_SEPS.some((sep6) => script.endsWith(sep6 + HOOK_ENTRY_FILE));
+  return script === HOOK_ENTRY_FILE || HOOK_SCRIPT_SEPS.some((sep7) => script.endsWith(sep7 + HOOK_ENTRY_FILE));
 }
 function ownHooks(block, shape, timeoutKey, native, agent) {
   const out = [];
@@ -39689,11 +39810,11 @@ async function checkHookRoundTrip(i) {
 
 // src/core/ops/db-heal.ts
 import { existsSync as existsSync17, mkdirSync as mkdirSync8 } from "node:fs";
-import { basename as basename6, dirname as dirname10, join as join21 } from "node:path";
+import { basename as basename7, dirname as dirname10, join as join21 } from "node:path";
 
 // src/core/store/owners.ts
 import { mkdirSync as mkdirSync7, readdirSync as readdirSync10, readFileSync as readFileSync17, rmSync as rmSync3, statSync as statSync12, writeFileSync as writeFileSync5 } from "node:fs";
-import { basename as basename5, join as join20 } from "node:path";
+import { basename as basename6, join as join20 } from "node:path";
 function ownersDir(configDir, projectKey) {
   return join20(configDir, PROJECTS_DIR_NAME, projectKey, OWNERS_DIR_NAME);
 }
@@ -39731,7 +39852,7 @@ function listLiveOwners(configDir, projectKey) {
       if (errCode4(err) === "ENOENT") continue;
       throw err;
     }
-    const serverId = basename5(name, OWNER_PID_EXT);
+    const serverId = basename6(name, OWNER_PID_EXT);
     if (isLive2(Number(text.trim()))) live.push(serverId);
     else rmSync3(file2, { force: true });
   }
@@ -39798,7 +39919,7 @@ async function healOrphan(project, files, row5) {
   try {
     dir = makeOrphanDir(dirname10(project.dbPath));
     for (const f of files) {
-      const to = join21(dir, basename6(f.path));
+      const to = join21(dir, basename7(f.path));
       renameWithRetry(f.path, to);
       moved.push({ path: to, bytes: f.bytes });
     }
@@ -39870,7 +39991,7 @@ function UNSUPPORTED_HOST_LINE(name) {
 }
 function segmentsOf(dir) {
   let parts2 = [dir];
-  for (const sep6 of V1_PATH_SEPS) parts2 = parts2.flatMap((p) => p.split(sep6));
+  for (const sep7 of V1_PATH_SEPS) parts2 = parts2.flatMap((p) => p.split(sep7));
   return parts2;
 }
 function hasRun(parts2, run) {
@@ -40177,7 +40298,7 @@ function ownServerId(configDir, projectKey) {
   if (!existsSync19(dir)) return "";
   for (const name of readdirSync11(dir)) {
     if (!name.endsWith(OWNER_PID_EXT)) continue;
-    if (readFileSync19(join23(dir, name), "utf8").trim() === String(process.pid)) return basename7(name, OWNER_PID_EXT);
+    if (readFileSync19(join23(dir, name), "utf8").trim() === String(process.pid)) return basename8(name, OWNER_PID_EXT);
   }
   return "";
 }
@@ -40540,7 +40661,7 @@ var ctxExecute = {
 
 // src/core/tools/index.ts
 import { existsSync as existsSync21, readFileSync as readFileSync22, statSync as statSync14 } from "node:fs";
-import { dirname as dirname14, extname as extname5, join as join27, relative as relative6, resolve as resolve13 } from "node:path";
+import { dirname as dirname14, extname as extname6, join as join27, relative as relative6, resolve as resolve13 } from "node:path";
 
 // src/core/index/walk.ts
 import { readdirSync as readdirSync12, readFileSync as readFileSync20, realpathSync as realpathSync11, statSync as statSync13 } from "node:fs";
@@ -45767,7 +45888,7 @@ function userLabel(label2) {
   return label2 === DECISION_SOURCE ? DECISION_USER_LABEL : label2;
 }
 function kindOfPath(p) {
-  return EXT_KIND[extname5(p).toLowerCase()] ?? "text";
+  return EXT_KIND[extname6(p).toLowerCase()] ?? "text";
 }
 function kindOfType(contentType) {
   const semi = contentType.indexOf(";");

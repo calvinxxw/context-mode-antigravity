@@ -6,7 +6,7 @@
 // placeholder ({name}), a user path (/Users/, /home/, ~/, <drive>:\), or a UUID (8-4-4-4-12 hex).
 // Plain character scans, no regex. Usage: node build/check-prompt-static.mjs [--prompt-dir <dir>]
 // Prints one line: "PASS check-prompt-static ..." (exit 0) or "FAIL <file>: <kind> ..." per hit (exit 1).
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -59,7 +59,8 @@ function scan(rel) {
   return hits;
 }
 
-const files = ["instructions.md", ...readdirSync(path.join(DIR, "tools")).filter((f) => f.endsWith(".md")).sort().map((f) => path.join("tools", f))];
+const promptRootFiles = ["instructions.md", "instructions-antigravity.md"].filter((f) => existsSync(path.join(DIR, f)));
+const files = [...promptRootFiles, ...readdirSync(path.join(DIR, "tools")).filter((f) => f.endsWith(".md")).sort().map((f) => path.join("tools", f))];
 const hits = files.flatMap(scan);
 if (hits.length) {
   console.log(hits.join("\n"));

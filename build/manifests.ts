@@ -79,7 +79,11 @@ const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\
 // D-M2-MCP-1: on a row with a replace channel the PostToolUse matcher also names every MCP tool, so a large
 // non-ctx MCP result reaches the replace path. PreToolUse keeps the narrow matcher (no extra hook spawn).
 export function buildMatcher(row: AdapterRow, event?: string): string {
-  const names = Object.values(row.nativeTools).flat();
+  // Antigravity has no PostToolUse output replacement (hasReplace=false) and never journals clean reads/greps/fetches;
+  // drop read-only native tools from its PostToolUse matcher to avoid wasted hook spawns on every read_file call.
+  const names = event === "PostToolUse" && row.id === "antigravity"
+    ? [...row.nativeTools.shell, ...(row.nativeTools.edit ?? [])]
+    : Object.values(row.nativeTools).flat();
   const alts = [...names, escapeRegExp(row.toolNamePrefix) + OWN_TOOL_GLOB];
   if (event === "PreToolUse" && row.id === "antigravity") alts.push(...ANTIGRAVITY_PRE_CONTEXT_TOOLS.map(escapeRegExp));
   if (event === "PostToolUse" && hasReplace(row)) alts.push(MCP_ANY_GLOB);

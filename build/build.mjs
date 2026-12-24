@@ -148,6 +148,10 @@ function writeGeneratedPrompt() {
   if (instructions.text.length > INSTRUCTIONS_CAP) {
     throw new BuildError(`${instructions.file} is ${instructions.text.length} chars, over INSTRUCTIONS_CAP ${INSTRUCTIONS_CAP}`);
   }
+  const antigravityInstructions = readPrompt("instructions-antigravity.md");
+  if (antigravityInstructions.text.length > INSTRUCTIONS_CAP) {
+    throw new BuildError(`${antigravityInstructions.file} is ${antigravityInstructions.text.length} chars, over INSTRUCTIONS_CAP ${INSTRUCTIONS_CAP}`);
+  }
   const descriptions = TOOL_ORDER.map((tool) => ({ tool, ...readPrompt(path.join("tools", `${tool}.md`)) }));
   let surface = 0;
   for (const d of descriptions) {
@@ -179,6 +183,7 @@ function writeGeneratedPrompt() {
     'import type { TOOL_ORDER } from "../core/contracts/constants.ts";',
     "",
     `export const INSTRUCTIONS: string = ${JSON.stringify(instructions.text)};`,
+    `export const ANTIGRAVITY_INSTRUCTIONS: string = ${JSON.stringify(antigravityInstructions.text)};`,
     "",
     "export const TOOL_DESCRIPTIONS: Readonly<Record<(typeof TOOL_ORDER)[number], string>> = Object.freeze({",
     ...descriptions.map((d) => `  ${d.tool}: ${JSON.stringify(d.text)},`),

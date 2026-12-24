@@ -32,10 +32,10 @@ import { buildAfterReply, markRetention, settled } from "../core/store/deferred.
 import { removeOwnerPid, writeOwnerPid } from "../core/store/owners.ts";
 import { z } from "zod/v4";
 import { TOOLS, checkCall, type RegisteredTool } from "../core/tools/registry.ts";
-import { INSTRUCTIONS } from "../prompt/_generated.ts";
+import { ANTIGRAVITY_INSTRUCTIONS, INSTRUCTIONS } from "../prompt/_generated.ts";
 import { isEntry } from "./is-entry.ts";
 
-export { INSTRUCTIONS };
+export { ANTIGRAVITY_INSTRUCTIONS, INSTRUCTIONS };
 
 // §5 step 1a-1d. Re-run per call (Assumption A3); no clientInfo read.
 // #1641 D-1641-AGENT-ONCE-1: an unknown value is reported once per process, not on every call.
@@ -557,10 +557,11 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
   // §5 step 4. One factory serves both eras through the SDK's own negotiation: initialize (2025-xx)
   // and server/discover (2026-07-28) answer from the same INSTRUCTIONS bytes (ADR-0007 d3, GS9).
   function createServer(): McpServer {
+    const serverInstructions = resolveAgent(argv, env) === "antigravity" ? ANTIGRAVITY_INSTRUCTIONS : INSTRUCTIONS;
     const server = new McpServer(
       { name: SERVER_KEY, version: serverVersion() }, // #1642 D-1642-SERVER-VERSION-1
       {
-        instructions: INSTRUCTIONS,
+        instructions: serverInstructions,
         capabilities: { experimental: { [CODEX_SANDBOX_STATE_META]: {} } },
         cacheHints: {
           "tools/list": { ttlMs: TOOLS_TTL_MS, cacheScope: "public" },

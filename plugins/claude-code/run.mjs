@@ -160,6 +160,7 @@ var SOURCE_HANDLE_MAX_DIGITS = 10;
 var EXEC_TIMEOUT_MS = 6e5;
 var ANTIGRAVITY_READ_CAP = 46080;
 var ANTIGRAVITY_DOC_READ_CAP = 20480;
+var ANTIGRAVITY_RULE_CAP_BYTES = 24e3;
 var ANTIGRAVITY_DOC_RANGE_MAX_LINES = 250;
 var ANTIGRAVITY_TRANSCRIPT_RANGE_MAX_LINES = 50;
 var ANTIGRAVITY_DOC_EXTS = Object.freeze([
@@ -1742,6 +1743,17 @@ function extractRunChecksCommand(args) {
   }
   return parts2.length > 0 ? parts2.join(" && ") : void 0;
 }
+function extractVerifyCommand(args) {
+  const raw = own2(args, "verify");
+  const direct = str(raw);
+  if (direct !== void 0) return direct.trim() || void 0;
+  const rec = parseRecordItem(raw);
+  if (rec !== null) {
+    const cmd = str(own2(rec, "command"));
+    if (cmd !== void 0) return cmd.trim() || void 0;
+  }
+  return void 0;
+}
 function extractBatchEditPaths(args) {
   let editsRaw = own2(args, "edits");
   if (typeof editsRaw === "string") {
@@ -1796,6 +1808,8 @@ function normalizeInput(name, canonical, args) {
       out.file_paths = batchPaths;
       if (own2(out, "file_path") === void 0) out.file_path = batchPaths[0];
     }
+    const verifyCmd = extractVerifyCommand(effectiveArgs);
+    if (verifyCmd !== void 0 && own2(out, "verify_command") === void 0) out.verify_command = verifyCmd;
   }
   return out;
 }
@@ -6749,11 +6763,46 @@ function onlyLoopbackHttp(raw) {
   }
   return found > 0;
 }
+var AGY_FAST_CLI_NAMES = ["agy-fast-mcp", "agy-fast"];
+var AGY_FAST_CLI_NON_HTTP_SUBCMDS = [
+  "search",
+  "batch_search",
+  "outline",
+  "quick_outline",
+  "slice",
+  "read_slices",
+  "edit",
+  "apply_edits"
+];
+function isAgyFastCliLocalSubcommand(c) {
+  let base = c.argv0.toLowerCase();
+  const slash = Math.max(base.lastIndexOf("/"), base.lastIndexOf("\\"));
+  if (slash >= 0) base = base.slice(slash + 1);
+  for (const ext of [".exe", ".cmd", ".ps1", ".bat"]) {
+    if (base.endsWith(ext)) {
+      base = base.slice(0, base.length - ext.length);
+      break;
+    }
+  }
+  const cliIdx = c.args.indexOf("--cli");
+  if (cliIdx < 0 || cliIdx + 1 >= c.args.length) return false;
+  const sub = c.args[cliIdx + 1].toLowerCase();
+  if (!AGY_FAST_CLI_NON_HTTP_SUBCMDS.includes(sub)) return false;
+  if (AGY_FAST_CLI_NAMES.includes(base)) return true;
+  if (base === "node" && cliIdx >= 1) {
+    const script = c.args[cliIdx - 1].toLowerCase().replaceAll("\\", "/");
+    return script.endsWith("/mcp-server.mjs") && script.includes("agy-fast");
+  }
+  return false;
+}
 function denyKind(c, ev) {
   const name = toolName(c.argv0);
   const loopbackBypass = ev.agent === "antigravity" && onlyLoopbackHttp(c.raw);
   if (has(CURL_COMMANDS, name) && bodyReachesOutput(name, c)) return loopbackBypass ? null : "curl";
-  if (inlineHttp(c.raw)) return loopbackBypass ? null : "http";
+  if (inlineHttp(c.raw)) {
+    if (loopbackBypass || ev.agent === "antigravity" && isAgyFastCliLocalSubcommand(c)) return null;
+    return "http";
+  }
   if (has(BUILD_COMMANDS, name)) return "build";
   return null;
 }
@@ -6800,6 +6849,14 @@ function isAntigravityDoc(abs) {
 function isAntigravityTranscript(abs) {
   return ANTIGRAVITY_TRANSCRIPT_FILES.includes(basename2(abs).toLowerCase());
 }
+function isAntigravityWorkspaceRule(cwd, abs, size) {
+  if (size <= 0 || size > ANTIGRAVITY_RULE_CAP_BYTES) return false;
+  const target = resolve6(cwd, "GEMINI.md");
+  return process.platform === "win32" ? abs.toLowerCase() === target.toLowerCase() : abs === target;
+}
+function hasAntigravityByteOffset(input) {
+  return typeof input.ByteOffset === "number" && Number.isFinite(input.ByteOffset) && input.ByteOffset > 0;
+}
 function antigravityRangeSpan(input) {
   const hasStart = present(input.offset);
   const hasEnd = present(input.limit);
@@ -6843,12 +6900,12 @@ function read(ev, row, input, root) {
         }
         continue;
       }
-      if (isAntigravityDoc(abs) && size > ANTIGRAVITY_DOC_READ_CAP && !isOwnFile(ev.agent, ev.cwd, p) && !isMediaRead(ev.agent, abs) && executeCanOpen(root, abs) && (span === null || span > ANTIGRAVITY_DOC_RANGE_MAX_LINES)) {
+      if (isAntigravityDoc(abs) && size > ANTIGRAVITY_DOC_READ_CAP && !isOwnFile(ev.agent, ev.cwd, p) && !isAntigravityWorkspaceRule(ev.cwd, abs, size) && !isMediaRead(ev.agent, abs) && executeCanOpen(root, abs) && (span === null || span > ANTIGRAVITY_DOC_RANGE_MAX_LINES)) {
         return deny(ANTIGRAVITY_DOC_DENY_MESSAGE(abs, size, row.toolNamePrefix));
       }
     }
   }
-  if (!present(input.offset) && !present(input.limit)) {
+  if (!present(input.offset) && !present(input.limit) && !(ev.agent === "antigravity" && hasAntigravityByteOffset(input))) {
     const cap = readCapFor(ev.agent);
     for (const p of readPaths(input)) {
       const abs = resolve6(ev.cwd, p);

@@ -599,6 +599,15 @@ async function postToolUse(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
     if (k === null) return;
     const subagent = isSubagentCall(ev) ? (ev.agentType || SUBAGENT_NO_TYPE) : null;
     if (k === "edit" && tool.input.dryRun === true) return;
+    const journalVerify = (): void => {
+      const verifyCmd = str(tool.input.verify_command);
+      if (k !== "edit" || verifyCmd === undefined || verifyCmd.trim() === "") return;
+      appendDetached(project, ev.sessionId, {
+        session_id: ev.sessionId, worktree: project.worktree, agent: ev.agent, kind: "cmd", tool: SHELL_TOOL,
+        key: canonicalKey(SHELL_TOOL, verifyCmd), path: null, ok: result.isError ? 0 : 1, exit_code: null,
+        bytes: 0, body: "", turn: ev.turn ?? 0, sandbox_bytes: 0, returned_bytes: 0, subagent,
+      });
+    };
     if (k === "edit") {
       const paths = editPathsOf(tool.input);
       if (paths.length > 1) {
@@ -611,6 +620,7 @@ async function postToolUse(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
             subagent,
           });
         }
+        journalVerify();
         return;
       }
     }
@@ -624,6 +634,7 @@ async function postToolUse(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
       body: k === "index" ? "" : text, turn: ev.turn ?? 0, sandbox_bytes: result.bytes, returned_bytes: returned,
       subagent,
     });
+    journalVerify();
   };
   let decision: Decision;
   try {

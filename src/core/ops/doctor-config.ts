@@ -67,7 +67,9 @@ export function composeMatcher(row: AdapterRow, event?: string): string {
     return out;
   };
   const prefix = escape(row.toolNamePrefix);
-  const names = Object.values(row.nativeTools).flat();
+  const names = event === POST_TOOL_USE && row.id === "antigravity"
+    ? [...row.nativeTools.shell, ...(row.nativeTools.edit ?? [])]
+    : Object.values(row.nativeTools).flat();
   const alts = [...names, prefix + OWN_TOOL_PREFIX + MATCHER_ANY];
   if (event === "PreToolUse" && row.id === "antigravity") alts.push(...ANTIGRAVITY_PRE_CONTEXT_TOOLS.map(escape));
   if (event === POST_TOOL_USE && hasReplace(row)) alts.push(MCP_ANY_MATCH); // D-M2-MCP-1

@@ -6,11 +6,13 @@
 // The error and its stack go to <data root>/hook-errors.log (append only, never cut), never only to stderr.
 // Imports: contracts and the adapter table only. Nothing here throws.
 const fs = process.getBuiltinModule("node:fs") as typeof import("node:fs");
-import { join, resolve } from "node:path";
+import { basename, extname, join, resolve, sep } from "node:path";
 import type { AgentId } from "../contracts/agents.ts";
 import { dataRootOf } from "../project/config-dir.ts";
 import {
-  ANTIGRAVITY_PLUGIN_ROOT_ENV, ANTIGRAVITY_READ_CAP,
+  ANTIGRAVITY_DOC_EXTS, ANTIGRAVITY_DOC_RANGE_MAX_LINES, ANTIGRAVITY_DOC_READ_CAP,
+  ANTIGRAVITY_PLUGIN_ROOT_ENV, ANTIGRAVITY_READ_CAP, ANTIGRAVITY_RULE_CAP_BYTES,
+  ANTIGRAVITY_TRANSCRIPT_FILES, ANTIGRAVITY_TRANSCRIPT_RANGE_MAX_LINES,
   DATA_DIR_ENV, HOOK_ERROR_LOG_FILE, HOOK_FAULT_ENV, HOOK_FAULT_STAGES, NODE_MIN, HOOK_FAIL_CWD_KEYS, HOOK_FAIL_EVENT_KEYS, HOOK_FAIL_INPUT_KEYS, HOOK_FAIL_LINE, HOOK_FAIL_PRE_EVENTS, HOOK_FAIL_REDIRECT, PATH_RANGE_AGENT,
   HOOK_FAIL_TOOLS, HOOK_FAIL_TOOL_KEYS, HOOK_LOG_TAIL_BYTES, OUTPUT_CAP, OWN_TOOL_PREFIX, prefixToolNames, READ_PATH_KEYS, READ_PATH_LIST_KEY,
 } from "../contracts/constants.ts";
@@ -162,23 +164,74 @@ function isPreTool(row: AdapterRow, event: string): boolean {
   return HOOK_FAIL_PRE_EVENTS.includes(e) || (row.eventMap.PreToolUse ?? "").toLowerCase() === e;
 }
 
-function bigFile(abs: string, cap = OUTPUT_CAP): boolean {
+function fileSize(abs: string): number {
   try {
     const st = fs.statSync(abs);
-    return st.isFile() && st.size > cap;
+    return st.isFile() ? st.size : -1;
   } catch {
-    return false;
+    return -1;
   }
 }
 
-/** True when the Read target is a whole file over the output cap. An unreadable, unnamed or ranged target is not denied. */
+function insideCwd(cwd: string, abs: string): boolean {
+  if (cwd === "") return false;
+  const root = resolve(cwd);
+  const a = process.platform === "win32" ? abs.toLowerCase() : abs;
+  const r = process.platform === "win32" ? root.toLowerCase() : root;
+  const prefix = r.endsWith(sep) ? r : r + sep;
+  return a === r || a.startsWith(prefix);
+}
+
+function antigravitySpan(input: Rec): number | null {
+  const startRaw = input.StartLine ?? input.offset;
+  const endRaw = input.EndLine ?? input.limit;
+  if ((startRaw ?? null) === null && (endRaw ?? null) === null) return null;
+  const start = typeof startRaw === "number" && Number.isFinite(startRaw) ? startRaw : undefined;
+  const end = typeof endRaw === "number" && Number.isFinite(endRaw) ? endRaw : undefined;
+  if (start !== undefined && end !== undefined) return end >= start ? end - start + 1 : 1;
+  if (end !== undefined) return end > 0 ? end : 1;
+  return Number.POSITIVE_INFINITY;
+}
+
+/** True when the Read target is a whole file over the output cap (or violates Antigravity's doc/transcript guards). */
 function bigRead(agent: AgentId, input: Rec, cwd: string): boolean {
-  if ((input.offset ?? null) !== null || (input.limit ?? null) !== null || (input.StartLine ?? null) !== null || (input.EndLine ?? null) !== null) return false; // a ranged Read is never denied (same as decide)
-  const cap = agent === "antigravity" ? ANTIGRAVITY_READ_CAP : OUTPUT_CAP;
   const many = Array.isArray(input[READ_PATH_LIST_KEY]) ? (input[READ_PATH_LIST_KEY] as unknown[]).filter((x): x is string => typeof x === "string") : [];
+  const paths = [firstString(input, READ_PATH_KEYS), ...many].filter((p) => p !== "");
+  if (paths.length === 0) return false;
+  if (agent === "antigravity") {
+    const span = antigravitySpan(input);
+    const hasByteOffset = typeof input.ByteOffset === "number" && Number.isFinite(input.ByteOffset) && input.ByteOffset > 0;
+    for (const p of paths) {
+      const abs = resolve(cwd, p);
+      const size = fileSize(abs);
+      if (size <= 0) continue;
+      if (ANTIGRAVITY_TRANSCRIPT_FILES.includes(basename(abs).toLowerCase()) && size > OUTPUT_CAP) {
+        if (span === null || span > ANTIGRAVITY_TRANSCRIPT_RANGE_MAX_LINES) return true;
+        continue;
+      }
+      const isDoc = ANTIGRAVITY_DOC_EXTS.includes(extname(abs).toLowerCase());
+      const wsRule = size <= ANTIGRAVITY_RULE_CAP_BYTES && (process.platform === "win32" ? abs.toLowerCase() === resolve(cwd, "GEMINI.md").toLowerCase() : abs === resolve(cwd, "GEMINI.md"));
+      if (
+        isDoc
+        && size > ANTIGRAVITY_DOC_READ_CAP
+        && insideCwd(cwd, abs)
+        && !isOwnFile(agent, cwd, p)
+        && !wsRule
+        && !isMediaRead(agent, abs)
+        && (span === null || span > ANTIGRAVITY_DOC_RANGE_MAX_LINES)
+      ) {
+        return true;
+      }
+      if (span === null && !hasByteOffset && size > ANTIGRAVITY_READ_CAP && !isMediaRead(agent, abs) && !isOwnFile(agent, cwd, p)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if ((input.offset ?? null) !== null || (input.limit ?? null) !== null || (input.StartLine ?? null) !== null || (input.EndLine ?? null) !== null) return false; // a ranged Read is never denied (same as decide)
   // D-R47-READ-MEDIA-1: an image or PDF the host shows as a block is not denied (same as decide).
   // D-R48-OWN-FILE-1 (#1326): the agent's own skill and rule files are not denied (same as decide).
-  return [firstString(input, READ_PATH_KEYS), ...many].some((p) => p !== "" && bigFile(resolve(cwd, p), cap)
+  return paths.some((p) => fileSize(resolve(cwd, p)) > OUTPUT_CAP
     && !isMediaRead(agent, resolve(cwd, p)) && !isOwnFile(agent, cwd, p));
 }
 

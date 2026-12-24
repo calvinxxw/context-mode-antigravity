@@ -143,6 +143,19 @@ function extractRunChecksCommand(args: Record<string, unknown>): string | undefi
   return parts.length > 0 ? parts.join(" && ") : undefined;
 }
 
+/** Extract optional verify command string from agy-fast apply_edits `{ verify?: string | { command: string } }`. */
+function extractVerifyCommand(args: Record<string, unknown>): string | undefined {
+  const raw = own(args, "verify");
+  const direct = str(raw);
+  if (direct !== undefined) return direct.trim() || undefined;
+  const rec = parseRecordItem(raw);
+  if (rec !== null) {
+    const cmd = str(own(rec, "command"));
+    if (cmd !== undefined) return cmd.trim() || undefined;
+  }
+  return undefined;
+}
+
 /** Extract file paths from agy-fast apply_edits `{ cwd?, edits: [{ path }] }` (supports JSON string array or items). */
 function extractBatchEditPaths(args: Record<string, unknown>): string[] {
   let editsRaw = own(args, "edits");
@@ -198,6 +211,8 @@ function normalizeInput(name: string, canonical: string, args: Record<string, un
       out.file_paths = batchPaths;
       if (own(out, "file_path") === undefined) out.file_path = batchPaths[0];
     }
+    const verifyCmd = extractVerifyCommand(effectiveArgs);
+    if (verifyCmd !== undefined && own(out, "verify_command") === undefined) out.verify_command = verifyCmd;
   }
   return out;
 }

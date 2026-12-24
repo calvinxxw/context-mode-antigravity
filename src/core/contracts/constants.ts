@@ -168,6 +168,7 @@ export const ANTIGRAVITY_READ_CAP = 46080;
 // Non-code reference docs/data on Antigravity (manuals, specs, logs, JSON/CSV): lower cap + slice-span guard
 // so large docs route to ctx_index / ctx_execute(file) instead of flooding chat at the 46 KB code ceiling.
 export const ANTIGRAVITY_DOC_READ_CAP = 20480;
+export const ANTIGRAVITY_RULE_CAP_BYTES = 24000;
 export const ANTIGRAVITY_DOC_RANGE_MAX_LINES = 250;
 export const ANTIGRAVITY_TRANSCRIPT_RANGE_MAX_LINES = 50;
 export const ANTIGRAVITY_DOC_EXTS: readonly string[] = Object.freeze([

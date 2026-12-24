@@ -7,7 +7,7 @@ const { statSync } = process.getBuiltinModule("node:fs") as typeof import("node:
 import { basename, extname, resolve } from "node:path";
 import {
   ANTIGRAVITY_DOC_EXTS, ANTIGRAVITY_DOC_RANGE_MAX_LINES, ANTIGRAVITY_DOC_READ_CAP, ANTIGRAVITY_READ_CAP,
-  ANTIGRAVITY_TRANSCRIPT_FILES, ANTIGRAVITY_TRANSCRIPT_RANGE_MAX_LINES,
+  ANTIGRAVITY_RULE_CAP_BYTES, ANTIGRAVITY_TRANSCRIPT_FILES, ANTIGRAVITY_TRANSCRIPT_RANGE_MAX_LINES,
   BUILD_COMMANDS, CURL_COMMANDS, CURL_DUMP_HEADER_FLAG, CURL_SILENT_FLAGS, CURL_VERBOSE_FLAGS,
   DENY_EXEC_TOOL, DENY_INTENT_DEFAULT, DENY_PREFIX, DENY_RUN_HERE_LINE, DENY_TOOL_LABEL, DENY_WEBFETCH_JOIN,
   DENY_WEBFETCH_TOOLS, DENY_WHAT, DENY_WHAT_SUFFIX, DUMP_BYTE_FLAGS, DUMP_COUNT_COMMANDS, DUMP_COUNT_FLAGS, FETCH_CALL, FETCH_QUOTES,
@@ -316,12 +316,40 @@ function onlyLoopbackHttp(raw: string): boolean {
   return found > 0;
 }
 
+const AGY_FAST_CLI_NAMES: readonly string[] = ["agy-fast-mcp", "agy-fast"];
+const AGY_FAST_CLI_NON_HTTP_SUBCMDS: readonly string[] = [
+  "search", "batch_search", "outline", "quick_outline", "slice", "read_slices", "edit", "apply_edits",
+];
+
+/** True when a command invokes agy-fast's local CLI for search/outline/slice/edit (patterns may contain HTTP text literals). */
+function isAgyFastCliLocalSubcommand(c: SimpleCommand): boolean {
+  let base = c.argv0.toLowerCase();
+  const slash = Math.max(base.lastIndexOf("/"), base.lastIndexOf("\\"));
+  if (slash >= 0) base = base.slice(slash + 1);
+  for (const ext of [".exe", ".cmd", ".ps1", ".bat"]) {
+    if (base.endsWith(ext)) { base = base.slice(0, base.length - ext.length); break; }
+  }
+  const cliIdx = c.args.indexOf("--cli");
+  if (cliIdx < 0 || cliIdx + 1 >= c.args.length) return false;
+  const sub = c.args[cliIdx + 1].toLowerCase();
+  if (!AGY_FAST_CLI_NON_HTTP_SUBCMDS.includes(sub)) return false;
+  if (AGY_FAST_CLI_NAMES.includes(base)) return true;
+  if (base === "node" && cliIdx >= 1) {
+    const script = c.args[cliIdx - 1].toLowerCase().replaceAll("\\", "/");
+    return script.endsWith("/mcp-server.mjs") && script.includes("agy-fast");
+  }
+  return false;
+}
+
 /** 5c, in the §6.1 order: curl/wget, inline HTTP, build tool. */
 function denyKind(c: SimpleCommand, ev: CanonicalHookEvent): DenyKind | null {
   const name = toolName(c.argv0); // D-1647-WIN-LAUNCHER-1
   const loopbackBypass = ev.agent === "antigravity" && onlyLoopbackHttp(c.raw);
   if (has(CURL_COMMANDS, name) && bodyReachesOutput(name as "curl" | "wget", c)) return loopbackBypass ? null : "curl";
-  if (inlineHttp(c.raw)) return loopbackBypass ? null : "http";
+  if (inlineHttp(c.raw)) {
+    if (loopbackBypass || (ev.agent === "antigravity" && isAgyFastCliLocalSubcommand(c))) return null;
+    return "http";
+  }
   if (has(BUILD_COMMANDS, name)) return "build";
   return null;
 }
@@ -379,6 +407,17 @@ function isAntigravityDoc(abs: string): boolean {
 
 function isAntigravityTranscript(abs: string): boolean {
   return ANTIGRAVITY_TRANSCRIPT_FILES.includes(basename(abs).toLowerCase());
+}
+
+/** Workspace-root GEMINI.md within Antigravity's 24 KB rule cap (e.g. agy-fast --swarm-rules) passes whole like an own rule file. */
+function isAntigravityWorkspaceRule(cwd: string, abs: string, size: number): boolean {
+  if (size <= 0 || size > ANTIGRAVITY_RULE_CAP_BYTES) return false;
+  const target = resolve(cwd, "GEMINI.md");
+  return process.platform === "win32" ? abs.toLowerCase() === target.toLowerCase() : abs === target;
+}
+
+function hasAntigravityByteOffset(input: Record<string, unknown>): boolean {
+  return typeof input.ByteOffset === "number" && Number.isFinite(input.ByteOffset) && input.ByteOffset > 0;
 }
 
 /** Compute inclusive line span for Antigravity ranged read_file (offset=StartLine, limit=EndLine). Returns null when unranged. */
@@ -447,6 +486,7 @@ function read(ev: CanonicalHookEvent, row: AdapterRow, input: Record<string, unk
         isAntigravityDoc(abs)
         && size > ANTIGRAVITY_DOC_READ_CAP
         && !isOwnFile(ev.agent, ev.cwd, p)
+        && !isAntigravityWorkspaceRule(ev.cwd, abs, size)
         && !isMediaRead(ev.agent, abs)
         && executeCanOpen(root, abs)
         && (span === null || span > ANTIGRAVITY_DOC_RANGE_MAX_LINES)
@@ -456,7 +496,7 @@ function read(ev: CanonicalHookEvent, row: AdapterRow, input: Record<string, unk
     }
   }
 
-  if (!present(input.offset) && !present(input.limit)) {
+  if (!present(input.offset) && !present(input.limit) && !(ev.agent === "antigravity" && hasAntigravityByteOffset(input))) {
     const cap = readCapFor(ev.agent);
     for (const p of readPaths(input)) {
       const abs = resolve(ev.cwd, p);

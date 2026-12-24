@@ -777,9 +777,9 @@ function canonicalName(name, ownPrefix) {
   if (name.startsWith(ownPrefix)) return name.slice(ownPrefix.length);
   if (!name.startsWith(MCP_PREFIX)) return name;
   const rest = name.slice(MCP_PREFIX.length);
-  const sep4 = rest.indexOf(MCP_SEP);
-  if (sep4 < 0) return name;
-  return "mcp:" + rest.slice(0, sep4) + ":" + rest.slice(sep4 + MCP_SEP.length);
+  const sep5 = rest.indexOf(MCP_SEP);
+  if (sep5 < 0) return name;
+  return "mcp:" + rest.slice(0, sep5) + ":" + rest.slice(sep5 + MCP_SEP.length);
 }
 function outputOf(resp) {
   if (resp === void 0) return "";
@@ -1298,9 +1298,9 @@ function canonicalName4(name) {
   if (Object.hasOwn(NATIVE_TO_CANONICAL4, name)) return NATIVE_TO_CANONICAL4[name];
   if (!name.startsWith(MCP_PREFIX2)) return name;
   const rest = name.slice(MCP_PREFIX2.length);
-  const sep4 = rest.indexOf(MCP_SEP2);
-  if (sep4 <= 0 || sep4 === rest.length - 1) return name;
-  return "mcp:" + rest.slice(0, sep4) + ":" + rest.slice(sep4 + MCP_SEP2.length);
+  const sep5 = rest.indexOf(MCP_SEP2);
+  if (sep5 <= 0 || sep5 === rest.length - 1) return name;
+  return "mcp:" + rest.slice(0, sep5) + ":" + rest.slice(sep5 + MCP_SEP2.length);
 }
 var isNum2 = (v) => typeof v === "number" && Number.isFinite(v);
 function policyInput(name, canonical, input) {
@@ -1432,9 +1432,9 @@ function canonicalName5(name) {
   if (Object.hasOwn(NATIVE_TO_CANONICAL5, name)) return NATIVE_TO_CANONICAL5[name];
   if (!name.startsWith(MCP_PREFIX3)) return name;
   const rest = name.slice(MCP_PREFIX3.length);
-  const sep4 = rest.indexOf(MCP_SEP3);
-  if (sep4 <= 0 || sep4 === rest.length - 1) return name;
-  return "mcp:" + rest.slice(0, sep4) + ":" + rest.slice(sep4 + MCP_SEP3.length);
+  const sep5 = rest.indexOf(MCP_SEP3);
+  if (sep5 <= 0 || sep5 === rest.length - 1) return name;
+  return "mcp:" + rest.slice(0, sep5) + ":" + rest.slice(sep5 + MCP_SEP3.length);
 }
 function readResult5(resp) {
   const text2 = resp === void 0 ? "" : typeof resp === "string" ? resp : JSON.stringify(resp);
@@ -1731,9 +1731,9 @@ function canonicalName6(name, args, event) {
   if (Object.hasOwn(NATIVE_TO_CANONICAL8, name)) return NATIVE_TO_CANONICAL8[name];
   if (!name.startsWith(MCP_PREFIX4)) return name;
   const rest = name.slice(MCP_PREFIX4.length);
-  const sep4 = rest.indexOf(MCP_SEP4);
-  if (sep4 <= 0 || sep4 === rest.length - 1) return name;
-  return "mcp:" + rest.slice(0, sep4) + ":" + rest.slice(sep4 + MCP_SEP4.length);
+  const sep5 = rest.indexOf(MCP_SEP4);
+  if (sep5 <= 0 || sep5 === rest.length - 1) return name;
+  return "mcp:" + rest.slice(0, sep5) + ":" + rest.slice(sep5 + MCP_SEP4.length);
 }
 function parseRecordItem(item) {
   if (isRecord3(item)) return item;
@@ -1765,6 +1765,17 @@ function extractRunChecksCommand(args) {
     if (cmd !== void 0) parts.push(cmd);
   }
   return parts.length > 0 ? parts.join(" && ") : void 0;
+}
+function extractVerifyCommand(args) {
+  const raw = own2(args, "verify");
+  const direct = str(raw);
+  if (direct !== void 0) return direct.trim() || void 0;
+  const rec = parseRecordItem(raw);
+  if (rec !== null) {
+    const cmd = str(own2(rec, "command"));
+    if (cmd !== void 0) return cmd.trim() || void 0;
+  }
+  return void 0;
 }
 function extractBatchEditPaths(args) {
   let editsRaw = own2(args, "edits");
@@ -1820,6 +1831,8 @@ function normalizeInput(name, canonical, args) {
       out2.file_paths = batchPaths;
       if (own2(out2, "file_path") === void 0) out2.file_path = batchPaths[0];
     }
+    const verifyCmd = extractVerifyCommand(effectiveArgs);
+    if (verifyCmd !== void 0 && own2(out2, "verify_command") === void 0) out2.verify_command = verifyCmd;
   }
   return out2;
 }
@@ -2176,7 +2189,7 @@ function UNSUPPORTED_SETUP_LINE(name) {
 }
 function segmentsOf(dir) {
   let parts = [dir];
-  for (const sep4 of V1_PATH_SEPS) parts = parts.flatMap((p3) => p3.split(sep4));
+  for (const sep5 of V1_PATH_SEPS) parts = parts.flatMap((p3) => p3.split(sep5));
   return parts;
 }
 function hasRun(parts, run) {
@@ -5553,7 +5566,7 @@ import { closeSync as closeSync2, existsSync as existsSync12, fstatSync, mkdirSy
 import { delimiter, dirname as dirname9, join as join13 } from "node:path";
 
 // src/core/hooks/fallback.ts
-import { join as join5, resolve as resolve5 } from "node:path";
+import { basename as basename2, extname as extname3, join as join5, resolve as resolve5, sep as sep3 } from "node:path";
 
 // src/core/policy/read-media.ts
 import { extname } from "node:path";
@@ -8270,8 +8283,8 @@ function replaceToml(text2, doc, path18, value) {
   let out2 = text2;
   for (const [s, e, put] of cuts) out2 = out2.slice(0, s) + put + out2.slice(e);
   if (owned.length > 0 || block2 === "") return out2;
-  const sep4 = out2 === "" ? "" : out2.endsWith("\n\n") ? "" : out2.endsWith("\n") ? "\n" : "\n\n";
-  return out2 + sep4 + block2;
+  const sep5 = out2 === "" ? "" : out2.endsWith("\n\n") ? "" : out2.endsWith("\n") ? "\n" : "\n\n";
+  return out2 + sep5 + block2;
 }
 var tableLike = (v) => v === void 0 || isPlainObject(v);
 function setTomlText(text2, path18, value) {
@@ -8309,7 +8322,7 @@ function setText(agent, path18, text2, format, key, value) {
 function isNodeCommand(command) {
   if (typeof command !== "string") return false;
   let at = -1;
-  for (const sep4 of V1_PATH_SEPS) at = Math.max(at, command.lastIndexOf(sep4));
+  for (const sep5 of V1_PATH_SEPS) at = Math.max(at, command.lastIndexOf(sep5));
   const exe = command.slice(at + 1).toLowerCase();
   return exe === HOST_NODE_COMMAND || exe === HOST_NODE_COMMAND + EXE_SUFFIX;
 }
@@ -8411,7 +8424,7 @@ function isV2McpTable(v) {
   const first = Array.isArray(v[MCP_ARGS_FIELD]) ? v[MCP_ARGS_FIELD][0] : void 0;
   if (typeof first !== "string") return false;
   let at = -1;
-  for (const sep4 of V1_PATH_SEPS) at = Math.max(at, first.lastIndexOf(sep4));
+  for (const sep5 of V1_PATH_SEPS) at = Math.max(at, first.lastIndexOf(sep5));
   return first.slice(at + 1) === SERVER_ENTRY_FILE;
 }
 var listOf = (v) => Array.isArray(v) ? v : [];
@@ -8442,7 +8455,7 @@ function flatCommands(events2, prefix) {
   return out2;
 }
 var isV1Hook = (cmd) => cmd.includes(SERVER_KEY) && (V1_SCRIPT_NAMES.some((name) => cmd.includes(name)) || cmd.includes(V1_HOOK_COMMAND));
-var isCodexScript = (cmd) => V1_PATH_SEPS.some((sep4) => V1_CODEX_SCRIPT_NAMES.some((name) => cmd.includes(V1_CODEX_HOOKS_DIR.join(sep4) + sep4 + name)));
+var isCodexScript = (cmd) => V1_PATH_SEPS.some((sep5) => V1_CODEX_SCRIPT_NAMES.some((name) => cmd.includes(V1_CODEX_HOOKS_DIR.join(sep5) + sep5 + name)));
 function dataDir(dir, reason, out2) {
   if (existsSync6(dir)) out2.push(finding(dir, "", reason));
 }
@@ -8684,7 +8697,7 @@ function detectV1(agent, home, scope = {}) {
 
 // src/core/ops/plugin-root.ts
 import { existsSync as existsSync7, readdirSync as readdirSync5, readFileSync as readFileSync4, realpathSync as realpathSync4 } from "node:fs";
-import { dirname as dirname6, isAbsolute as isAbsolute4, join as join9, sep as sep3 } from "node:path";
+import { dirname as dirname6, isAbsolute as isAbsolute4, join as join9, sep as sep4 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 var parseOrNull = (text2) => {
   try {
@@ -8973,7 +8986,7 @@ function composeMatcher(row, event) {
     return out2;
   };
   const prefix = escape(row.toolNamePrefix);
-  const names = Object.values(row.nativeTools).flat();
+  const names = event === POST_TOOL_USE && row.id === "antigravity" ? [...row.nativeTools.shell, ...row.nativeTools.edit ?? []] : Object.values(row.nativeTools).flat();
   const alts = [...names, prefix + OWN_TOOL_PREFIX + MATCHER_ANY];
   if (event === "PreToolUse" && row.id === "antigravity") alts.push(...PRE_CONTEXT_TOOL_NAMES.map(escape));
   if (event === POST_TOOL_USE && hasReplace(row)) alts.push(MCP_ANY_MATCH);
@@ -8984,7 +8997,7 @@ function composeMatcher(row, event) {
 }
 var lastSegment = (p3) => {
   let at = -1;
-  for (const sep4 of V1_PATH_SEPS) at = Math.max(at, p3.lastIndexOf(sep4));
+  for (const sep5 of V1_PATH_SEPS) at = Math.max(at, p3.lastIndexOf(sep5));
   return p3.slice(at + 1);
 };
 var CODEX_PLUGIN_KEY = `${SERVER_KEY}@${SERVER_KEY}`;
