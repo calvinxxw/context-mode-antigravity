@@ -32,7 +32,10 @@ export interface ToolCall {
 // persistedPath (D-M2-SHAPE-2): the host kept the whole output in this file and `text` is only its head.
 // blocks (D-M2-MCP-1): the host gave an MCP content-block array; a replace must be one text block.
 // keep: a block is not text (image, resource), so the original result stays.
-export interface ToolResultInfo { isError: boolean; bytes: number; text?: string; exitCode?: number; persistedPath?: string; blocks?: boolean; keep?: boolean; shape?: Record<string, unknown>; }
+/** D-1661-OMP-STATUS-1: `line` names the state in a preview; `seen` holds the words of the host's own notice for it. */
+export interface RunStatus { line: string; seen: readonly string[] }
+export interface ToolResultInfo { isError: boolean; bytes: number; text?: string; exitCode?: number; persistedPath?: string; blocks?: boolean; keep?: boolean; shape?: Record<string, unknown>; status?: RunStatus; }
+// status (D-1661-OMP-STATUS-1): the state of a shell run that its text no longer shows once it is replaced (omp).
 // shape (D-M2-MCP-1, D-CC-SHAPE-1, D-R33-CC-SHELL-1): the native tool object (Bash, Read file, Grep, Glob, WebFetch) as the host gave it; a replace keeps its fields and swaps the text field.
 
 export type Decision =
@@ -68,7 +71,9 @@ export interface ProjectContext {
   projectDir: string;      // ~/.context-mode/projects/<projectKey>
   dbPath: string;          // <projectDir>/context.db
   worktree: string;        // realpath of this worktree root
-  containmentRoot: string; // git common dir parent; all worktrees inside (#954, #1294)
+  containmentRoot: string; // D-SEC-CONTAIN-1: this session's worktree (messages name it); was the git common dir parent (#954, #1294)
+  containmentRoots?: readonly string[]; // D-SEC-CONTAIN-1: the roots a tool path may be in (this worktree and every registered worktree); absent = [containmentRoot]
+  startDir?: string;       // D-SEC-RULE-FILES-1: realpath of the folder the session started in (CLAUDE_PROJECT_DIR); absent = worktree
   agent: AgentId;
   source: ProjectSourceKind;
 }
@@ -179,6 +184,7 @@ export interface SimpleCommand {
   insideConstruct?: string;    // DECISIONS-r9 P1: "case", or the function's name
   wrappedBy?: string[];        // impl/08 §3.1: unwrapped wrappers, outermost first
   wrapperLevels?: string[];    // D-SEC-WRAP-1: the words at each peeled wrapper, outermost first (set only when peeled)
+  readsStdin?: true;           // D-SEC-SHELL-1: a shell or interpreter that runs a script it reads from stdin (set only when true)
 }
 
 // DECISIONS-r9 P2: the only six ParseError codes.

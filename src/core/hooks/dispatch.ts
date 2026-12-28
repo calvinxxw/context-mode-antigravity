@@ -8,7 +8,7 @@ import { AGENT_IDS, type AgentId } from "../contracts/agents.ts";
 import {
   ANTIGRAVITY_PLUGIN_ROOT_ENV,
   COMPACTED_META_PREFIX, COMPACT_POINTER_LINE, OUTPUT_CAP, COMPACT_STATE_KEY, DECISION_OPTION_KEY, DECISION_SOURCE, DECISION_TOOL, EDIT_PATH_KEYS, EDIT_TOOLS, EXIT_CODE_LINE_PREFIX,
-  OWN_TOOL_PREFIX, MCP_SERVER_TOOL_PREFIX, PLUGIN_CALL_ID_PREFIX, prefixToolNames, MAX_CHUNK_BYTES, REPLACE_CHUNK_BYTES, REPLACE_HANDLE_LINE, REPLACE_READ_LINE, REPLACE_RETURN_BYTES, REPLACE_TRIGGER_BYTES, RANGE_READ_TOOLS, READ_PATH_KEYS, SKILL_LOAD_TOOLS, READ_RANGE_KEYS, SHAPE_RETURN_BYTES, PARSE_ERROR_DENY_LINE, PENDING_COMPACT_FLAG, PENDING_COMPACT_KEY,
+  AGENT_FILE_EXT, OWN_TOOL_PREFIX, MCP_SERVER_TOOL_PREFIX, PLUGIN_CALL_ID_PREFIX, prefixToolNames, MAX_CHUNK_BYTES, REPLACE_CHUNK_BYTES, REPLACE_HANDLE_LINE, REPLACE_READ_LINE, SHORT_HANDLE_LINES, REPLACE_RETURN_BYTES, REPLACE_TRIGGER_BYTES, RANGE_READ_TOOLS, READ_PATH_KEYS, SKILL_LOAD_TOOLS, READ_RANGE_KEYS, SHAPE_RETURN_BYTES, PARSE_ERROR_DENY_LINE, PENDING_COMPACT_FLAG, PENDING_COMPACT_KEY,
   PENDING_COMPACT_META_PREFIX, POLICY_UNREADABLE_LINE, RECALL_KEY, RECALL_MAX_ROWS, RECALL_SEEN_META_PREFIX, HOOK_TIMEOUT_MS, RECALL_RANK_MARGIN_MS, RECALL_RANK_START_MS, RECALL_UNIT_CANDIDATES, RECALL_UNITS_SEEN_META_PREFIX, RESUME_HINT, RESUME_HINT_KEY, RUN_WRAPPER_FILE,
   RUN_WRAPPER_AGENT, RUN_WRAPPER_NODE, PERSISTED_FILE_LINE, SEARCH_TWIN_LINE, SEARCH_WRAPPER_FILE, SUBAGENT_HANDLE_LINE, ECHO_MAX_BYTES, SHELL_TOOL, SOURCE_LABEL_MAX_CHARS, SUBAGENT_SOURCE_PREFIX, SYNC_INDEX_MAX_BYTES, TOOL_PREFIX_SLOT,
   USER_DENY_REASON_PREFIX, HOST_MESSAGE_TAGS, HOST_PID_ENV,
@@ -19,12 +19,13 @@ import type {
 } from "../contracts/types.ts";
 import { PLUGIN_TOOL_NAME_PREFIX as ANTIGRAVITY_PLUGIN_TOOL_PREFIX } from "../../adapters/antigravity.ts";
 import { getAdapter, hasRecall, hasReplace } from "../../adapters/table.ts";
-import { decide } from "../policy/decide.ts";
+import { decide, ownFileDump, runWrapperCommand } from "../policy/decide.ts";
 import { substitutions } from "../policy/lexer.ts";
 import { parseShell } from "../policy/parse.ts";
 import { isOwnFile } from "../policy/own-file.ts";
 import { isScriptCall, isSubagentCall, pickSubagentCase, toolSetForAgentType, type ToolSetSources } from "../policy/subagent.ts";
-import { readUserRules } from "../policy/user-deny.ts";
+import { readUserRules, ruleDirsOf } from "../policy/user-deny.ts";
+import { RUN_GRANT_KEY, writeAskGrant } from "../policy/ask-grant.ts";
 import { writeAntigravityContext } from "../project/antigravity-context.ts";
 import { resolveProject } from "../project/resolve.ts";
 import { claudeDirOf, homeDirOf } from "../project/config-dir.ts";
@@ -39,7 +40,8 @@ import { renderState } from "../compaction/render.ts";
 import { pickRecall } from "../compaction/recall.ts";
 import { chunkText } from "../index/chunk.ts";
 import { moreLine, selectChunksInMemory } from "../index/select.ts";
-import { shapeDigest } from "../index/shape.ts";
+import { shapeParts } from "../index/shape.ts";
+import { withStatus } from "./run-status.ts";
 import { appendDetached } from "./detached.ts";
 import { answered, beginHookRun, drain, hookDb, hookRun, indexAfterAnswer, readSeen, writeDetached, writeOrSpool, type SpoolOp } from "./spool.ts";
 import { askedWords } from "./handle-query.ts";
@@ -473,7 +475,9 @@ function toolSetSources(ev: CanonicalHookEvent, project: ProjectContext, env: No
 // ---------- §4.5 PreToolUse ----------
 
 async function preToolUse(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectContext, env: NodeJS.ProcessEnv): Promise<Decision> {
-  const rules = readUserRules(project.worktree, ev.agent, env);
+  const rules = readUserRules(ruleDirsOf(project), ev.agent, env);
+  // D-SEC-RULE-FILES-1 (H1): a managed settings file that does not parse fails closed, flag or not.
+  if (rules !== null && rules.closed === true) return { kind: "deny", reason: prefixToolNames(POLICY_UNREADABLE_LINE, row.toolNamePrefix) };
   const userDeny = rules === null ? null : rules.deny;
   const decision0 = decide(ev, row, userDeny, project, rules === null ? [] : rules.ask);
   let decision = decision0;
@@ -492,7 +496,22 @@ async function preToolUse(ev: CanonicalHookEvent, row: AdapterRow, project: Proj
   // D-1558-NO-CTX-TOOLS-1 (#1558): a redirect names ctx_execute; a host that did not take it runs the call. The user's own
   // rules stay (D-M3-H2-5).
   if (decision.kind === "deny" && ev.ctxTools === false && !isUserPolicyDeny(decision.reason, row)) return ALLOW;
+  if (decision.kind === "ask") askGrant(ev, project);
   return decision; // no PreToolUse hint, so no throttle marker and no DB touch (D-M7-RR-2)
+}
+
+// D-SEC-TOOL-RULES-1 (M1): the host asks the user about this call; the tool that runs it (ctx_execute, ctx_batch,
+// ctx_index by the host's call id, run.mjs by its command) takes the grant once, and refuses an ask-rule call without one.
+const GRANTED_TOOLS: readonly string[] = ["ctx_execute", "ctx_batch", "ctx_index"];
+function askGrant(ev: CanonicalHookEvent, project: ProjectContext): void {
+  const tool = ev.tool;
+  if (tool === undefined) return;
+  if (GRANTED_TOOLS.includes(tool.canonicalName)) {
+    if (tool.callId !== undefined && tool.callId !== "") writeAskGrant(project.projectDir, tool.callId, tool.canonicalName);
+    return;
+  }
+  const inner = tool.canonicalName === SHELL_TOOL && typeof tool.input.command === "string" ? runWrapperCommand(tool.input.command) : null;
+  if (inner !== null) writeAskGrant(project.projectDir, RUN_GRANT_KEY + inner, SHELL_TOOL);
 }
 
 function isShell(tool: ToolCall, row: AdapterRow): boolean {
@@ -651,8 +670,10 @@ async function postToolUse(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
   return decision;
 }
 
-/** D-R48-OWN-FILE-1 (#1326): a read-like tool whose target is one of the agent's own instruction or skill files. */
+/** D-R48-OWN-FILE-1 (#1326): a read-like tool whose target is one of the agent's own instruction or skill files.
+ *  D-1648-OWN-CAT-1 (#1648): also a shell call whose whole output is one such file (`cat ~/.claude/skills/x/SKILL.md`). */
 function ownRead(ev: CanonicalHookEvent, tool: ToolCall, env: NodeJS.ProcessEnv): boolean {
+  if (tool.canonicalName === SHELL_TOOL) return ownFileDump(ev.agent, ev.cwd, str(tool.input.command), env);
   if (!RANGE_READ_TOOLS.includes(tool.canonicalName)) return false;
   const p = READ_PATH_KEYS.map((k) => tool.input[k]).find((v): v is string => typeof v === "string" && v !== "");
   return p !== undefined && isOwnFile(ev.agent, ev.cwd, p, env);
@@ -669,6 +690,7 @@ async function postReplace(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
   }
   if (result.bytes <= REPLACE_TRIGGER_BYTES) return ALLOW; // D-M7-SV-1
   if (ompSpillRead(ev, tool)) return ALLOW; // D-1444-OMP-SPILL-1 (#1444): omp's own spill file, which omp told the model to read
+  if (ompSkillRead(ev, tool)) return ALLOW; // D-1662-OMP-SKILL-URL-1 (#1662): omp loads a skill by read skill://<name>
   if (result.bytes <= OUTPUT_CAP && twinReadBack(tool)) return ALLOW; // D-1466-TWIN-READ-1 (#1466): the printed search.mjs call
   if (ownRead(ev, tool, env)) return ALLOW; // D-R48-OWN-FILE-1 (#1326): a skill or rule file reaches the model whole
   if (SKILL_LOAD_TOOLS.includes(tool.canonicalName)) return ALLOW; // D-1404-SKILL-LOAD-1 (#1404): a loaded skill joins the prompt whole
@@ -769,10 +791,12 @@ async function postReplace(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
   // The search.mjs twin takes a source id; a spooled source (no id yet) keeps the ctx_search line alone.
   const pointer = handleLine + (caller.shell && ev.agent === RUN_WRAPPER_AGENT && sourceId !== null ? searchTwin(handle, wholeRead ? "" : intent, project) : "")
     + (persistedFile !== undefined && canRead ? PERSISTED_FILE_LINE(persistedFile) : "");
-  const digest = shapeDigest(text, rankQuery ?? intent, SHAPE_RETURN_BYTES); // D-M2-JSON-1
-  if (digest !== null) return { kind: "replace", output: replaceOutput(digest, pointer) };
-  const selected = selectChunksInMemory(chunks, intent, budget, label, rankQuery);
-  return { kind: "replace", output: selected.more !== null ? replaceOutput(selected.text, pointer) : selected.text };
+  const digest = shapeParts(text, rankQuery ?? intent, SHAPE_RETURN_BYTES); // D-M2-JSON-1
+  const selected = digest !== null ? { text: digest.units, more: "" } : selectChunksInMemory(chunks, intent, budget, label, rankQuery);
+  const output = selected.more !== null ? replaceOutput((digest?.header ?? "") + selected.text, pointer) : selected.text;
+  if (result.status === undefined || !caller.ctx) return { kind: "replace", output };
+  const pointers = [handleLine, ...SHORT_HANDLE_LINES(intent, handle, result.bytes, row.toolNamePrefix, asked)];
+  return { kind: "replace", output: withStatus(output, selected.text, result.status, pointers) };
 }
 
 type Caller = { ctx: boolean; shell: boolean; read: boolean };
@@ -852,6 +876,21 @@ function ompSpillRead(ev: CanonicalHookEvent, tool: ToolCall): boolean {
 }
 
 const OMP_SPILL_PREFIX = "local://";
+
+/** D-1662-OMP-SKILL-URL-1 (#1662): an omp read of a skill by its skill:// address (omp docs/skills.md): skill://<name> or
+ *  skill://<namespace>/<name> is that skill's SKILL.md, and skill://<name>/<path> a file in its dir. A skill (a last part
+ *  with no extension) or a Markdown file there is an instruction file, as D-R48-OWN-FILE-1 and D-1404-SKILL-LOAD-1 read
+ *  them: it reaches the model whole. Any other file in the skill dir keeps the normal rules. Plain string parse. */
+function ompSkillRead(ev: CanonicalHookEvent, tool: ToolCall): boolean {
+  if (ev.agent !== "omp" || !RANGE_READ_TOOLS.includes(tool.canonicalName)) return false;
+  const p = READ_PATH_KEYS.map((k) => tool.input[k]).find((v): v is string => typeof v === "string" && v !== "");
+  if (p === undefined || !p.startsWith(OMP_SKILL_PREFIX)) return false;
+  const last = p.slice(p.lastIndexOf("/") + 1);
+  const dot = last.lastIndexOf(".");
+  return dot <= 0 || last.slice(dot).toLowerCase() === AGENT_FILE_EXT;
+}
+
+const OMP_SKILL_PREFIX = "skill://";
 
 function ompRangedRead(ev: CanonicalHookEvent, tool: ToolCall): boolean {
   if (ev.agent !== "omp" || !RANGE_READ_TOOLS.includes(tool.canonicalName)) return false;

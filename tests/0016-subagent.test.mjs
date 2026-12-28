@@ -626,6 +626,52 @@ describe("ADR-0016: run wrapper", { concurrency: CONC }, () => {
     assert.equal(existsSync(join(ws, "marker")), false);
   });
 
+  // D-SEC-SHELL-1 (M5): run.mjs took the deny list on its argv as the whole policy, so a run.mjs call written with an
+  // empty list ran any command. It now reads the project's and the user's own rules too, deny and ask: a command an ask
+  // rule covers cannot be asked about here, so it is refused.
+  test("[D-SEC-SHELL-1] M5: run.mjs reads the user's own rules, not only the list on its argv", (t) => {
+    const { ws, run } = fixture(t);
+    mkdirSync(join(ws, ".claude"), { recursive: true });
+    writeFileSync(join(ws, ".claude", "settings.json"), JSON.stringify({ permissions: { deny: ["Bash(touch:*)"], ask: ["Bash(mkdir:*)"] } }));
+    const denied = run([b64("touch marker"), b64("[]")]);
+    assert.equal(denied.status, C.RUN_FAIL_EXIT, denied.stdout);
+    assert.ok(denied.stderr.startsWith(C.USER_DENY_REASON_PREFIX + "Bash(touch:*)"), denied.stderr);
+    assert.equal(existsSync(join(ws, "marker")), false);
+    const asked = run([b64("mkdir made"), b64("[]")]);
+    assert.equal(asked.status, C.RUN_FAIL_EXIT, asked.stdout);
+    assert.ok(asked.stderr.includes("Bash(mkdir:*)"), asked.stderr);
+    assert.equal(existsSync(join(ws, "made")), false);
+    const ok = run([b64("echo fine"), b64("[]")]);
+    assert.equal(ok.status, 0, ok.stderr);
+  });
+
+  // D-SEC-TOOL-RULES-1 (M1): the hook asks about the Bash run.mjs line by the command inside it; once the user said yes
+  // (the host runs the call), run.mjs runs that command once. A second run of it is asked about again.
+  test("[D-SEC-TOOL-RULES-1] run.mjs runs an ask-rule command once after the hook asked about it", async (t) => {
+    const { ws, bundle, run } = fixture(t);
+    mkdirSync(join(ws, ".claude"), { recursive: true });
+    writeFileSync(join(ws, ".claude", "settings.json"), JSON.stringify({ permissions: { ask: ["Bash(mkdir:*)"] } }));
+    const home = join(ws, ".."); // run.mjs runs with HOME there
+    const args = [b64("mkdir made"), b64("[]")];
+    const command = "node " + JSON.stringify(join(bundle, "run.mjs")) + " " + args.join(" ");
+    const saved = process.env[C.DATA_DIR_ENV];
+    process.env[C.DATA_DIR_ENV] = join(home, ".context-mode"); // the project dir comes from the process env (D-M1-T3-5)
+    let hook;
+    try {
+      hook = await handleHook("claude-code", { hook_event_name: "PreToolUse", session_id: "s-run-ask", cwd: ws, tool_name: "Bash", tool_input: { command } }, { PATH: process.env.PATH, HOME: home, USERPROFILE: home });
+    } finally {
+      if (saved === undefined) delete process.env[C.DATA_DIR_ENV]; else process.env[C.DATA_DIR_ENV] = saved;
+    }
+    assert.equal(JSON.parse(hook.stdout).hookSpecificOutput?.permissionDecision, "ask", hook.stdout);
+    const first = run(args);
+    assert.equal(first.status, 0, first.stderr);
+    assert.equal(existsSync(join(ws, "made")), true);
+    rmSync(join(ws, "made"), { recursive: true });
+    const second = run(args);
+    assert.equal(second.status, C.RUN_FAIL_EXIT, "a grant is for one run: " + second.stdout);
+    assert.ok(second.stderr.includes("Bash(mkdir:*)"), second.stderr);
+  });
+
   test("[M3] run.mjs: a routing deny (the reason the hook sent it here) does not refuse the command", (t) => {
     const { run } = fixture(t);
     const r = run([b64("cat /dev/null; echo ran"), b64("[]")]);

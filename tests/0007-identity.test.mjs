@@ -18,7 +18,7 @@ import { hostConfigPath } from "../src/core/ops/host-write.ts";
 import { resolvePluginRoot } from "../src/core/ops/plugin-root.ts";
 import { runUninstall } from "../src/core/ops/uninstall.ts";
 import { claudeDirOf, copilotDirOf, homeDirOf, resolveConfigDir, kiroDirOf, opencodeDirOf, piAgentDirOf, vscodeUserDirOf } from "../src/core/project/config-dir.ts";
-import { isInside, commonRoot, sharedRoot } from "../src/core/project/contain.ts";
+import { allowedRootOf, isInside } from "../src/core/project/contain.ts";
 import { resolveProject } from "../src/core/project/resolve.ts";
 import { sha256Hex } from "../src/core/project/sha256.ts";
 import { buildRegistry } from "../src/setup/registry.ts";
@@ -166,19 +166,21 @@ describe("ADR-0007: resolveProject picks the project dir per host", { concurrenc
     }
   });
 
-  test("containmentRoot is the parent of the git common directory", () => {
+  // D-SEC-CONTAIN-1 (M4): the root is the worktree, not the dir that holds the repo (which held every folder beside it).
+  test("containmentRoot is the worktree; containmentRoots are this worktree and the registered ones", () => {
     const repo = initRepo();
     try {
       const ctx = resolveProject("codex", { env: {}, argv: ["--agent", "codex"], cwd: repo });
-      assert.equal(ctx.containmentRoot, realpathSync.native(join(repo, "..")));
+      assert.equal(ctx.containmentRoot, realpathSync.native(repo));
+      assert.deepEqual(ctx.containmentRoots, [realpathSync.native(repo)]);
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
   });
 
   // GP7/worktree-containment-consistent (#954): a registered worktree outside the repo's parent dir.
-  // ctx_execute_file checks isInside(containmentRoot, file); ctx_batch_execute runs in ctx.worktree.
-  // One rule: the worktree and its files are inside, from either session, and both sessions get one root.
+  // ctx_execute_file checks allowedRootOf(containmentRoots, file); ctx_batch_execute runs in ctx.worktree.
+  // One rule: the worktree and its files are inside, from either session (D-SEC-CONTAIN-1: the registered worktrees).
   test("[M2] GP7/worktree-containment-consistent: a registered external worktree is inside the one containmentRoot", () => {
     const base = mkdtempSync(join(tmpdir(), "cm-ext-"));
     const repo = join(base, "a", "repo");
@@ -192,37 +194,68 @@ describe("ADR-0007: resolveProject picks the project dir per host", { concurrenc
       writeFileSync(join(wt, "f.txt"), "x");
       const fromWt = resolveProject("codex", { env: {}, argv: [], cwd: wt });
       const fromMain = resolveProject("codex", { env: {}, argv: [], cwd: repo });
-      assert.equal(fromWt.containmentRoot, fromMain.containmentRoot);
+      assert.deepEqual([...fromWt.containmentRoots].sort(), [...fromMain.containmentRoots].sort());
       assert.equal(fromWt.projectKey, fromMain.projectKey);
       for (const ctx of [fromWt, fromMain]) {
-        assert.equal(isInside(ctx.containmentRoot, fromWt.worktree), true, "batch cwd");
-        assert.equal(isInside(ctx.containmentRoot, join(wt, "f.txt")), true, "execute_file target");
-        assert.equal(isInside(ctx.containmentRoot, fromMain.worktree), true);
+        assert.notEqual(allowedRootOf(ctx.containmentRoots, undefined, fromWt.worktree), undefined, "batch cwd");
+        assert.notEqual(allowedRootOf(ctx.containmentRoots, undefined, join(wt, "f.txt")), undefined, "execute_file target");
+        assert.notEqual(allowedRootOf(ctx.containmentRoots, undefined, fromMain.worktree), undefined);
+        assert.equal(allowedRootOf(ctx.containmentRoots, undefined, base), undefined, "not the dir that holds both");
       }
-      // The root is the deepest dir that holds both, not the filesystem root.
-      assert.equal(fromWt.containmentRoot, realpathSync.native(base));
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
   });
 
-  // #1625 (Windows, Codex 0.179.0, 2.2.22): main repo D:/src/demo, registered worktree C:/work/demo-feature, Codex started
-  // in the worktree with Full Access: ctx_index(path) refused C:/work/demo-feature/README.md (OUTSIDE_ROOT). Paths on
-  // two drives share no component, so the deepest shared dir was the first path's drive root (D:\), which never holds
-  // the C: worktree and holds all of D:. Under workspace-write the host granted the worktree as a root (D-1398-HOST-ROOTS-1),
-  // which hid it. The active worktree comes first and a path on another volume is left out: the root holds the session's
-  // own worktree and the registered worktrees on its drive. One drive (and POSIX, one "/") keeps the root as before.
-  test("[#1625] D-1625-CROSS-DRIVE-ROOT-1: a worktree on another drive than its repo is inside its own containment root, no drive root", () => {
-    const w = path.win32;
-    assert.equal(sharedRoot(["C:\\work\\demo-feature", "D:\\src", "D:\\src\\demo", "C:\\work\\demo-feature"], w), "C:\\work\\demo-feature");
-    assert.equal(sharedRoot(["D:\\src\\demo", "D:\\src", "D:\\src\\demo", "C:\\work\\demo-feature"], w), "D:\\src");
-    assert.equal(sharedRoot(["C:\\work\\demo-feature", "d:\\src", "C:\\work\\other"], w), "C:\\work", "a drive letter in either case is one volume");
-    assert.equal(sharedRoot(["\\\\srv\\share\\wt", "D:\\src", "\\\\srv\\share\\wt"], w), "\\\\srv\\share\\wt", "a UNC share is its own volume");
-    // one drive: the deepest shared dir as before (D-M2-R7-1), even when that is the drive root
-    assert.equal(sharedRoot(["D:\\w\\feat", "D:\\src", "D:\\src\\demo", "D:\\w\\feat"], w), "D:\\");
-    assert.equal(sharedRoot(["/home/u/wt", "/home/u", "/home/u/repo", "/tmp/wt2"], path.posix), "/");
+  // D-SEC-CONTAIN-1 (M4, #954 archaeology): the containment root was the dir that holds the repo (D-M1-T3-3), widened to
+  // hold every registered worktree (D-M2-R7-1), so every folder next to the repo (another repo, a key folder) was inside:
+  // ctx_execute(file) and ctx_index(path) read it. #954 asks only that every worktree of the project is inside. The tools
+  // now contain to this worktree and the registered worktrees (plus the folders the host granted, D-1398-HOST-ROOTS-1).
+  test("[D-SEC-CONTAIN-1] M4: a folder next to the repo is outside; every registered worktree is inside, from either session", async () => {
+    const base = realpathSync.native(mkdtempSync(join(tmpdir(), "cm-m4-")));
+    const repo = join(base, "repo");
+    const wt = join(base, "wt");
+    const extBase = realpathSync.native(mkdtempSync(join(tmpdir(), "cm-m4-ext-")));
+    const ext = join(extBase, "far", "wt2");
+    try {
+      mkdirSync(repo, { recursive: true });
+      mkdirSync(join(base, "sibling"), { recursive: true });
+      writeFileSync(join(base, "sibling", "secret.txt"), "M4SIBLING\n");
+      execFileSync("git", ["init", "-q"], { cwd: repo });
+      execFileSync("git", ["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "--allow-empty", "-m", "i", "-q"], { cwd: repo });
+      execFileSync("git", ["worktree", "add", "-q", wt, "-b", "m4a"], { cwd: repo });
+      mkdirSync(join(extBase, "far"), { recursive: true });
+      execFileSync("git", ["worktree", "add", "-q", ext, "-b", "m4b"], { cwd: repo });
+      writeFileSync(join(wt, "w.txt"), "M4WT\n");
+      writeFileSync(join(ext, "e.txt"), "M4EXT\n");
+      const { ctxExecute } = await import("../src/core/tools/execute.ts");
+      const { ctxIndex } = await import("../src/core/tools/index.ts");
+      for (const cwd of [repo, wt, ext]) {
+        const project = resolveProject("codex", { env: {}, argv: [], cwd });
+        const ctx = { project, agent: "codex", sessionId: "s-m4", turn: 1, signal: new AbortController().signal, protocolVersion: "2025-06-18" };
+        const out = await ctxExecute.handler({ language: "shell", code: 'cat "$CTX_FILE"', file: join(base, "sibling", "secret.txt") }, ctx);
+        assert.equal(out.isError, true, cwd + ": " + out.text);
+        assert.ok(out.text.includes("outside"), out.text);
+        assert.ok(!out.text.includes("M4SIBLING"));
+        const ix = await ctxIndex.handler({ path: join(base, "sibling") }, ctx);
+        assert.equal(ix.isError, true, cwd + ": " + ix.text);
+        for (const [f, word] of [[join(wt, "w.txt"), "M4WT"], [join(ext, "e.txt"), "M4EXT"]]) {
+          const r = await ctxExecute.handler({ language: "shell", code: 'cat "$CTX_FILE"', file: f }, ctx);
+          assert.equal(r.isError, false, cwd + " -> " + f + ": " + r.text);
+          assert.ok(r.text.includes(word), r.text);
+        }
+      }
+    } finally {
+      try { execFileSync("git", ["worktree", "remove", "--force", ext], { cwd: repo }); } catch { /* the dirs go below */ }
+      rmSync(base, { recursive: true, force: true });
+      rmSync(extBase, { recursive: true, force: true });
+    }
   });
 
+  // #1625 (Windows, Codex 0.179.0, 2.2.22): main repo D:/src/demo, registered worktree C:/work/demo-feature, Codex started
+  // in the worktree with Full Access: ctx_index(path) refused C:/work/demo-feature/README.md (OUTSIDE_ROOT): the shared
+  // root of paths on two drives was a drive root. D-SEC-CONTAIN-1: the roots are the worktrees themselves, so no shared
+  // dir is computed and a worktree on any drive is its own root.
   // Windows runners have the checkout on D: and the temp dir on C:, the reporter's layout (#1625).
   const CHECKOUT = path.resolve(import.meta.dirname, "..");
   const TWO_DRIVES = process.platform === "win32" && path.parse(CHECKOUT).root.toLowerCase() !== path.parse(realpathSync.native(tmpdir())).root.toLowerCase();
@@ -365,21 +398,6 @@ describe("ADR-0007: containment by realpath components, not string prefix", { co
       symlinkSync(join(base, "x"), join(root, "x-link"));
       assert.equal(isInside(root, join(root, "notes-link")), true);
       assert.equal(isInside(root, join(root, "x-link")), false);
-    } finally {
-      rmSync(base, { recursive: true, force: true });
-    }
-  });
-
-  test("commonRoot: the deepest dir that holds every path, by components", () => {
-    const base = mkdtempSync(join(tmpdir(), "cm-in-"));
-    try {
-      mkdirSync(join(base, "a", "repo"), { recursive: true });
-      mkdirSync(join(base, "a", "repo-evil"), { recursive: true });
-      mkdirSync(join(base, "b", "wt"), { recursive: true });
-      const real = realpathSync.native(base);
-      assert.equal(commonRoot([join(base, "a"), join(base, "b", "wt")]), real);
-      assert.equal(commonRoot([join(base, "a", "repo"), join(base, "a", "repo-evil")]), join(real, "a"));
-      assert.equal(commonRoot([join(base, "a")]), join(real, "a"));
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
@@ -1075,7 +1093,7 @@ describe("ADR-0007: a project that is not a git repo", { concurrency: CONC }, ()
       const ctx = resolveProject("codex", { env: {}, argv: [], cwd: join(repo, "src", "deep") });
       assert.equal(ctx.worktree, realpathSync.native(repo));
       assert.equal(ctx.projectKey, keyOf(commonDir));
-      assert.equal(ctx.containmentRoot, realpathSync.native(base));
+      assert.equal(ctx.containmentRoot, realpathSync.native(repo), "the worktree, not the dir that holds it (D-SEC-CONTAIN-1)");
     });
   });
 
@@ -1092,7 +1110,7 @@ describe("ADR-0007: a project that is not a git repo", { concurrency: CONC }, ()
       assert.equal(linked.projectKey, main.projectKey);
       assert.equal(linked.projectKey, keyOf(realpathSync.native(join(repo, ".git"))));
       assert.equal(linked.worktree, realpathSync.native(wt));
-      assert.equal(linked.containmentRoot, main.containmentRoot);
+      assert.deepEqual([...linked.containmentRoots].sort(), [...main.containmentRoots].sort());
     });
   });
 

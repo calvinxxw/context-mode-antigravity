@@ -9,6 +9,8 @@ import { tmpdir } from "node:os";
 import path, { dirname, join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { handleHook } from "../src/core/hooks/dispatch.ts";
+import { withStatus } from "../src/core/hooks/run-status.ts";
+import { JOB_RUNNING_LINE, SHORT_HANDLE_LINES } from "../src/core/contracts/constants.ts";
 import { ctxSearch } from "../src/core/tools/search.ts";
 import { ctxStats } from "../src/core/tools/stats.ts";
 import { ctxResume } from "../src/core/tools/resume.ts";
@@ -607,6 +609,30 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     writeFileSync(join(root, "dotfiles", "skills", "outside.md"), content);
     const dotdot = [root, ".claude", "skills", "linked", "..", "outside.md"].join(sep);
     assert.equal(typeof parsed(await handleHook("claude-code", read(dotdot, "toolu_link_dotdot"), env)).updatedToolOutput, "object", "a .. step through the link still replaces");
+  });
+
+  // #1648 D-1648-OWN-CAT-1 (Runan92): "`cat` of an own instruction file is replaced on Claude Code; `Read` of the same file
+  // passes whole". D-R48-OWN-FILE-1 lets the one-file shell dump of an own file through on PreToolUse; the PostToolUse
+  // replace asked only Read. A Bash call whose whole output is one own file (one dump command, a `cd` before it allowed,
+  // `~/` as the shell reads it) now reaches the model whole. Any other shell output, also one that only starts with the
+  // own file, still replaces.
+  test("[#1648] D-1648-OWN-CAT-1: a Bash cat of an own instruction file over the trigger reaches the model whole, as a Read does; other shell output still replaces", async () => {
+    const content = bigText(REPLACE_TRIGGER_BYTES * 3);
+    const dir = join(root, ".claude", "skills", "demo-1648");
+    const ref = join(dir, "SKILL.md");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(ref, content);
+    const proj = join(repo, "big-1648.md");
+    writeFileSync(proj, content);
+    const bash = (command, id) => cc({ hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command }, tool_use_id: "toolu_1648_" + id,
+      tool_response: { stdout: content, stderr: "", interrupted: false, isImage: false } });
+    // An unquoted word is read the shell's way, so a "\\" in it is an escape: on Windows the command names the path with "/".
+    const word = (p) => p.split(sep).join("/");
+    const whole = [["cat " + word(ref), "a"], ["cat '" + ref + "'", "b"], ["cd " + word(dir) + " && cat SKILL.md", "c"], ["cat ~/.claude/skills/demo-1648/SKILL.md", "d"]];
+    for (const [command, id] of whole) assert.equal(parsed(await handleHook("claude-code", bash(command, id), env)), null, command);
+    const replaced = [["cat " + proj, "e"], ["cat " + ref + " && cat " + proj, "f"], ["cat " + ref + " " + proj, "g"], ["cat " + ref + " | sort", "h"],
+      ["grep -r rule " + join(root, ".claude"), "i"], ["cat " + ref + "; echo $(cat " + proj + ")", "j"], ["cat $(echo " + proj + ")", "k"]];
+    for (const [command, id] of replaced) assert.equal(typeof parsed(await handleHook("claude-code", bash(command, id), env))?.updatedToolOutput, "object", command);
   });
 
   // #1404: "OpenCode: the skill tool result over 4096 B is replaced by a ctx_search pointer, so skills never load in
@@ -3987,6 +4013,29 @@ describe("PRD-v2 section 10: saving on live payload shapes", () => {
   // #1444: omp spills a long bash output to its own artifact store and tells the model to `read local://N.log` for the
   // full text; omp pages that read at 300 lines itself. That host read reaches the model whole on the omp row only
   // (like D-R48-OWN-FILE-1 and D-1404-SKILL-LOAD-1); the bash call that wrote the spill still gets the pointer.
+  test("[#1661] D-1661-OMP-STATUS-1: withStatus never makes a preview longer, never drops an output line and shows the state at most once", () => {
+    let seed = 1661;
+    const rnd = (n) => Math.floor((seed = (seed * 48271) % 2147483647) / 2147483647 * n);
+    let shown = 0;
+    for (let k = 0; k < 2000; k++) {
+      const id = "job-" + "x".repeat(rnd(28));
+      const status = { line: JOB_RUNNING_LINE(id), seen: ["ackgrounded as " + id, "ackgrounded as job " + id] };
+      const notice = rnd(4) === 0 ? ["[backgrounded as " + id + ", deadline 300s total]"] : [];
+      const lines = [...Array.from({ length: rnd(5) }, () => ["", "same line", "wörd " + rnd(9), "ERROR " + "e".repeat(rnd(60))][rnd(4)]), ...notice].join("\n");
+      const [intent, asked] = ["c".repeat(1 + rnd(300)), rnd(2) === 0 ? "" : "asked words"];
+      const pointer = REPLACE_HANDLE_LINE(intent, "s1", 9000, "", asked);
+      const preview = (rnd(2) === 0 ? "400 lines, 1 rare:\n" : "") + (lines === "" ? "" : lines + "\n") + pointer;
+      const out = withStatus(preview, lines, status, [pointer, ...SHORT_HANDLE_LINES(intent, "s1", 9000, "", asked)]);
+      const got = out.split("\n");
+      assert.ok(Buffer.byteLength(out) <= Buffer.byteLength(preview), out + "\n--- against\n" + preview);
+      for (const line of lines.split("\n")) if (line !== "") assert.ok(got.includes(line), "lost " + line + "\n" + out);
+      if (notice.length > 0) assert.equal(out, preview, "OMP's own notice is in view");
+      else if (out !== preview) { shown++; assert.equal(got.filter((l) => l === status.line).length, 1, out); }
+      assert.ok(got.at(-1).startsWith("Cut") && got.at(-1).includes("ctx_search({queries:["), out);
+    }
+    assert.ok(shown > 1000, "the state showed in " + shown + " previews");
+  });
+
   test("omp tool_result of a `read` of its own local:// spill reaches the model whole; bash still replaces (#1444)", async (t) => {
     const { repo, big } = sandbox(t);
     const { handlers, ctx } = await ompHandlers(repo);
@@ -4012,6 +4061,39 @@ describe("PRD-v2 section 10: saving on live payload shapes", () => {
     const r = await handlers.tool_result({ type: "tool_result", toolCallId: "pl-1", toolName: "read", input: { path: "local://9.log" },
       content: [{ type: "text", text: big }], isError: false, details: undefined }, ctx);
     assert.ok(r !== undefined && Buffer.byteLength(r.content[0].text) < Buffer.byteLength(big) / 2, "pi local:// read is replaced");
+  });
+
+  // #1662: omp loads a skill by `read skill://<name>` (omp docs/skills.md: skill://<name> is that skill's SKILL.md,
+  // skill://<name>/<path> a file in its dir, skill://<namespace>/<name> a namespaced skill). D-1404-SKILL-LOAD-1 and
+  // D-R48-OWN-FILE-1 let a loaded skill and an own SKILL.md through whole; the skill:// read got the pointer. On the omp
+  // row a skill:// read of a skill or a Markdown file in it now reaches the model whole; a script in the skill dir, a
+  // plain read and every Pi read keep the replace.
+  test("omp tool_result of a `read` of skill://<name> or a Markdown file in it reaches the model whole; scripts and plain reads still replace (#1662)", async (t) => {
+    const { repo, big } = sandbox(t);
+    const { handlers, ctx } = await ompHandlers(repo);
+    const read = (id, path) => handlers.tool_result({ type: "tool_result", toolCallId: id, toolName: "read", input: { path },
+      content: [{ type: "text", text: big }], isError: false, details: undefined }, ctx);
+    const replaced = [];
+    for (const p of ["skill://demo", "skill://team/demo", "skill://demo/SKILL.md", "skill://demo/references/check.md", "skill://demo/references/CHECK.MD"]) {
+      if ((await read("s-" + p, p)) !== undefined) replaced.push(p);
+    }
+    assert.deepEqual(replaced, [], "a skill:// read of a skill or its Markdown reaches the model whole");
+    for (const p of ["skill://demo/scripts/run.py", "skill://demo/data/table.csv", "notes.md", "docs/skill.md"]) {
+      const r = await read("k-" + p, p);
+      assert.ok(r !== undefined && Buffer.byteLength(r.content[0].text) < Buffer.byteLength(big) / 2, p + " is still replaced");
+    }
+  });
+
+  test("pi tool_result of a `read` of a skill:// path is still replaced: the rule is on the omp row only (#1662)", async (t) => {
+    const { repo, big } = sandbox(t);
+    const { hostExtension } = await import("../src/entries/pi.ts");
+    const handlers = {};
+    hostExtension({ on: (e, h) => { handlers[e] = h; }, registerTool: () => {} }, "pi");
+    const ctx = { cwd: repo, sessionManager: { getSessionId: () => "p1662" } };
+    await handlers.before_agent_start({ systemPrompt: ["base"] }, ctx);
+    const r = await handlers.tool_result({ type: "tool_result", toolCallId: "ps-1", toolName: "read", input: { path: "skill://demo" },
+      content: [{ type: "text", text: big }], isError: false, details: undefined }, ctx);
+    assert.ok(r !== undefined && Buffer.byteLength(r.content[0].text) < Buffer.byteLength(big) / 2, "pi skill:// read is replaced");
   });
 
   // D-0027-LOSTBET-1 case b on the omp row (#1446): a ranged read written in the path (D-1392-OMP-RANGE-1) after a

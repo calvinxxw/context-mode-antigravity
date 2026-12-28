@@ -67,9 +67,23 @@ export const REPLACE_CHUNK_BYTES = 48; // D-M7-SV-3: was 256; two whole chunks f
 export function REPLACE_HANDLE_LINE(intent: string, handle: string, bytes: number, prefix = "", asked = ""): string {
   const named = Buffer.byteLength(intent, "utf8") > ECHO_MAX_BYTES ? [] : [intent];
   const queries = asked === "" ? named : [...named, asked];
-  const source = JSON.stringify(handle);
-  const list = queries.length === 0 ? '""' : queries.map((q) => JSON.stringify(q)).join(",");
-  return "Cut, " + bytes + " B. Call " + prefix + "ctx_search({queries:[" + list + "], source:" + source + "})" + (queries.length === 0 ? " (in order)" : " ([\"\"] in order)");
+  return "Cut, " + bytes + " B. " + searchCall(queries, handle, prefix) + (queries.length === 0 ? " (in order)" : " ([\"\"] in order)");
+}
+function searchCall(queries: readonly string[], handle: string, prefix: string): string {
+  return "Call " + prefix + "ctx_search({queries:[" + (queries.length === 0 ? [""] : queries).map((q) => JSON.stringify(q)).join(",") + "], source:" + JSON.stringify(handle) + "})";
+}
+// D-1661-OMP-STATUS-1 (#1661): the handle line in shorter and shorter forms, for a preview that needs bytes for a state line:
+// first with no "in order" note (the ctx_search description names queries:[""] itself, D-1372-ORDERED-READ-1), then the
+// prompt words alone, then the ordered read alone, last with no byte count.
+export function SHORT_HANDLE_LINES(intent: string, handle: string, bytes: number, prefix = "", asked = ""): string[] {
+  const words = asked === "" ? [] : [asked];
+  const all = Buffer.byteLength(intent, "utf8") > ECHO_MAX_BYTES ? words : [intent, ...words];
+  return [...[all, words, []].map((q) => "Cut, " + bytes + " B. " + searchCall(q, handle, prefix)), "Cut. " + searchCall([], handle, prefix)];
+}
+// D-1661-OMP-STATUS-1: the state lines of a replaced omp bash output. Plain words, as the ctx_batch exit lines (D-1604-BATCH-EXITS-1).
+export const OUTPUT_INCOMPLETE_LINE = "output incomplete";
+export function JOB_RUNNING_LINE(jobId: string): string {
+  return "running: job " + jobId;
 }
 // D-1480-STUB-READ-1 (#1480, ADR-0027 FR2 and line 83): the handle line of a whole Read (RANGE_READ_TOOLS; a ranged Read
 // passes whole). It says the file is stored whole and names the ordered read as the one call: queries:[""] gives the
@@ -266,6 +280,7 @@ export const OWNERS_DIR_NAME = "owners"; // impl/02 §7, DEVIATIONS D-M1-T6-1: <
 export const OWNER_PID_EXT = ".pid"; // impl/02 §7, DEVIATIONS D-M1-T6-1: owner file extension
 export const GIT_DIR_NAME = ".git"; // DEVIATIONS D-M1-T3-3: containmentRoot of a non-bare repo
 export const GIT_WORKTREE_LINE_PREFIX = "worktree "; // DEVIATIONS D-M2-R7-1: `git worktree list --porcelain` path line
+export const GIT_BARE_LINE = "bare"; // git worktree list --porcelain: the entry above is a bare repo, not a worktree (D-SEC-CONTAIN-1)
 export const GITDIR_FILE_PREFIX = "gitdir: "; // D-M3-F-4: a .git file (linked worktree, submodule) names its git dir
 export const GIT_COMMONDIR_FILE = "commondir"; // D-M3-F-4: <gitdir>/commondir of a linked worktree
 export const GIT_HEAD_FILE = "HEAD"; // D-M3-F-4: a git dir has a HEAD file
@@ -574,6 +589,7 @@ export const RESUME_HINT = "This session may have run before. Call {prefix}ctx_r
 export const SUBAGENT_SOURCE_PREFIX = "subagent:"; // §4.6 step 5 source label: + canonical name + ":" + turn
 export const RUN_WRAPPER_FILE = "run.mjs"; // §4.5 step 3 case B, D-M3-arch-3: next to hook.mjs
 export const RUN_WRAPPER_NODE = "node"; // case B wrapper command head
+export const RUN_WRAPPER_MIN_ARGS = 2; // D-SEC-SHELL-1 (M5): <dir>/run.mjs and the base64url command, the least a wrapper call carries
 // ADR-0016 case B deny reason (drafts.md deny-subagent-run, D-M3-F-7): the subagent has Bash and no ctx tools,
 // so the reason names only the run.mjs line the encoder puts above it, never a ctx_* tool.
 export const SUBAGENT_RUN_DENY = "context-mode: This command sends its body into the conversation.\nRun the command on the line above with Bash instead. It runs the same command in the same folder, indexes the full output and prints only the part that matches your intent, with the same exit code.";
@@ -1129,10 +1145,44 @@ export const SETTINGS_FILE = "settings.json"; // claude-code, gemini, qwen; pi u
 export const CLAUDE_USER_CONFIG_FILE = ".claude.json"; // $HOME/.claude.json
 export const HOOKS_JSON_FILE = "hooks.json"; // codex, zcode cli/
 export const CLAUDE_CONFIG_DIR_ENV = "CLAUDE_CONFIG_DIR"; // D-WF-CC-CONFIG-1: Claude Code user dir override (default ~/.claude)
+// D-SEC-RULE-FILES-1 (H1): Claude Code managed settings, per OS (code.claude.com/docs/en/settings "Settings files"): the
+// file, then every *.json of the drop-in dir in name order, read before every other settings file. Host facts, not tunables.
+export const MANAGED_SETTINGS_DIRS: Readonly<Record<"darwin" | "win32" | "linux", string>> = Object.freeze({
+  darwin: "/Library/Application Support/ClaudeCode", win32: "C:\\Program Files\\ClaudeCode", linux: "/etc/claude-code",
+});
+export const MANAGED_SETTINGS_FILE = "managed-settings.json";
+export const MANAGED_SETTINGS_DROPIN_DIR = "managed-settings.d";
+// D-SEC-READ-MATCH-1: the most link hops a Read rule check follows (the Linux ELOOP bound; a real chain never gets near it).
+// D-SEC-TOOL-RULES-1 (M1): the hook asked the user about one own-tool call that hits an ask rule; the tool runs that call
+// (by the host's call id) once. A grant the tool never took (the user said no) is dropped after ASK_GRANT_TTL_MS.
+export const ASK_GRANTS_DIR = "ask-grants"; // <projectDir>/ask-grants/<sha256 of the call id>
+export const ASK_GRANT_TTL_MS = 600_000;
+export const USER_ASK_REFUSED_SUFFIX = ": it runs only after your host asks you about this call. Run it again from a session where the context-mode hook runs, or remove the rule.";
+export const MAX_PARSED_RULES = 256; // user-deny parsePattern cache; cleared when full
+export const MAX_LINK_HOPS = 40;
+// D-SEC-SHELL-1 (M2): bash's $'...' escapes (bash(1) QUOTING): hex digits per escape letter, octal digits, \cX mask.
+export const ANSI_HEX_DIGITS: Readonly<Record<string, number>> = Object.freeze({ x: 2, u: 4, U: 8 });
+export const ANSI_OCTAL_DIGITS = 3;
+export const ANSI_CTRL_MASK = 0x1f;
+export const BYTE_MASK = 0xff;
+export const HEX_RADIX = 16;
+export const OCTAL_RADIX = 8;
+export const MAX_CODE_POINT = 0x10ffff;
+export const MANAGED_SETTINGS_DIR_ENV = "CM_MANAGED_SETTINGS_DIR"; // test seam: one more managed dir, read after the OS one; it can only add rules
 export const SETUP_BACKUP_DIR_NAME = "backups"; // <data root>/backups/<run id>/manifest.json: one setup run (setup/engine.ts Run)
 export const SETUP_MANIFEST_FILE = "manifest.json"; // #1327 D-1327-CODEX-ENV-1: the doctor reads which Codex config.toml setup wrote
 export const CODEX_HOME_ENV = "CODEX_HOME"; // D-N6-CODEX-HOME-2: Codex reads config.toml and hooks.json from here (default ~/.codex)
 export const COPILOT_HOME_ENV = "COPILOT_HOME"; // D-WIN-COPILOT-HOME-1: Copilot CLI replaces ~/.copilot as a whole with it (hooks/, skills/)
+// #1664 #1665 D-1664-COPILOT-MARKET-D3-1: Copilot CLI 1.0.129 copies a Marketplace plugin to <copilot dir>/installed-plugins/
+// <marketplace>/<plugin> (a direct install: <marketplace> = _direct) and records it in <copilot dir>/config.json (JSONC).
+export const COPILOT_STATE_FILE = "config.json";
+export const COPILOT_INSTALLED_KEY = "installedPlugins"; // [{ name, marketplace, cache_path, enabled }]
+export const COPILOT_INSTALLED_DIR = "installed-plugins";
+export const COPILOT_DIRECT_DIR = "_direct";
+export const COPILOT_PLUGIN_SUBDIR = "plugin"; // <plugin>/.github/plugin/{plugin,hooks}.json (D-1646-COPILOT-MARKET-1)
+export const COPILOT_PLUGIN_MANIFEST = "plugin.json";
+// Copilot's own verbs (1.0.129 --help): refresh the catalog, then update the plugin; npm + setup adds a second, standalone install.
+export const COPILOT_MARKET_UPDATE = `copilot plugin marketplace update ${PLUGIN_MARKETPLACE_NAME} && copilot plugin update ${SERVER_KEY}@${PLUGIN_MARKETPLACE_NAME}`;
 export const COPILOT_SESSION_CWD_ENV = "COPILOT_SESSION_CWD"; // D-1646-COPILOT-SESSION-CWD-1: the session folder Copilot CLI (1.0.129) gives a plugin server it starts in the plugin dir
 export const GEMINI_CLI_HOME_ENV = "GEMINI_CLI_HOME"; // D-R38-GEMINI-HOME-1: gemini-cli homedir() reads it before os.homedir(); <it>/.gemini holds settings.json and extensions/
 export const KIRO_HOME_ENV = "KIRO_HOME"; // D-WIN-KIRO-HOME-1: Kiro CLI V3 global dir override (hooks/, settings/mcp.json, skills/, agents/); default ~/.kiro
@@ -1280,6 +1330,14 @@ export const ANTIGRAVITY_EAGER_TOOLS = Object.freeze({
 export const ANTIGRAVITY_PLUGIN_ROOT_ENV = "PLUGIN_ROOT";
 export const ANTIGRAVITY_MCP_FILE = "mcp_config.json";
 export const ANTIGRAVITY_CONTEXT_FILE = "antigravity-context.json";
+// #1655 D-1655-REMOVE-KEPT-1: the host's own command that unregisters our MCP entry, named when --remove keeps that entry
+// (codex-rs cli/src/mcp_cmd.rs run_remove: `codex mcp remove <NAME>` drops [mcp_servers.<NAME>] with its tables).
+export const HOST_MCP_REMOVE: Readonly<Partial<Record<AgentId, readonly string[]>>> = Object.freeze({
+  codex: Object.freeze(["codex", "mcp", "remove", SERVER_KEY]),
+});
+export function REMOVE_KEPT_LINE(key: string, file: string, remove: string | undefined): string {
+  return `Kept ${key} in ${file}: changed after setup, so it stays as it is.` + (remove === undefined ? " Edit the file to remove it." : ` To remove it: ${remove}`);
+}
 export const OWN_MCP_ENTRY: Readonly<Partial<Record<AgentId, OwnMcpEntry>>> = Object.freeze({
   codex: { file: [".codex", "config.toml"], key: ["mcp_servers", SERVER_KEY], fields: { [CODEX_OMIT_TOOLS_FROM_FIELD]: CODEX_OMIT_DEFERRED, [CODEX_APPROVAL_MODE_FIELD]: CODEX_APPROVAL_APPROVE } },
   vscode: { file: [VSCODE_MCP_FILE], key: ["servers", SERVER_KEY] },

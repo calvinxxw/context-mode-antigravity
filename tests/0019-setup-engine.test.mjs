@@ -339,6 +339,29 @@ rl.on("line", (l) => {
     assert.equal(readFileSync(codexToml, "utf8"), `model = "o3"\napproval_policy = "never"\n`);
   });
 
+  // #1655 (2.2.25, Codex): the user added per-tool approval tables under setup's [mcp_servers.context-mode], so that
+  // table was changed after setup and --remove kept it (D-OC2-REMOVE-1), with the server still registered. The run
+  // still printed only "Restored 5 file(s)." and exited 0. The result now names each own key it kept, with the host's
+  // own command that unregisters it (codex-rs cli/src/mcp_cmd.rs: `codex mcp remove <NAME>`).
+  test("#1655 codex: setup --remove names the MCP entry it kept because the user changed it after setup, with the host's remove command", async (t) => {
+    const s = sandbox(t);
+    const codexToml = put(path.join(s.home, ".codex", "config.toml"), `# my comment\n`);
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"], runId: "r1" });
+    assert.equal(res.exitCode, 0, JSON.stringify(res.agents, null, 2));
+    writeFileSync(codexToml, readFileSync(codexToml, "utf8") + `\n[mcp_servers.context-mode.tools.ctx_index]\napproval_mode = "approve"\n`);
+    const rm = runRemove({ home: s.home, env: s.env });
+    assert.equal(rm.exitCode, 0, JSON.stringify(rm));
+    assert.ok(readFileSync(codexToml, "utf8").includes("[mcp_servers.context-mode]"), "the changed entry stays as the user has it");
+    assert.deepEqual(rm.kept, [{
+      agent: "codex", file: codexToml, key: "mcp_servers.context-mode",
+      line: `Kept mcp_servers.context-mode in ${codexToml}: changed after setup, so it stays as it is. To remove it: codex mcp remove context-mode`,
+    }]);
+    const plain = sandbox(t);
+    put(path.join(plain.home, ".codex", "config.toml"), `# my comment\n`);
+    assert.equal((await runSetup({ home: plain.home, pkgDir: plain.pkgDir, env: plain.env, agents: ["codex"], runId: "r1" })).exitCode, 0);
+    assert.deepEqual(runRemove({ home: plain.home, env: plain.env }).kept, [], "nothing changed after setup: nothing kept");
+  });
+
   // D-R144-GW-KEEP-1 (r144 safety lane): the Private AI Gateway CLI keeps credentials.json, setup-state.json, install-id
   // and <file>.cm-setup-bak-<ts> in ~/.context-mode, and writes env.ANTHROPIC_BASE_URL, env.ANTHROPIC_CUSTOM_HEADERS,
   // env.ENABLE_TOOL_SEARCH and idleCompaction into ~/.claude/settings.json. A setup that dropped a v1 hook from that file
@@ -1765,6 +1788,30 @@ exit 127`);
       assert.ok(doc.agents[0].reason.startsWith("copilot not installed: run npm install -g @github/copilot"), doc.agents[0].reason);
     });
   }
+
+  // #1653 D-1653-HOST-EXIT-127-1: a terminal's agent shim on PATH (~/.cmuxterm/cmux-cli-shims/<id>/pi) with no Pi behind it
+  // answered every command with "Configured agent is unavailable. Install it or check the command configuration." and exit
+  // 127, the shell's "command not found". Setup ran `pi install`, then reported "FAIL (rolled back)". Exit 127 from the host
+  // command is a missing host, as the VS Code copilot launcher (#1360): SKIPPED with the host's own line, nothing written,
+  // no install run, run exit 0, doctor SKIPPED too. A host that exits 1 keeps its normal reason.
+  test("[#1653] D-1653-HOST-EXIT-127-1: a pi on PATH that exits 127 is a missing host: SKIPPED with its line, no pi install, nothing written, run exit 0", { skip: process.platform === "win32" && "fake agent binaries are sh scripts" }, async (t) => {
+    const s = sandbox(t);
+    const log = path.join(s.root, "pi.log");
+    fakeBin(s.root, "pi", `echo "$@" >> "${log}"
+echo "Configured agent is unavailable. Install it or check the command configuration." >&2
+exit 127`);
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["pi"], runId: "r" });
+    const a = res.agents[0];
+    assert.equal(a.status, "SKIPPED", JSON.stringify(a, null, 2));
+    assert.equal(a.rolledBack, undefined);
+    assert.ok(a.reason.startsWith("pi not installed: "), a.reason);
+    assert.ok(a.reason.includes("exited 127") && a.reason.includes("Configured agent is unavailable"), a.reason);
+    assert.equal(res.exitCode, 0);
+    assert.equal(readFileSync(log, "utf8").includes("install"), false, readFileSync(log, "utf8"));
+    assert.equal(existsSync(path.join(s.home, ".pi")), false, "nothing written for a missing host");
+    const doc = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["pi"] });
+    assert.equal(doc.agents[0].status, "SKIPPED", JSON.stringify(doc.agents[0], null, 2));
+  });
 
   // #1467: "qwen extensions link <pkg> exited 1: " with no text after it. The install reason read stderr only, so a host
   // that exits 1 with its text on stdout, or with no text, gave a reason with no cause. The reason carries the host's own

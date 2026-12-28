@@ -3,7 +3,7 @@
 // Golden recall@5 per type fixed to DECISIONS-r7 values (BM25+RRF k=60, no MMR).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, realpathSync, mkdirSync, writeFileSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, mkdirSync, writeFileSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
@@ -708,9 +708,115 @@ test("[M4] GP5/timeline-offset-relevance-after-invalid-args", async () => {
   golden("timeline-offset-relevance-after-invalid-args", out);
 });
 
+// D-SEC-SEARCH-LINK-1 (L5 x S0): ctx_index(alias.txt) with alias.txt -> .env and no rule yet stored the file under its link
+// name; after Read(.env) the real server still returned it from ctx_search, by name, on the timeline and in ctx_resume.
+test("[M6] GP5/search-hides-linked-source: a file indexed by a link name is out of ctx_search and ctx_resume once a Read deny rule covers its target", { skip: process.platform === "win32" ? "symlinks need a privilege on Windows" : false }, async () => {
+  const home = realpathSync(mkdtempSync(path.join(tmpdir(), "cm-gp5-link-home-")));
+  const proj = realpathSync(mkdtempSync(path.join(tmpdir(), "cm-gp5-link-proj-")));
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: proj });
+    mkdirSync(path.join(home, ".claude"));
+    writeFileSync(path.join(proj, ".env"), "API_TOKEN=gpfivelinkword\n");
+    writeFileSync(path.join(proj, "open.txt"), "gpfivelinkopen\n");
+    symlinkSync(".env", path.join(proj, "alias.txt"));
+    const env = { ...ENV, HOME: home, USERPROFILE: home, CLAUDE_PROJECT_DIR: proj };
+    const text = (r) => r.content?.[0]?.text ?? "";
+    const session = async (fn) => {
+      const client = spawnBundle(SERVER_BUNDLE, env);
+      await client.request("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "e2e", version: "0.0.0" } });
+      try { await fn((name, args) => client.request("tools/call", { name, arguments: args })); } finally { await client.close(); }
+    };
+    await session(async (call) => {
+      for (const p of ["alias.txt", "open.txt"]) assert.equal((await call("ctx_index", { path: p })).isError, false, p);
+      assert.ok(text(await call("ctx_search", { queries: ["gpfivelinkword"] })).includes("gpfivelinkword"), "no rule yet: found");
+    });
+    writeFileSync(path.join(home, ".claude", "settings.json"), JSON.stringify({ permissions: { deny: ["Read(.env)"] } }));
+    await session(async (call) => {
+      const hit = text(await call("ctx_search", { queries: ["gpfivelinkword"] }));
+      assert.ok(!hit.includes("gpfivelinkword"), hit);
+      assert.ok(text(await call("ctx_search", { queries: ["gpfivelinkopen"] })).includes("gpfivelinkopen"));
+      const named = await call("ctx_search", { queries: ["API_TOKEN"], source: "alias.txt" });
+      assert.equal(named.isError, true, text(named));
+      assert.equal(text(named), "Blocked by security policy: matches deny pattern Read(.env)");
+      const timeline = text(await call("ctx_search", { queries: [], sort: "timeline" }));
+      // the source row is gone; "cmd" rows are the journal of earlier calls (their first line, the query as typed)
+      assert.ok(!timeline.includes("API_TOKEN=gpfivelinkword") && !timeline.includes("] alias.txt "), timeline);
+      assert.ok(timeline.includes("] open.txt gpfivelinkopen"), timeline);
+      const resume = text(await call("ctx_resume", {}));
+      assert.ok(!resume.includes("alias.txt"), resume);
+    });
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(proj, { recursive: true, force: true });
+  }
+});
+
 // --- M5: in-process plugin GP5 case ---
 test("[M5] GP5/call-row-language-code-line: an OpenCode ctx_execute call row names the language on its own code line", async () => {
   const bundlePath = path.join(path.resolve(__dirname, "..", ".."), "release-out", "opencode", "plugin.js");
   const mod = await import(pathToFileURL ? new URL(`file://${bundlePath}`).href : bundlePath);
   assert.equal(typeof (mod.default ?? mod), "object");
+});
+
+// D-SEC-TOOL-RULES-1, D-SEC-WEBFETCH-1, D-SEC-SEARCH-RULES-1 (ADR-0008 Q5): the server applies the user's rules itself, with
+// no hook in front of it: a denied command does not run in ctx_execute or ctx_batch, an ask rule is refused without the
+// hook's prompt, a folder walk skips a denied file by its link name too, a WebFetch rule covers ctx_index(url), a stored
+// file a newer Read deny rule covers is out of ctx_search, and under CONTEXT_MODE_REQUIRE_SECURITY=1 rules that cannot be
+// read refuse the call.
+test("[M6] GP5/server-applies-user-rules: deny and ask rules in the tools, a linked folder walk, WebFetch rules, a newer Read rule in search, REQUIRE_SECURITY", { skip: process.platform === "win32" ? "symlinks need a privilege on Windows" : false }, async () => {
+  const home = realpathSync(mkdtempSync(path.join(tmpdir(), "cm-gp5-rules-home-")));
+  const proj = realpathSync(mkdtempSync(path.join(tmpdir(), "cm-gp5-rules-proj-")));
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: proj });
+    mkdirSync(path.join(proj, "secret"));
+    mkdirSync(path.join(home, ".claude"));
+    writeFileSync(path.join(proj, "secret", "key.txt"), "gpfivesecretword\n");
+    writeFileSync(path.join(proj, "open.txt"), "gpfiveopenword\n");
+    symlinkSync("secret", path.join(proj, "aliasdir"));
+    const settings = path.join(home, ".claude", "settings.json");
+    const put = (permissions) => writeFileSync(settings, JSON.stringify({ permissions }));
+    put({ deny: ["Bash(touch:*)", "Read(./secret/**)", "WebFetch(domain:blocked.test)"], ask: ["Bash(mkdir:*)"] });
+    const env = { ...ENV, HOME: home, USERPROFILE: home, CLAUDE_PROJECT_DIR: proj };
+    const client = spawnBundle(SERVER_BUNDLE, env);
+    await client.request("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "e2e", version: "0.0.0" } });
+    const call = (name, args) => client.request("tools/call", { name, arguments: args });
+    const text = (r) => r.content?.[0]?.text ?? "";
+    try {
+      const ex = await call("ctx_execute", { language: "shell", code: "touch made" });
+      assert.equal(ex.isError, true, text(ex));
+      assert.ok(text(ex).startsWith("Blocked by security policy: matches deny pattern Bash(touch:*)"), text(ex));
+      const batch = await call("ctx_batch", { commands: ["echo hi", "touch made"], queries: ["hi"] });
+      assert.equal(batch.isError, true, text(batch));
+      const ask = await call("ctx_execute", { language: "shell", code: "mkdir asked" });
+      assert.equal(ask.isError, true, text(ask));
+      assert.ok(text(ask).includes("Bash(mkdir:*)"), text(ask));
+      for (const f of ["made", "asked"]) assert.equal(readdirSync(proj).includes(f), false, f + " must not exist");
+      const ix = await call("ctx_index", { path: "." });
+      assert.equal(ix.isError, false, text(ix));
+      assert.ok(text(ix).includes("Read deny or ask rules"), text(ix));
+      const search = async (q) => text(await call("ctx_search", { queries: [q] }));
+      assert.ok(!(await search("gpfivesecretword")).includes("gpfivesecretword"), "neither secret/key.txt nor aliasdir/key.txt was stored");
+      assert.ok((await search("gpfiveopenword")).includes("gpfiveopenword"));
+      const url = await call("ctx_index", { url: "https://api.blocked.test/page" });
+      assert.equal(url.isError, true, text(url));
+      assert.equal(text(url), "Blocked by security policy: matches deny pattern WebFetch(domain:blocked.test)");
+      put({ deny: ["Read(./open.txt)"] });
+      assert.ok(!(await search("gpfiveopenword")).includes("gpfiveopenword"), "a newer Read rule leaves the stored file out");
+    } finally {
+      await client.close();
+    }
+    writeFileSync(settings, "not json");
+    const strict = spawnBundle(SERVER_BUNDLE, { ...env, CONTEXT_MODE_REQUIRE_SECURITY: "1" });
+    await strict.request("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "e2e", version: "0.0.0" } });
+    try {
+      const r = await strict.request("tools/call", { name: "ctx_execute", arguments: { language: "shell", code: "echo x" } });
+      assert.equal(r.isError, true, r.content?.[0]?.text);
+      assert.ok((r.content?.[0]?.text ?? "").includes("could not be read"), r.content?.[0]?.text);
+    } finally {
+      await strict.close();
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(proj, { recursive: true, force: true });
+  }
 });

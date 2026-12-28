@@ -11,7 +11,7 @@ import { parseShell } from "../src/core/policy/parse.ts";
 import { MAX_NEST_DEPTH, OUTPUT_CAP, PARSE_ERROR_DENY_LINE, POLICY_UNREADABLE_LINE, READ_DENY_FIXED_CAP, REQUIRE_SECURITY_ENV, USER_DENY_REASON_PREFIX, prefixToolNames } from "../src/core/contracts/constants.ts";
 import { unwrap } from "../src/core/policy/unwrap.ts";
 import { psDump, psWords } from "../src/core/policy/powershell.ts";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { READ_DENY_MESSAGE, READ_DENY_RANGE_MESSAGE, READ_DENY_RANGE_TEMPLATE, READ_DENY_TEMPLATE } from "../src/core/policy/read-deny.ts";
 import { lintHookText } from "../build/prompt-lint.mjs";
 import { buildMatcher } from "../build/manifests.ts";
@@ -25,7 +25,10 @@ import { decode as decodeKiro } from "../src/adapters/kiro.ts";
 import { decode as decodeGemini } from "../src/adapters/gemini.ts";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
+import * as userDenyModule from "../src/core/policy/user-deny.ts";
 import { matchesAnyDenyPattern, readUserDeny, readUserRules } from "../src/core/policy/user-deny.ts";
+import { resolveProject } from "../src/core/project/resolve.ts";
+import { execFileSync } from "node:child_process";
 import { AGENT_IDS } from "../src/core/contracts/agents.ts";
 import { handleHook } from "../src/core/hooks/dispatch.ts";
 import { ctxIndex } from "../src/core/tools/index.ts";
@@ -1650,7 +1653,8 @@ describe("ADR-0008 user deny rules from settings", () => {
   });
 
   test("[M3] matchesAnyDenyPattern: other tools' patterns and non-pattern entries are skipped", () => {
-    const pats = ["Read(//etc/**)", "WebFetch", "Bash", "garbage(", "Bash(curl *)"];
+    // A bare tool name is a rule for every call of that tool (D-SEC-READ-MATCH-1 L1); another tool's bare name is skipped.
+    const pats = ["Read(//etc/**)", "WebFetch", "Read", "garbage(", "Bash(curl *)"];
     assert.equal(matchesAnyDenyPattern("curl -s x", pats, BASH), "Bash(curl *)");
     assert.equal(matchesAnyDenyPattern("/etc/hosts", ["Bash(/etc/*)"], { tool: "Read", projectDir: "/p" }), null);
   });
@@ -1915,6 +1919,465 @@ describe("ADR-0008 user deny rules from settings", () => {
     ];
     assert.deepEqual(rows.map((r) => r[0] + " " + kinds(r[0], r[1])), rows.map((r) => r[0] + " " + r[2]));
   });
+
+  // ---- Read rules: links, case, anchors, bare names, classes (D-SEC-READ-MATCH-1) ----
+
+  // S0: a Read rule matched the path as written only, so a link to a denied file (relative, absolute, a chain, or a
+  // link to a denied folder) read the file under another name. A rule now matches the path as written, each link hop
+  // and the path the link resolves to. A dangling link resolves to nothing and only its own name is matched.
+  test("[D-SEC-READ-MATCH-1] S0: a Read rule covers a file reached through a link (relative, absolute, chain, folder link)", { skip: process.platform === "win32" ? "symlinks need a privilege on Windows" : false }, () => {
+    const { p } = fresh("s0-links");
+    mkdirSync(join(p, "secret"), { recursive: true });
+    writeFileSync(join(p, "secret", "key.txt"), "S0KEY\n");
+    writeFileSync(join(p, "open.txt"), "open\n");
+    symlinkSync(join("secret", "key.txt"), join(p, "rel"));
+    symlinkSync(join(p, "secret", "key.txt"), join(p, "abs"));
+    symlinkSync("chain2", join(p, "chain1"));
+    symlinkSync(join("secret", "key.txt"), join(p, "chain2"));
+    symlinkSync("secret", join(p, "aliasdir"));
+    symlinkSync(join(p, "missing"), join(p, "dangling"));
+    const CC = getAdapter("claude-code");
+    const ev = (name, input) => ({ event: "PreToolUse", agent: "claude-code", sessionId: "s", cwd: p, tool: { name, canonicalName: name, input } });
+    const kinds = (path, rules) => [
+      decide(ev("Read", { file_path: path }), CC, rules, p).kind,
+      decide(ev("ctx_index", { path }), CC, rules, p).kind,
+      decide(ev("ctx_execute", { language: "python", code: "print(1)", file: path }), CC, rules, p).kind,
+    ].join("/");
+    const D = "deny/deny/deny";
+    const A = "allow/allow/allow";
+    const rows = [
+      ["secret/key.txt", ["Read(./secret/**)"], D],
+      ["rel", ["Read(./secret/**)"], D],
+      ["abs", ["Read(./secret/**)"], D],
+      ["chain1", ["Read(./secret/**)"], D],
+      ["aliasdir/key.txt", ["Read(./secret/**)"], D],
+      ["aliasdir/key.txt", ["Read(secret/**)"], D],
+      [join(p, "rel"), ["Read(" + "/" + join(p, "secret").replace(/^\//, "/") + "/**)"], D],
+      ["rel", ["Read(**/key.txt)"], D],
+      ["open.txt", ["Read(./secret/**)"], A],
+      ["dangling", ["Read(./secret/**)"], A],
+    ];
+    assert.deepEqual(rows.map((r) => r[0] + " " + kinds(r[0], r[1])), rows.map((r) => r[0] + " " + r[2]));
+  });
+
+  // H3: Claude Code reads `Read(/path)` from the settings root (the project dir, or the user's config dir for a user
+  // rule) and `Read(//path)` from the filesystem root. A single-slash rule matched only the filesystem root, so
+  // `Read(/secrets/**)` never covered <project>/secrets. It now matches under the project dir and the user's config dir
+  // too (and still the filesystem path, the reading it had before).
+  test("[D-SEC-READ-MATCH-1] H3: Read(/path) is relative to the settings root; Read(//path) is the filesystem path only", () => {
+    const cfg = join(root, "h3-cfg");
+    const r = { tool: "Read", projectDir: proj, userDir: cfg };
+    assert.equal(matchesAnyDenyPattern(join(proj, "secrets", "a.txt"), ["Read(/secrets/**)"], r), "Read(/secrets/**)");
+    assert.equal(matchesAnyDenyPattern(join(cfg, "notes", "a.md"), ["Read(/notes/**)"], r), "Read(/notes/**)");
+    assert.equal(matchesAnyDenyPattern("/secrets/a.txt", ["Read(/secrets/**)"], r), "Read(/secrets/**)", "the filesystem path keeps matching");
+    assert.equal(matchesAnyDenyPattern(join(proj, "secrets", "a.txt"), ["Read(//secrets/**)"], r), null, "// is the filesystem root only");
+    assert.equal(matchesAnyDenyPattern("/secrets/a.txt", ["Read(//secrets/**)"], r), "Read(//secrets/**)");
+    assert.equal(matchesAnyDenyPattern(join(proj, "src", "a.ts"), ["Read(/secrets/**)"], r), null);
+  });
+
+  test("[D-SEC-READ-MATCH-1] H3: real hook: a project Read(/path) rule denies ctx_index and ctx_execute(file) of that project file", async () => {
+    const MCP = "mcp__plugin_context-mode_context-mode__";
+    const { h, p } = fresh("h3-hook");
+    // Not "private": a /path rule also keeps its filesystem meaning, and macOS keeps the temp dir under /private.
+    writeSettings(p, "settings.json", { permissions: { deny: ["Read(/vault/**)"] } });
+    mkdirSync(join(p, "vault"), { recursive: true });
+    writeFileSync(join(p, "vault", "k.txt"), "x");
+    const env = { HOME: h, USERPROFILE: h, PATH: process.env.PATH, CLAUDE_PROJECT_DIR: p };
+    const call = async (tool, tool_input) => {
+      const out = await handleHook("claude-code", { hook_event_name: "PreToolUse", session_id: "s-h3", cwd: p, tool_name: MCP + tool, tool_input }, env);
+      return out.stdout === "" ? "allow" : JSON.parse(out.stdout).hookSpecificOutput?.permissionDecision;
+    };
+    assert.equal(await call("ctx_index", { path: "vault/k.txt" }), "deny");
+    assert.equal(await call("ctx_execute", { language: "python", code: "print(1)", file: "vault/k.txt" }), "deny");
+    assert.equal(await call("ctx_index", { path: "README.md" }), "allow");
+  });
+
+  // M6: macOS and Windows file systems ignore letter case, so `Read(./Secret/**)` covers `secret/x` there; Windows
+  // also writes a drive as `//c/Users/...` in a rule and its letter in either case.
+  test("[D-SEC-READ-MATCH-1] M6: Read rules ignore letter case on darwin and win32; //c/... and the drive letter case on Windows", () => {
+    const rule = ["Read(//Users/Me/Secret/**)"];
+    assert.equal(matchesAnyDenyPattern("/users/me/secret/a", rule, { tool: "Read", platform: "darwin" }), rule[0]);
+    assert.equal(matchesAnyDenyPattern("/users/me/secret/a", rule, { tool: "Read", platform: "linux" }), null, "linux keeps case");
+    assert.equal(matchesAnyDenyPattern("/USERS/ME/SECRET/a", rule, { tool: "Read", platform: "win32" }), rule[0]);
+    const win = { tool: "Read", platform: "win32" };
+    assert.equal(matchesAnyDenyPattern("C:/Users/me/.ssh/id_rsa", ["Read(//c/Users/me/.ssh/**)"], win), "Read(//c/Users/me/.ssh/**)");
+    assert.equal(matchesAnyDenyPattern("c:/Users/me/.ssh/id_rsa", ["Read(//C/Users/me/.ssh/**)"], win), "Read(//C/Users/me/.ssh/**)");
+    assert.equal(matchesAnyDenyPattern("C:/Users/me/.ssh/id_rsa", ["Read(C:/Users/me/.ssh/**)"], win), "Read(C:/Users/me/.ssh/**)");
+    assert.equal(matchesAnyDenyPattern("D:/Users/me/.ssh/id_rsa", ["Read(//c/Users/me/.ssh/**)"], win), null, "another drive");
+    const proj2 = "C:/work/app";
+    assert.equal(matchesAnyDenyPattern("c:/work/app/.ENV", ["Read(.env)"], { tool: "Read", platform: "win32", projectDir: proj2 }), "Read(.env)");
+  });
+
+  // L1: a bare tool name (`Bash`, `Read`, `WebFetch`, `PowerShell`) in Claude Code matches every call of that tool.
+  test("[D-SEC-READ-MATCH-1] L1: a bare tool rule matches every call of the tool", () => {
+    assert.equal(matchesAnyDenyPattern("ls -la", ["Read", "Bash"], { tool: "Bash" }), "Bash");
+    assert.equal(matchesAnyDenyPattern("/etc/hosts", ["Bash", "Read"], { tool: "Read", projectDir: proj }), "Read");
+    assert.equal(matchesAnyDenyPattern("ls", ["Bash()"], { tool: "Bash" }), null, "an empty glob stays no rule");
+    const CC = getAdapter("claude-code");
+    const ev = (name, input) => ({ event: "PreToolUse", agent: "claude-code", sessionId: "s", cwd: proj, tool: { name, canonicalName: name, input } });
+    assert.equal(decide(ev("ctx_execute", { language: "shell", code: "ls" }), CC, ["Bash"], proj).kind, "deny");
+    assert.equal(decide(ev("ctx_batch", { commands: ["ls"] }), CC, ["Bash"], proj).kind, "deny");
+    assert.equal(decide(ev("ctx_index", { path: "a.md" }), CC, ["Read"], proj).kind, "deny");
+    assert.equal(decide(ev("ctx_index", { path: "a.md" }), CC, [], proj, ["Read"]).kind, "ask");
+    assert.equal(decide(ev("ctx_index", { content: "x" }), CC, ["Read"], proj).kind, "allow", "inline content reads no file");
+  });
+
+  // L3: gitignore character classes in a Read rule: `[0-9]`, `[abc]`, `[!x]` / `[^x]`, never a "/".
+  test("[D-SEC-READ-MATCH-1] L3: Read rules read gitignore [...] character classes", () => {
+    const r = { tool: "Read", projectDir: proj };
+    const m = (path, glob) => matchesAnyDenyPattern(path, ["Read(" + glob + ")"], r) !== null;
+    assert.ok(m("/a/key1.pem", "**/key[0-9].pem"));
+    assert.ok(!m("/a/key10.pem", "**/key[0-9].pem"));
+    assert.ok(!m("/a/keyx.pem", "**/key[0-9].pem"));
+    assert.ok(m("/a/keyx.pem", "**/key[!0-9].pem"));
+    assert.ok(m("/a/keyx.pem", "**/key[^0-9].pem"));
+    assert.ok(!m("/a/key1.pem", "**/key[!0-9].pem"));
+    assert.ok(m("/a/b.env", "**/[ab].env"));
+    assert.ok(!m("/a/c.env", "**/[ab].env"));
+    assert.ok(m("/a/]x", "**/[]]x"), "a ] first in the class is a literal");
+    assert.ok(m("/a/k[.pem", "**/k[.pem"), "an unclosed [ is a literal");
+    assert.ok(!m("/a/k/x", "**/k[/]x"), "a class never matches /");
+    assert.ok(m(join(proj, "cfg", "Secret1.json"), "cfg/Secret[0-9].json"));
+  });
+
+
+  // ---- which settings files hold the rules (D-SEC-RULE-FILES-1) ----
+
+  // H1: Claude Code reads managed settings (managed-settings.json, then managed-settings.d/*.json in name order) from an
+  // OS dir before every other file, and an organization's rules there cannot be dropped. They were never read. A managed
+  // file that is present but cannot be read or parsed now fails closed: every PreToolUse is denied, flag or not.
+  test("[D-SEC-RULE-FILES-1] H1: managed settings are read first; a bad managed file fails closed", async () => {
+    const { h, p } = fresh("h1-managed");
+    const m = join(root, "h1-managed", "managed");
+    mkdirSync(join(m, "managed-settings.d"), { recursive: true });
+    writeFileSync(join(m, "managed-settings.json"), JSON.stringify({ permissions: { deny: ["Bash(sudo:*)"], ask: ["Bash(git push:*)"] } }));
+    writeFileSync(join(m, "managed-settings.d", "20-b.json"), JSON.stringify({ permissions: { deny: ["Read(./b/**)"] } }));
+    writeFileSync(join(m, "managed-settings.d", "10-a.json"), JSON.stringify({ permissions: { deny: ["Read(./a/**)"] } }));
+    writeFileSync(join(m, "managed-settings.d", "notes.txt"), "not json");
+    writeSettings(p, "settings.json", { permissions: { deny: ["Bash(rm:*)"] } });
+    const env = { HOME: h, USERPROFILE: h, PATH: process.env.PATH, CLAUDE_PROJECT_DIR: p, CM_MANAGED_SETTINGS_DIR: m };
+    assert.deepEqual(readUserRules(p, "claude-code", env), { deny: ["Bash(sudo:*)", "Read(./a/**)", "Read(./b/**)", "Bash(rm:*)"], ask: ["Bash(git push:*)"] });
+    const managedSettingsDir = (pl) => userDenyModule.managedSettingsDir?.(pl);
+    assert.equal(managedSettingsDir("darwin"), "/Library/Application Support/ClaudeCode");
+    assert.equal(managedSettingsDir("linux"), "/etc/claude-code");
+    assert.equal(managedSettingsDir("win32"), "C:\\Program Files\\ClaudeCode");
+    const MCP = "mcp__plugin_context-mode_context-mode__";
+    const call = async (tool_name, tool_input) => {
+      const out = await handleHook("claude-code", { hook_event_name: "PreToolUse", session_id: "s-h1", cwd: p, tool_name, tool_input }, env);
+      return out.stdout === "" ? { decision: "allow" } : { decision: JSON.parse(out.stdout).hookSpecificOutput?.permissionDecision, reason: JSON.parse(out.stdout).hookSpecificOutput?.permissionDecisionReason };
+    };
+    assert.equal((await call(MCP + "ctx_execute", { language: "shell", code: "sudo id" })).decision, "deny", "a managed deny rule applies");
+    assert.equal((await call(MCP + "ctx_execute", { language: "shell", code: "git push origin x" })).decision, "ask", "a managed ask rule applies");
+    writeFileSync(join(m, "managed-settings.d", "30-bad.json"), "{,}");
+    assert.equal(readUserRules(p, "claude-code", env)?.closed, true, "a bad managed file closes the policy");
+    for (const [tool, input] of [[MCP + "ctx_execute", { language: "shell", code: "ls" }], ["Bash", { command: "ls" }], ["Read", { file_path: join(p, "x") }]]) {
+      const got = await call(tool, input);
+      assert.deepEqual(got, { decision: "deny", reason: prefixToolNames(POLICY_UNREADABLE_LINE, "mcp__plugin_context-mode_context-mode__") }, tool);
+    }
+  });
+
+  // H2: Claude Code reads project settings from the folder the session started in (CLAUDE_PROJECT_DIR). The hook and
+  // ctx_index read them from the git root only, so in a monorepo package the package's own rules were never read. Both
+  // are read now: the started folder's first, then the git root's (no rule that applied before is dropped).
+  test("[D-SEC-RULE-FILES-1] H2: the started folder's project rules apply in the hook and ctx_index, with the git root's", async () => {
+    const { h, p } = fresh("h2-subdir");
+    execFileSync("git", ["init", "-q", p]);
+    const pkg = join(p, "packages", "app");
+    mkdirSync(pkg, { recursive: true });
+    writeSettings(pkg, "settings.json", { permissions: { deny: ["Bash(sudo:*)", "Read(.env)"] } });
+    writeSettings(p, "settings.json", { permissions: { deny: ["Bash(rm:*)"] } });
+    writeFileSync(join(pkg, ".env"), "H2SECRET=1\n");
+    const env = { HOME: h, USERPROFILE: h, PATH: process.env.PATH, CLAUDE_PROJECT_DIR: pkg };
+    const MCP = "mcp__plugin_context-mode_context-mode__";
+    const call = async (tool, tool_input) => {
+      const out = await handleHook("claude-code", { hook_event_name: "PreToolUse", session_id: "s-h2", cwd: pkg, tool_name: MCP + tool, tool_input }, env);
+      return out.stdout === "" ? "allow" : JSON.parse(out.stdout).hookSpecificOutput?.permissionDecision;
+    };
+    assert.equal(await call("ctx_execute", { language: "shell", code: "sudo id" }), "deny", "the started folder's rule");
+    assert.equal(await call("ctx_execute", { language: "shell", code: "rm -rf x" }), "deny", "the git root's rule");
+    assert.equal(await call("ctx_execute", { language: "shell", code: "ls" }), "allow");
+    const saved = process.env.CLAUDE_PROJECT_DIR;
+    process.env.CLAUDE_PROJECT_DIR = pkg;
+    try {
+      const project = resolveProject("claude-code", { env, argv: [], cwd: pkg });
+      assert.equal(project.worktree, realpathSync.native(p));
+      assert.equal(project.startDir, realpathSync.native(pkg));
+      const ctx = { project, agent: "claude-code", sessionId: "s-h2", turn: 1, signal: new AbortController().signal, protocolVersion: "2025-06-18" };
+      const r = await ctxIndex.handler({ path: "packages/app/.env" }, ctx);
+      assert.equal(r.isError, true, r.text);
+      assert.ok(r.text.startsWith(USER_DENY_REASON_PREFIX + "Read(.env)"), r.text);
+    } finally {
+      if (saved === undefined) delete process.env.CLAUDE_PROJECT_DIR; else process.env.CLAUDE_PROJECT_DIR = saved;
+    }
+  });
+
+  // L2: CONTEXT_MODE_REQUIRE_SECURITY=1 asks for fail-closed rules. One bad settings file next to a good one was skipped
+  // (#1470), so its rules were silently lost under the flag too. Under the flag any present file that cannot be read or
+  // parsed now fails closed; without the flag it is skipped as before.
+  test("[D-SEC-RULE-FILES-1] L2: under CONTEXT_MODE_REQUIRE_SECURITY=1 one bad settings file fails closed", () => {
+    const { h, p } = fresh("l2-strict");
+    writeSettings(p, "settings.local.json", "{,}");
+    writeSettings(h, "settings.json", { permissions: { deny: ["Bash(rm:*)"] } });
+    const env = { HOME: h, USERPROFILE: h };
+    assert.deepEqual(readUserRules(p, "claude-code", env), { deny: ["Bash(rm:*)"], ask: [] }, "no flag: the bad file is skipped (#1470)");
+    assert.equal(readUserRules(p, "claude-code", { ...env, CONTEXT_MODE_REQUIRE_SECURITY: "1" }), null, "flag: fail closed");
+  });
+
+
+  // ---- Bash rules on shell text (D-SEC-SHELL-1) ----
+
+  // M2: a Bash rule missed a command the shell runs from text it gets another way than as its first word: `exec`, `eval`,
+  // a script fed to a shell on stdin (a pipe, a heredoc, a here-string), ANSI-C quoting (`$'\x72m'`), a command in a
+  // variable set in the same text, `find -exec`, and the commands git runs from `-c alias.x=!cmd` and command-valued
+  // keys. Each is now read as the command it runs, in the hook's Bash, ctx_execute(shell) and ctx_batch checks alike.
+  // A rule word that is only data (`echo 'rm -rf x'`, a commit message) stays allowed.
+  test("[D-SEC-SHELL-1] M2: Bash rules match commands run by exec, eval, a shell fed on stdin, $'...', variables, find -exec and git -c", () => {
+    const CC = getAdapter("claude-code");
+    const ev = (name, input) => ({ event: "PreToolUse", agent: "claude-code", sessionId: "s", cwd: process.cwd(), tool: { name, canonicalName: name, input } });
+    const kinds = (cmd, rules) => [
+      decide(ev("Bash", { command: cmd }), CC, rules).kind,
+      decide(ev("ctx_execute", { language: "shell", code: cmd }), CC, rules).kind,
+      decide(ev("ctx_batch", { commands: ["ls", cmd] }), CC, rules).kind,
+    ].join("/");
+    const RM = ["Bash(rm -rf *)"];
+    const SUDO = ["Bash(sudo:*)"];
+    const D = "deny/deny/deny";
+    const A = "allow/allow/allow";
+    const rows = [
+      ["exec rm -rf /tmp/x", RM, D],
+      ["exec -a name rm -rf /tmp/x", RM, D],
+      ["eval 'rm -rf /tmp/x'", RM, D],
+      ["eval rm -rf /tmp/x", RM, D],
+      ["echo 'rm -rf /tmp/x' | sh", RM, D],
+      ["printf 'rm -rf /tmp/x' | bash -s", RM, D],
+      ["sh <<EOF\nrm -rf /tmp/x\nEOF", RM, D],
+      ["bash <<< 'rm -rf /tmp/x'", RM, D],
+      ["$'\\x72m' -rf /tmp/x", RM, D],
+      ["$'\\162m' -rf /tmp/x", RM, D],
+      ["X=rm; $X -rf /tmp/x", RM, D],
+      ["X=rm\n\"${X}\" -rf /tmp/x", RM, D],
+      ["${CMD:-rm} -rf /tmp/x", RM, D],
+      ["find . -exec rm -rf {} \\;", RM, D],
+      ["find . -execdir sudo id \\;", SUDO, D],
+      ["git -c alias.x='!rm -rf /tmp/x' x", RM, D],
+      ["git -c core.sshCommand='sudo id' fetch", SUDO, D],
+      ["git commit -m 'drop the rm -rf step'", RM, A],
+      ["echo 'rm -rf /tmp/x'", RM, A],
+      ["echo hi | sh", RM, A],
+      ["find . -name '*.log' -print", RM, A],
+      ["git -c core.quotepath=off status", SUDO, A],
+      ["eval echo hi", RM, A],
+      ["X=ls; $X -la", RM, A],
+      ["$'ls' -la", RM, A],
+    ];
+    assert.deepEqual(rows.map((r) => JSON.stringify(r[0]) + " " + kinds(r[0], r[1])), rows.map((r) => JSON.stringify(r[0]) + " " + r[2]));
+    // macOS and Windows find a command by any letter case, so the command name of a Bash rule folds there.
+    const folds = process.platform === "darwin" || process.platform === "win32";
+    assert.equal(kinds("RM -rf /tmp/x", RM), folds ? D : A, "RM on " + process.platform);
+    assert.equal(kinds("SUDO id", SUDO), folds ? D : A, "SUDO on " + process.platform);
+  });
+
+  // L6: Claude Code's PowerShell(...) rules never reached ctx_execute(language:"powershell"); only the Bash rules were read
+  // on its code. They apply now, by any letter case (PowerShell ignores case), deny and ask alike.
+  test("[D-SEC-SHELL-1] L6: PowerShell(...) rules apply to ctx_execute(language:\"powershell\")", () => {
+    const CC = getAdapter("claude-code");
+    const ev = (language, code) => ({ event: "PreToolUse", agent: "claude-code", sessionId: "s", cwd: process.cwd(), tool: { name: "ctx_execute", canonicalName: "ctx_execute", input: { language, code } } });
+    const kind = (language, code, deny, ask = []) => decide(ev(language, code), CC, deny, process.cwd(), ask).kind;
+    const RI = ["PowerShell(Remove-Item:*)"];
+    assert.equal(kind("powershell", "Remove-Item -Recurse -Force C:\\x", RI), "deny");
+    assert.equal(kind("powershell", "Get-ChildItem\nremove-item C:\\x", RI), "deny", "any letter case, any line");
+    assert.equal(kind("powershell", "Get-ChildItem C:\\x", RI), "allow");
+    assert.equal(kind("powershell", "Invoke-WebRequest https://example.com", [], ["PowerShell(Invoke-WebRequest:*)"]), "ask");
+    assert.equal(kind("powershell", "Get-Date", ["PowerShell"]), "deny", "a bare PowerShell rule");
+    assert.equal(kind("python", "print('Remove-Item x')", RI), "allow", "PowerShell rules read PowerShell code only");
+  });
+
+  // M5: a subagent's large shell command goes to run.mjs as base64. The hook saw only `node run.mjs <b64>`, so a Bash
+  // run.mjs call the model wrote itself skipped every Bash rule. The hook now reads the command it carries, deny and ask.
+  test("[D-SEC-SHELL-1] M5: the hook reads the command a run.mjs call carries, deny and ask rules alike", () => {
+    const CC = getAdapter("claude-code");
+    const b64 = (s) => Buffer.from(s, "utf8").toString("base64url");
+    const wrap = (cmd) => `node "/opt/cm/run.mjs" ${b64(cmd)} ${b64("[]")} ${b64("why")}`;
+    const ev = (command) => ({ event: "PreToolUse", agent: "claude-code", sessionId: "s", cwd: process.cwd(), tool: { name: "Bash", canonicalName: "Bash", input: { command } } });
+    const RM = ["Bash(rm -rf *)"];
+    assert.equal(decide(ev(wrap("rm -rf /tmp/x")), CC, RM).kind, "deny");
+    assert.equal(decide(ev(wrap("ls && rm -rf /tmp/x")), CC, RM).kind, "deny");
+    assert.equal(decide(ev(wrap("rm -rf /tmp/x")), CC, [], process.cwd(), RM).kind, "ask");
+    assert.equal(decide(ev(wrap("ls -la")), CC, RM, process.cwd(), RM).kind, "allow");
+    assert.equal(decide(ev("node run.mjs notbase64!"), CC, RM, process.cwd(), RM).kind, "allow");
+  });
+
+
+  // D-SEC-WEBFETCH-1 (H4): the hook checked no WebFetch rule on ctx_index(url): `WebFetch(domain:x)` let the page in.
+  test("[D-SEC-WEBFETCH-1] H4: the hook applies WebFetch deny and ask rules (domain:, a URL glob, the bare name) to ctx_index(url)", () => {
+    const ix = (url) => ({ event: "PreToolUse", agent: "claude-code", sessionId: "s", cwd: process.cwd(), tool: { name: "ctx_index", canonicalName: "ctx_index", input: { url } } });
+    const deny = ["WebFetch(domain:example.com)", "WebFetch(https://docs.test/private/*)"];
+    const CC = getAdapter("claude-code");
+    const hit = (url, rules = deny, ask = []) => decide(ix(url), CC, rules, process.cwd(), ask);
+    assert.equal(hit("https://example.com/a").reason, USER_DENY_REASON_PREFIX + "WebFetch(domain:example.com)");
+    assert.equal(hit("https://API.Example.com:8443/a").kind, "deny", "a subdomain, any letter case and port");
+    assert.equal(hit("https://notexample.com/a").kind, "allow");
+    assert.equal(hit("https://example.com.evil.test/a").kind, "allow");
+    assert.equal(hit("https://docs.test/private/key").reason, USER_DENY_REASON_PREFIX + "WebFetch(https://docs.test/private/*)");
+    assert.equal(hit("https://docs.test/public").kind, "allow");
+    assert.equal(hit("https://any.test/", ["WebFetch"]).kind, "deny", "the bare name is every fetch");
+    const asked = hit("https://ask.test/x", [], ["WebFetch(domain:ask.test)"]);
+    assert.equal(asked.kind, "ask");
+    assert.ok(asked.reason.includes("WebFetch(domain:ask.test)"), asked.reason);
+    assert.equal(hit("https://ok.test/", ["Bash(curl:*)"]).kind, "allow", "a Bash rule is not a WebFetch rule");
+  });
+
+  // ---- the tools apply the rules too (D-SEC-TOOL-RULES-1) ----
+
+  function toolCtx(p, extra = {}) {
+    const projectDir = join(p, ".cm", "projects", "f".repeat(16));
+    return {
+      project: { projectKey: "f".repeat(16), projectDir, dbPath: join(projectDir, "context.db"), worktree: p, containmentRoot: p, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR" },
+      agent: "claude-code", sessionId: "s-tools", turn: 1, signal: new AbortController().signal, protocolVersion: "2025-06-18", ...extra,
+    };
+  }
+
+  // S0 (tools) + L4: a folder walk kept the link's own path for a file under a linked folder (`aliasdir/key.txt` ->
+  // secret/key.txt), so a Read rule on secret/** never saw it, and ctx_execute(file) checked no Read rule at all. The walk
+  // now names the real path of each file and the tool checks both names; the file it reads is the one it checked.
+  test("[D-SEC-TOOL-RULES-1] S0: ctx_index skips a denied file reached through a linked folder; ctx_execute(file) applies the Read rules", { skip: process.platform === "win32" ? "symlinks need a privilege on Windows" : false }, async () => {
+    const { h, p } = fresh("tools-s0");
+    writeSettings(h, "settings.json", { permissions: { deny: ["Read(./secret/**)"] } });
+    mkdirSync(join(p, "secret"), { recursive: true });
+    writeFileSync(join(p, "secret", "key.txt"), "TOOLSZEROKEY\n");
+    writeFileSync(join(p, "open.txt"), "TOOLSZEROOPEN\n");
+    symlinkSync("secret", join(p, "aliasdir"));
+    symlinkSync(join("secret", "key.txt"), join(p, "keylink"));
+    const ctx = toolCtx(p);
+    const r = await ctxIndex.handler({ path: "." }, ctx);
+    assert.notEqual(r.isError, true, r.text);
+    // secret/key.txt, keylink and aliasdir/key.txt (a folder reached twice is walked once, by either name) are skipped.
+    assert.ok(r.text.startsWith("Indexed 1 source(s)") && r.text.includes("that your Read deny or ask rules cover"), r.text);
+    const text = async (q) => (await ctxSearch.handler({ queries: [q] }, ctx)).text;
+    assert.ok(!(await text("TOOLSZEROKEY")).includes("TOOLSZEROKEY"), "the denied file was stored");
+    assert.ok((await text("TOOLSZEROOPEN")).includes("TOOLSZEROOPEN"));
+    for (const path of ["aliasdir/key.txt", "keylink"]) {
+      const one = await ctxIndex.handler({ path }, ctx);
+      assert.equal(one.isError, true, path + ": " + one.text);
+      assert.ok(one.text.startsWith(USER_DENY_REASON_PREFIX), one.text);
+    }
+    const { ctxExecute } = await import("../src/core/tools/execute.ts");
+    const ex = await ctxExecute.handler({ language: "shell", code: 'cat "$CTX_FILE"', file: "aliasdir/key.txt" }, ctx);
+    assert.equal(ex.isError, true, ex.text);
+    assert.ok(ex.text.startsWith(USER_DENY_REASON_PREFIX + "Read(./secret/**)"), ex.text);
+    assert.ok(!ex.text.includes("TOOLSZEROKEY"));
+  });
+
+  // L4: the walk checked a file, then read it later by name; a swap of that name for a link between the two read the
+  // link's target. The read now opens the checked real path without following a link and checks it is the same file.
+  test("[D-SEC-TOOL-RULES-1] L4: a file swapped for a link after the walk checked it is not read", { skip: process.platform === "win32" ? "symlinks need a privilege on Windows" : false }, async () => {
+    const { p } = fresh("tools-l4");
+    mkdirSync(join(p, "secret"), { recursive: true });
+    writeFileSync(join(p, "secret", "key.txt"), "TOCTOUKEY\n");
+    writeFileSync(join(p, "a.txt"), "plain\n");
+    const { walkDir, readWalked } = await import("../src/core/index/walk.ts");
+    const files = walkDir(p, p);
+    const a = files.find((f) => f.relPath === "a.txt");
+    assert.equal(readWalked(a)?.toString("utf8"), "plain\n");
+    rmSync(join(p, "a.txt"));
+    symlinkSync(join(p, "secret", "key.txt"), join(p, "a.txt"));
+    assert.equal(readWalked(a), undefined, "the swapped name is not read");
+  });
+
+  // M1: the tools checked no Bash rule and no ask rule: a host that runs no hook, or a hook that failed (its fallback lets
+  // the own ctx_* tools through), ran a denied command. ctx_execute, ctx_batch and ctx_index now apply the deny rules
+  // themselves, and an ask rule unless the hook asked the user about this very call (a grant by the host's call id).
+  test("[D-SEC-TOOL-RULES-1] M1: ctx_execute and ctx_batch refuse a denied command; an ask rule needs the hook's prompt for this call", async () => {
+    const { h, p } = fresh("tools-m1");
+    writeSettings(h, "settings.json", { permissions: { deny: ["Bash(touch:*)"], ask: ["Bash(mkdir:*)"] } });
+    const { ctxExecute } = await import("../src/core/tools/execute.ts");
+    const { ctxBatch } = await import("../src/core/tools/batch.ts");
+    const ctx = toolCtx(p);
+    const ex = await ctxExecute.handler({ language: "shell", code: "touch m1" }, ctx);
+    assert.equal(ex.isError, true, ex.text);
+    assert.ok(ex.text.startsWith(USER_DENY_REASON_PREFIX + "Bash(touch:*)"), ex.text);
+    const py = await ctxExecute.handler({ language: "python", code: "import os\nos.system('touch m1')" }, ctx);
+    assert.equal(py.isError, true, py.text);
+    const b = await ctxBatch.handler({ commands: ["echo hi", "touch m1"], queries: ["hi"] }, ctx);
+    assert.equal(b.isError, true, b.text);
+    assert.ok(b.text.startsWith(USER_DENY_REASON_PREFIX + "Bash(touch:*)"), b.text);
+    assert.equal(existsSync(join(p, "m1")), false, "no denied command ran");
+    const ask = await ctxExecute.handler({ language: "shell", code: "mkdir d1" }, ctx);
+    assert.equal(ask.isError, true, ask.text);
+    assert.ok(ask.text.includes("Bash(mkdir:*)"), ask.text);
+    assert.equal(existsSync(join(p, "d1")), false);
+    // The hook asked about call toolu_m1, the user said yes: the tool runs that call once.
+    const MCP = "mcp__plugin_context-mode_context-mode__";
+    const env = { HOME: h, USERPROFILE: h, PATH: process.env.PATH, CLAUDE_PROJECT_DIR: p };
+    const input = { language: "shell", code: "mkdir d1" };
+    const hook = await handleHook("claude-code", { hook_event_name: "PreToolUse", session_id: "s-m1", cwd: p, tool_name: MCP + "ctx_execute", tool_input: input, tool_use_id: "toolu_m1" }, env);
+    assert.equal(JSON.parse(hook.stdout).hookSpecificOutput?.permissionDecision, "ask");
+    const project = resolveProject("claude-code", { env, argv: [], cwd: p });
+    const granted = await ctxExecute.handler(input, { ...toolCtx(p), project, callId: "toolu_m1" });
+    assert.equal(granted.isError, false, granted.text);
+    assert.equal(existsSync(join(p, "d1")), true);
+    const again = await ctxExecute.handler({ language: "shell", code: "mkdir d2" }, { ...toolCtx(p), project, callId: "toolu_m1" });
+    assert.equal(again.isError, true, "a grant is for one call: " + again.text);
+    const other = await ctxExecute.handler({ language: "shell", code: "mkdir d3" }, { ...toolCtx(p), project, callId: "toolu_other" });
+    assert.equal(other.isError, true, other.text);
+    const fine = await ctxExecute.handler({ language: "shell", code: "echo fine" }, ctx);
+    assert.equal(fine.isError, false, fine.text);
+  });
+
+  // M1: under CONTEXT_MODE_REQUIRE_SECURITY=1 rules that cannot be read fail closed in the tools too (ctx_index read them
+  // as []), and the hook's failure fallback denies ctx_execute, ctx_batch and ctx_index instead of letting them through.
+  test("[D-SEC-TOOL-RULES-1] M1: REQUIRE_SECURITY=1 fails closed in the tools and in the hook's failure fallback", async () => {
+    const { h, p } = fresh("tools-m1-strict");
+    writeSettings(h, "settings.json", "not json");
+    writeFileSync(join(p, "a.md"), "# a\n");
+    const saved = process.env[REQUIRE_SECURITY_ENV];
+    process.env[REQUIRE_SECURITY_ENV] = "1";
+    try {
+      const ctx = toolCtx(p);
+      const r = await ctxIndex.handler({ path: "a.md" }, ctx);
+      assert.equal(r.isError, true, r.text);
+      assert.equal(r.text, prefixToolNames(POLICY_UNREADABLE_LINE, ""), r.text);
+      const { ctxExecute } = await import("../src/core/tools/execute.ts");
+      assert.equal((await ctxExecute.handler({ language: "shell", code: "echo x" }, ctx)).isError, true);
+      const MCP = "mcp__plugin_context-mode_context-mode__";
+      for (const tool of ["ctx_execute", "ctx_batch", "ctx_index"]) {
+        const out = failureOutput("claude-code", { hook_event_name: "PreToolUse", tool_name: MCP + tool, tool_input: {}, cwd: p }, new Error("boom"));
+        assert.equal(JSON.parse(out.stdout).hookSpecificOutput?.permissionDecision, "deny", tool);
+      }
+      const search = failureOutput("claude-code", { hook_event_name: "PreToolUse", tool_name: MCP + "ctx_search", tool_input: {}, cwd: p }, new Error("boom"));
+      assert.equal(search.stdout, "", "ctx_search reads no file and runs nothing: allowed");
+      delete process.env[REQUIRE_SECURITY_ENV];
+      const open = failureOutput("claude-code", { hook_event_name: "PreToolUse", tool_name: MCP + "ctx_execute", tool_input: {}, cwd: p }, new Error("boom"));
+      assert.equal(open.stdout, "", "without the flag the fallback keeps the own tools reachable");
+    } finally {
+      if (saved === undefined) delete process.env[REQUIRE_SECURITY_ENV]; else process.env[REQUIRE_SECURITY_ENV] = saved;
+    }
+  });
+
+  // M3: the hook resolved ctx_index(path) from its cwd and the tool from the worktree, so a rule on the worktree path
+  // missed when the session's cwd was a subfolder. Both resolve from the worktree now, and the tool checks the path it
+  // reads.
+  test("[D-SEC-TOOL-RULES-1] M3: hook and tool resolve ctx_index(path) and ctx_execute(file) from the same dir", async () => {
+    const { h, p } = fresh("tools-m3");
+    mkdirSync(join(p, "sub"), { recursive: true });
+    writeFileSync(join(p, "k.txt"), "M3KEY\n");
+    writeFileSync(join(p, "sub", "k.txt"), "sub\n");
+    // `//` + the real path (the hook resolves the worktree's real path); Windows writes the drive as `//c/...`.
+    const real = realpathSync.native(join(p, "k.txt")).split("\\").join("/");
+    const abs = process.platform === "win32" ? real[0].toLowerCase() + real.slice("C:".length) : real.slice("/".length);
+    writeSettings(h, "settings.json", { permissions: { deny: ["Read(//" + abs + ")"] } });
+    const MCP = "mcp__plugin_context-mode_context-mode__";
+    const env = { HOME: h, USERPROFILE: h, PATH: process.env.PATH, CLAUDE_PROJECT_DIR: p };
+    const hook = async (tool, tool_input) => {
+      const out = await handleHook("claude-code", { hook_event_name: "PreToolUse", session_id: "s-m3", cwd: join(p, "sub"), tool_name: MCP + tool, tool_input }, env);
+      return out.stdout === "" ? "allow" : JSON.parse(out.stdout).hookSpecificOutput?.permissionDecision;
+    };
+    assert.equal(await hook("ctx_index", { path: "k.txt" }), "deny", "the hook reads the path the tool reads");
+    assert.equal(await hook("ctx_execute", { language: "python", code: "print(1)", file: "k.txt" }), "deny");
+    const r = await ctxIndex.handler({ path: "k.txt" }, toolCtx(p));
+    assert.equal(r.isError, true, r.text);
+  });
+
 });
 
 describe("ADR-0001 PreToolUse routing (ported from v1)", () => {

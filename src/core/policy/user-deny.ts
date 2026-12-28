@@ -1,10 +1,13 @@
 // impl/08 §4 (module enforcement): the user's own deny rules. DECISIONS-r9 E2 (fail-closed signal), V17
 // (Read glob anchors). DEVIATIONS D-M3-E2-1..4. No regex: patterns are walked by a hand-written glob matcher.
 // D-CI-PERF-3: node:fs through getBuiltinModule; a static ESM import of node:fs also loads fs/promises, readline and streams.
-const { readFileSync } = process.getBuiltinModule("node:fs") as typeof import("node:fs");
-import { isAbsolute, join, relative, sep } from "node:path";
+const { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } = process.getBuiltinModule("node:fs") as typeof import("node:fs");
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { AgentId } from "../contracts/agents.ts";
-import { CLAUDE_CONFIG_DIR_ENV } from "../contracts/constants.ts";
+import type { ProjectContext } from "../contracts/types.ts";
+import {
+  CLAUDE_CONFIG_DIR_ENV, MAX_LINK_HOPS, MAX_PARSED_RULES, MANAGED_SETTINGS_DIR_ENV, MANAGED_SETTINGS_DIRS, MANAGED_SETTINGS_DROPIN_DIR, MANAGED_SETTINGS_FILE, REQUIRE_SECURITY_ENV,
+} from "../contracts/constants.ts";
 import { claudeDirOf, homeDirOf } from "../project/config-dir.ts";
 import { hostText } from "../ops/host-text.ts";
 
@@ -15,6 +18,7 @@ const SETTINGS = "settings.json";
 
 const BASH_TOOL = "Bash";
 const READ_TOOL = "Read";
+const POWERSHELL_TOOL = "PowerShell";
 const PREFIX_RULE = ":*";     // Bash(cmd:*) = cmd alone, or cmd + whitespace + anything
 const ABS_ANCHOR = "//";      // Read(//abs/**): absolute path, any root
 const HOME_ANCHOR = "~/";     // Read(~/x/**): $HOME + "/x/**"
@@ -22,19 +26,72 @@ const PROJECT_ANCHOR = "./";  // Read(./x/**): path relative to projectDir only
 const PARENT = "..";
 const WHITESPACE = " \t\n\r";
 
-/** What a deny pattern is tested against. Bash: the raw command text. Read: the resolved absolute path. */
-export interface DenySubject { tool: string; projectDir?: string; }
+/**
+ * What a deny pattern is tested against. Bash: the raw command text. Read: the resolved absolute path.
+ * D-SEC-READ-MATCH-1: `projectDirs` are the dirs a relative (`path`, `./path`) or a settings-root (`/path`) rule is read
+ * from (the hook's cwd, the folder the session started in, the worktree); `projectDir` is the one-dir form. `userDir` is
+ * the user's Claude config dir, the root of a user rule's `/path` (default: from process.env). `platform` picks the
+ * letter-case and drive rules (default: process.platform).
+ */
+export interface DenySubject { tool: string; projectDir?: string; projectDirs?: readonly string[]; userDir?: string; platform?: NodeJS.Platform; }
 const BASH_SUBJECT: DenySubject = Object.freeze({ tool: BASH_TOOL });
 
-/** Deny-config files for an agent, project first, then user. Only claude-code documents one (D-M3-E2-1). */
-function denyFiles(projectDir: string, agent: AgentId, env: NodeJS.ProcessEnv): string[] {
+/** D-SEC-RULE-FILES-1 (H1): the OS dir of Claude Code's managed settings. */
+export function managedSettingsDir(platform: NodeJS.Platform = process.platform): string {
+  return platform === "darwin" || platform === "win32" ? MANAGED_SETTINGS_DIRS[platform] : MANAGED_SETTINGS_DIRS.linux;
+}
+
+/** One settings file to read; `managed` files fail closed when present and bad. A listing that cannot be read is `bad`. */
+interface RuleFile { file: string; managed: boolean; bad?: true }
+
+const JSON_EXT = ".json";
+const FLAG_ON = "1";
+
+/** managed-settings.json, then every *.json of managed-settings.d in name order, for each managed dir. */
+function managedFiles(env: NodeJS.ProcessEnv): RuleFile[] {
+  const dirs = [managedSettingsDir()];
+  const extra = env[MANAGED_SETTINGS_DIR_ENV];
+  if (extra !== undefined && extra !== "" && !dirs.includes(extra)) dirs.push(extra);
+  const out: RuleFile[] = [];
+  for (const dir of dirs) {
+    // One stat that does not throw: most machines have no managed dir, and a thrown ENOENT costs more than the read.
+    try {
+      if (statSync(dir, { throwIfNoEntry: false }) === undefined) continue;
+    } catch {
+      out.push({ file: dir, managed: true, bad: true });
+      continue;
+    }
+    out.push({ file: join(dir, MANAGED_SETTINGS_FILE), managed: true });
+    const dropin = join(dir, MANAGED_SETTINGS_DROPIN_DIR);
+    let names: string[];
+    try {
+      names = readdirSync(dropin);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT" && (err as NodeJS.ErrnoException).code !== "ENOTDIR") out.push({ file: dropin, managed: true, bad: true });
+      continue;
+    }
+    for (const n of names.filter((x) => x.endsWith(JSON_EXT)).sort()) out.push({ file: join(dropin, n), managed: true });
+  }
+  return out;
+}
+
+/**
+ * Deny-config files for an agent: managed first (D-SEC-RULE-FILES-1, H1), then each project dir (local, then shared),
+ * then the user. Only claude-code documents them (D-M3-E2-1).
+ */
+function denyFiles(projectDirs: readonly string[], agent: AgentId, env: NodeJS.ProcessEnv): RuleFile[] {
   if (agent !== "claude-code") return [];
-  // D-M3-F-8: the homeDirOf rule (D-M1-T3-1, D-WIN-HOME-2: USERPROFILE first on win32, HOME first on POSIX).
-  const home = homeDirOf(env);
-  const cfg = env[CLAUDE_CONFIG_DIR_ENV];
-  const userDir = cfg !== undefined && cfg !== "" ? cfg : home === null ? null : claudeDirOf(env, home);
-  const project = [join(projectDir, CLAUDE_DIR, LOCAL_SETTINGS), join(projectDir, CLAUDE_DIR, SETTINGS)];
-  return userDir === null ? project : [...project, join(userDir, SETTINGS)];
+  const userDir = userRulesDir(env);
+  const project = projectDirs.flatMap((d) => [join(d, CLAUDE_DIR, LOCAL_SETTINGS), join(d, CLAUDE_DIR, SETTINGS)]);
+  const files = [...project, ...(userDir === null ? [] : [join(userDir, SETTINGS)])];
+  return [...managedFiles(env), ...files.filter((f, i) => files.indexOf(f) === i).map((file) => ({ file, managed: false }))];
+}
+
+/** D-SEC-RULE-FILES-1 (H2): the dirs a project's settings are read from: the folder the session started in, then the
+ *  worktree (git root), once each. Claude Code reads the started folder; the git root's rules applied before and stay. */
+export function ruleDirsOf(project: Pick<ProjectContext, "worktree" | "startDir">): string[] {
+  const start = project.startDir;
+  return start === undefined || start === project.worktree ? [project.worktree] : [start, project.worktree];
 }
 
 type FileDeny = { kind: "absent" } | { kind: "bad" } | { kind: "ok"; deny: string[]; ask: string[] };
@@ -46,6 +103,8 @@ function isObject(v: unknown): v is Record<string, unknown> {
 function readOne(file: string): FileDeny {
   let text: string;
   try {
+    // A missing file is the common case: a stat that does not throw is cheaper than a thrown ENOENT.
+    if (statSync(file, { throwIfNoEntry: false }) === undefined) return { kind: "absent" };
     text = hostText(readFileSync(file, "utf8"));
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === "ENOENT" ? { kind: "absent" } : { kind: "bad" };
@@ -72,52 +131,98 @@ function ruleList(v: unknown): string[] | null {
 }
 
 /**
- * impl/08 §4.1. Raw deny patterns, project files first, then the user file, unchanged.
+ * impl/08 §4.1. Raw deny patterns, managed files first, then project files, then the user file, unchanged.
  * [] when no deny-config file exists; null when files are present and none can be read or parsed (E2: decide.ts
  * denies every PreToolUse under REQUIRE_SECURITY_ENV="1", else treats null as []). A file that does not parse while
- * another one does is skipped (D-1470-SETTINGS-SKIP-1).
+ * another one does is skipped (D-1470-SETTINGS-SKIP-1). `closed` rules (a bad managed file) give null too.
  */
-export function readUserDeny(projectDir: string, agent: AgentId, env: NodeJS.ProcessEnv = process.env): string[] | null {
-  return readUserRules(projectDir, agent, env)?.deny ?? null;
+export function readUserDeny(projectDir: string | readonly string[], agent: AgentId, env: NodeJS.ProcessEnv = process.env): string[] | null {
+  const r = readUserRules(projectDir, agent, env);
+  return r === null || r.closed === true ? null : r.deny;
 }
 
-/** D-1465-CC-ASK-1: permissions.deny and permissions.ask in one read, same files, same order; null as readUserDeny. */
-export function readUserRules(projectDir: string, agent: AgentId, env: NodeJS.ProcessEnv = process.env): { deny: string[]; ask: string[] } | null {
-  const all = readAll(projectDir, agent, env);
-  return all.bad.length > 0 && !all.read ? null : { deny: all.deny, ask: all.ask };
+/**
+ * D-1465-CC-ASK-1: permissions.deny and permissions.ask in one read, same files, same order.
+ * null: present files and none parsed (E2), or, under REQUIRE_SECURITY_ENV="1", any present file that does not
+ * (D-SEC-RULE-FILES-1, L2). `closed: true`: a present managed file did not parse; the policy fails closed with or
+ * without the flag (H1). `projectDir`: one dir, or the dirs of ruleDirsOf.
+ */
+export function readUserRules(projectDir: string | readonly string[], agent: AgentId, env: NodeJS.ProcessEnv = process.env): UserRules | null {
+  const all = readAll(typeof projectDir === "string" ? [projectDir] : projectDir, agent, env);
+  if (all.managedBad) return { deny: all.deny, ask: all.ask, closed: true };
+  if (all.bad.length > 0 && (!all.read || env[REQUIRE_SECURITY_ENV] === FLAG_ON)) return null;
+  return { deny: all.deny, ask: all.ask };
 }
+
+/** The user's rules; `closed` only when a managed settings file is present and bad (D-SEC-RULE-FILES-1). */
+export interface UserRules { deny: string[]; ask: string[]; closed?: true }
 
 /**
  * D-1470-SETTINGS-SKIP-1: each settings file on its own, as Claude Code reads them. A present file that does not parse
  * (or has the wrong shape) is skipped and named in `bad`; the rules of the files that parse still apply. `read`: at
- * least one present file parsed.
+ * least one present file parsed. `managedBad`: a bad one is a managed file (D-SEC-RULE-FILES-1).
  */
-function readAll(projectDir: string, agent: AgentId, env: NodeJS.ProcessEnv): { deny: string[]; ask: string[]; bad: string[]; read: boolean } {
+function readAll(projectDirs: readonly string[], agent: AgentId, env: NodeJS.ProcessEnv): { deny: string[]; ask: string[]; bad: string[]; read: boolean; managedBad: boolean } {
   const deny: string[] = [];
   const ask: string[] = [];
   const bad: string[] = [];
   let read = false;
-  for (const file of denyFiles(projectDir, agent, env)) {
-    const r = readOne(file);
-    if (r.kind === "bad") bad.push(file);
+  let managedBad = false;
+  for (const f of denyFiles(projectDirs, agent, env)) {
+    const r: FileDeny = f.bad === true ? { kind: "bad" } : readOne(f.file);
+    if (r.kind === "bad") {
+      bad.push(f.file);
+      if (f.managed) managedBad = true;
+    }
     if (r.kind === "ok") {
       read = true;
       deny.push(...r.deny);
       ask.push(...r.ask);
     }
   }
-  return { deny, ask, bad, read };
+  return { deny, ask, bad, read, managedBad };
 }
 
 /** D-1470-SETTINGS-SKIP-1, for ctx_doctor D10: the present settings files whose rules are skipped, and whether another file parsed. */
-export function skippedRuleFiles(projectDir: string, agent: AgentId, env: NodeJS.ProcessEnv): { bad: string[]; othersApply: boolean } {
-  const all = readAll(projectDir, agent, env);
+export function skippedRuleFiles(projectDir: string | readonly string[], agent: AgentId, env: NodeJS.ProcessEnv): { bad: string[]; othersApply: boolean } {
+  const all = readAll(typeof projectDir === "string" ? [projectDir] : projectDir, agent, env);
   return { bad: all.bad, othersApply: all.read };
 }
 
 // ---- glob matcher (no regex) ----
 
-type GlobTok = { t: "lit"; c: string } | { t: "any1" } | { t: "star" } | { t: "globstar" } | { t: "globstarDir" };
+type GlobTok = { t: "lit"; c: string } | { t: "any1" } | { t: "star" } | { t: "globstar" } | { t: "globstarDir" } | { t: "class"; neg: boolean; set: string };
+
+const CLASS_OPEN = "[";
+const CLASS_CLOSE = "]";
+const CLASS_NOT = "!^";
+const CLASS_RANGE = "-";
+const RANGE_SPAN = "-z".length; // the "-" and the last char of a range
+
+/**
+ * D-SEC-READ-MATCH-1 (L3): a gitignore character class at `i` (`[abc]`, `[a-z]`, `[!x]`, `[^x]`, `]` first is a
+ * literal), as the token and the offset past it; null when no `]` closes it (then the `[` is a literal).
+ */
+function classAt(glob: string, i: number): { tok: GlobTok; end: number } | null {
+  let j = i + CLASS_OPEN.length;
+  const neg = j < glob.length && CLASS_NOT.includes(glob[j]);
+  if (neg) j++;
+  const from = j;
+  if (glob[j] === CLASS_CLOSE) j++;
+  while (j < glob.length && glob[j] !== CLASS_CLOSE) j++;
+  if (j >= glob.length) return null;
+  return { tok: { t: "class", neg, set: glob.slice(from, j) }, end: j + CLASS_CLOSE.length };
+}
+
+function inClass(set: string, ch: string): boolean {
+  for (let k = 0; k < set.length; k++) {
+    if (k + RANGE_SPAN < set.length && set[k + 1] === CLASS_RANGE) {
+      if (ch >= set[k] && ch <= set[k + RANGE_SPAN]) return true;
+      k += RANGE_SPAN;
+    } else if (set[k] === ch) return true;
+  }
+  return false;
+}
 
 function tokenize(glob: string, path: boolean): GlobTok[] {
   const toks: GlobTok[] = [];
@@ -129,6 +234,10 @@ function tokenize(glob: string, path: boolean): GlobTok[] {
       toks.push({ t: dir ? "globstarDir" : "globstar" });
       i += dir ? "**/".length : "**".length;
       continue;
+    }
+    if (c === CLASS_OPEN && path) {
+      const cls = classAt(glob, i);
+      if (cls !== null) { toks.push(cls.tok); i = cls.end; continue; }
     }
     if (c === "*") {
       if (toks.length === 0 || toks[toks.length - 1].t !== "star") toks.push({ t: "star" });
@@ -161,6 +270,7 @@ function matchStarts(toks: GlobTok[], text: string, path: boolean, ends: Uint8Ar
       switch (tok.t) {
         case "lit": cur[j] = has && ch === tok.c ? next[j + 1] : 0; break;
         case "any1": cur[j] = has && !(path && ch === "/") ? next[j + 1] : 0; break;
+        case "class": cur[j] = has && ch !== "/" && inClass(tok.set, ch) !== tok.neg ? next[j + 1] : 0; break;
         case "star": cur[j] = next[j] || (has && !(path && ch === "/") ? cur[j + 1] : 0); break;
         case "globstar": cur[j] = next[j] || (has ? cur[j + 1] : 0); break;
         case "globstarDir":
@@ -186,8 +296,36 @@ function globMatch(glob: string, text: string, path: boolean): boolean {
   return matchStarts(toks, text, path, ends)[0] === 1;
 }
 
-function parsePattern(pattern: string): { tool: string; glob: string } | null {
+// D-SEC-READ-MATCH-1 (L1): a bare tool name (`Bash`, `Read`, `WebFetch`) matches every call of that tool, as `(*)`;
+// a path tool's bare name is `(**)`, every path.
+const PATH_TOOLS: readonly string[] = [READ_TOOL, "Edit", "Write"];
+const BARE_COMMAND_GLOB = "*";
+const BARE_PATH_GLOB = "**";
+
+function isBareName(pattern: string): boolean {
+  if (pattern === "") return false;
+  for (const ch of pattern) {
+    if (!((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || (ch >= "0" && ch <= "9") || ch === "_")) return false;
+  }
+  return true;
+}
+
+type ParsedRule = { tool: string; glob: string; lowHead?: string };
+// One parse per rule text: a long ctx_execute script checks every segment against the same few rules.
+const parsedRules = new Map<string, ParsedRule | null>();
+
+function parsePattern(pattern: string): ParsedRule | null {
+  let p = parsedRules.get(pattern);
+  if (p !== undefined) return p;
+  if (parsedRules.size >= MAX_PARSED_RULES) parsedRules.clear();
+  p = parseRule(pattern);
+  parsedRules.set(pattern, p);
+  return p;
+}
+
+function parseRule(pattern: string): ParsedRule | null {
   const open = pattern.indexOf("(");
+  if (open < 0) return isBareName(pattern) ? { tool: pattern, glob: PATH_TOOLS.includes(pattern) ? BARE_PATH_GLOB : BARE_COMMAND_GLOB } : null;
   if (open < 1 || !pattern.endsWith(")")) return null;
   const glob = pattern.slice(open + 1, pattern.length - ")".length);
   return glob === "" ? null : { tool: pattern.slice(0, open), glob };
@@ -277,19 +415,23 @@ function codeEnds(text: string, prefix: boolean): Uint8Array {
  * builds at run time (string concatenation, decoding) is not in the text. One matcher pass per rule (D-DENY-LINEAR-1);
  * a rule whose literal runs are not all in the text costs no pass.
  */
-export function codeTextHit(text: string, patterns: string[]): string | null {
-  const hit = codeTextHitIn(text, patterns);
+export function codeTextHit(text: string, patterns: string[], tool: string = BASH_TOOL): string | null {
+  // D-SEC-SHELL-1 (L6): PowerShell ignores letter case, so its rules are read on folded text.
+  const fold = tool === POWERSHELL_TOOL;
+  const t = fold ? text.toLowerCase() : text;
+  const hit = codeTextHitIn(t, patterns, tool, fold);
   if (hit !== null) return hit;
   // D-SEC-ARGV-1: only a rule with a space can need the argv reading, and only when its first word is in the code.
   const spaced = patterns.filter((pattern) => {
     const p = parsePattern(pattern);
-    if (p === null || p.tool !== BASH_TOOL) return false;
-    const space = p.glob.indexOf(" ");
-    return space > 0 && text.includes(p.glob.slice(0, space));
+    if (p === null || p.tool !== tool) return false;
+    const g = fold ? p.glob.toLowerCase() : p.glob;
+    const space = g.indexOf(" ");
+    return space > 0 && t.includes(g.slice(0, space));
   });
   if (spaced.length === 0) return null;
-  const joined = argvJoined(text);
-  return joined === text ? null : codeTextHitIn(joined, spaced);
+  const joined = argvJoined(t);
+  return joined === t ? null : codeTextHitIn(joined, spaced, tool, fold);
 }
 
 const QUOTES = "\"'`";
@@ -324,15 +466,17 @@ export function argvJoined(text: string): string {
   return from === 0 ? text : out + text.slice(from);
 }
 
-function codeTextHitIn(text: string, patterns: string[]): string | null {
+function codeTextHitIn(text: string, patterns: string[], tool: string, fold: boolean): string | null {
   let prefixEnds: Uint8Array | null = null;
   let exactEnds: Uint8Array | null = null;
   for (const pattern of patterns) {
     const p = parsePattern(pattern);
-    if (p === null || p.tool !== BASH_TOOL || !literalsPresent(p.glob, text)) continue;
-    const prefix = p.glob.endsWith(PREFIX_RULE);
+    if (p === null || p.tool !== tool) continue;
+    const glob = fold ? p.glob.toLowerCase() : p.glob;
+    if (!literalsPresent(glob, text)) continue;
+    const prefix = glob.endsWith(PREFIX_RULE);
     const ends = prefix ? (prefixEnds ??= codeEnds(text, true)) : (exactEnds ??= codeEnds(text, false));
-    const body = prefix ? p.glob.slice(0, p.glob.length - PREFIX_RULE.length) : p.glob;
+    const body = prefix ? glob.slice(0, glob.length - PREFIX_RULE.length) : glob;
     const starts = matchStarts(tokenize(body, false), text, false, ends);
     for (let j = 0; j <= text.length; j++) {
       if (starts[j] === 1 && (j === 0 || !isCodeWord(text[j - 1]))) return pattern;
@@ -341,25 +485,51 @@ function codeTextHitIn(text: string, patterns: string[]): string | null {
   return null;
 }
 
-const DRIVE_PREFIX = /^[A-Za-z]:(?=\/)/;
-
-function toSlash(p: string): string {
-  return sep === "/" ? p : p.split(sep).join("/");
-}
-
+const DRIVE_SEP = ":";
+const DRIVE = "c:"; // a drive prefix, for its length
+const DRIVE_SEGMENT = "/c"; // a drive written as a rule segment (`//c/...`), for its length
 const DIR_ALL = "/**";
 const ANY_DIR = "**/";
+
+function platformOf(s: DenySubject): NodeJS.Platform {
+  return s.platform ?? process.platform;
+}
+
+/** D-SEC-READ-MATCH-1 (M6): macOS and Windows file systems ignore letter case, so their Read rules do too. */
+export function foldsCase(platform: NodeJS.Platform): boolean {
+  return platform === "darwin" || platform === "win32";
+}
+
+function isLetter(ch: string | undefined): boolean {
+  return ch !== undefined && ((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z"));
+}
+
+/** `C:/x` -> `c:/x`: a drive letter in either case names one drive. */
+function lowerDrive(p: string): string {
+  return isLetter(p[0]) && p[1] === DRIVE_SEP && p[DRIVE.length] === "/" ? p[0].toLowerCase() + p.slice(1) : p;
+}
+
+/** A path or glob as the matcher reads it: "/" separators (also "\\" on Windows), drive letter in lower case, and the
+ *  whole text in lower case where the file system ignores case. */
+function normPath(p: string, platform: NodeJS.Platform): string {
+  const slashed = platform === "win32" || sep !== "/" ? p.split("\\").join("/") : p;
+  const d = lowerDrive(slashed);
+  return foldsCase(platform) ? d.toLowerCase() : d;
+}
+
+function basesOf(s: DenySubject): string[] {
+  const out = s.projectDirs !== undefined ? [...s.projectDirs] : [];
+  if (s.projectDir !== undefined && !out.includes(s.projectDir)) out.push(s.projectDir);
+  return out;
+}
 
 /**
  * D-SEC-READ-RULES-1: a `path` or `./path` Read rule as Claude Code reads it (docs "How path patterns match"): gitignore
  * under the current directory. A `path` rule with no slash (`.env`, `*.pem`) matches at any depth, and so does a
  * deny or ask `dir/**`; any other shape is anchored at the directory. A rule that matches a directory matches the files
- * under it, so the path and each of its parent directories are tried.
+ * under it, so the path and each of its parent directories are tried. `glob`, `target` and `bases` are normalized.
  */
-function relativeRuleHit(glob: string, absPath: string, projectDir: string | undefined): boolean {
-  if (projectDir === undefined) return false;
-  const rel = relative(projectDir, absPath);
-  if (rel === "" || rel === PARENT || rel.startsWith(PARENT + sep) || isAbsolute(rel)) return false;
+function relativeRuleHit(glob: string, target: string, bases: readonly string[]): boolean {
   const anchored = glob.startsWith(PROJECT_ANCHOR);
   let g = anchored ? glob.slice(PROJECT_ANCHOR.length) : glob;
   while (g.endsWith("/")) g = g.slice(0, g.length - 1);
@@ -367,31 +537,228 @@ function relativeRuleHit(glob: string, absPath: string, projectDir: string | und
   const slash = g.indexOf("/");
   const floating = !anchored && (slash === -1 || (g.endsWith(DIR_ALL) && slash === g.length - DIR_ALL.length));
   const full = floating && !g.startsWith(ANY_DIR) ? ANY_DIR + g : g;
-  let cand = toSlash(rel);
-  for (;;) {
-    if (globMatch(full, cand, true)) return true;
-    const up = cand.lastIndexOf("/");
-    if (up <= 0) return false;
-    cand = cand.slice(0, up);
+  for (const base of bases) {
+    const rel = relative(base, target);
+    if (rel === "" || rel === PARENT || rel.startsWith(PARENT + sep) || rel.startsWith(PARENT + "/") || isAbsolute(rel)) continue;
+    let cand = toSlash(rel);
+    for (;;) {
+      if (globMatch(full, cand, true)) return true;
+      const up = cand.lastIndexOf("/");
+      if (up <= 0) break;
+      cand = cand.slice(0, up);
+    }
   }
+  return false;
+}
+
+function toSlash(p: string): string {
+  return sep === "/" ? p : p.split(sep).join("/");
+}
+
+/** The user's Claude config dir ($CLAUDE_CONFIG_DIR, else <home>/.claude), or null with no home. */
+export function userRulesDir(env: NodeJS.ProcessEnv): string | null {
+  const cfg = env[CLAUDE_CONFIG_DIR_ENV];
+  if (cfg !== undefined && cfg !== "") return cfg;
+  const home = homeDirOf(env);
+  return home === null ? null : claudeDirOf(env, home);
 }
 
 // DECISIONS-r9 V17 anchors; any other pattern is matched against the absolute path as written (D-M3-E2-3), and a
 // `path` rule also as Claude Code reads it, relative to the current directory (D-SEC-READ-RULES-1).
-function matchPath(glob: string, absPath: string, projectDir: string | undefined): boolean {
-  if (glob.startsWith(PROJECT_ANCHOR)) return relativeRuleHit(glob, absPath, projectDir);
-  const target = toSlash(absPath);
-  // Windows: the glob may be written with backslashes (v1 deny-policy rows); the target is already slashed.
-  if (glob.startsWith(ABS_ANCHOR)) {
-    const g = toSlash(glob.slice(ABS_ANCHOR.length - "/".length));
+// D-SEC-READ-MATCH-1: `/path` is relative to the settings root (each project dir, and the user's config dir) and still
+// to the filesystem root; `//path` is the filesystem root only; on Windows `//c/x` is drive c:. Case folds on macOS and
+// Windows (M6).
+function matchPath(glob: string, absPath: string, subject: DenySubject): boolean {
+  const platform = platformOf(subject);
+  const g0 = normPath(glob, platform);
+  const target = normPath(absPath, platform);
+  const bases = basesOf(subject).map((b) => normPath(b, platform));
+  if (g0.startsWith(PROJECT_ANCHOR)) return relativeRuleHit(g0, target, bases);
+  if (g0.startsWith(ABS_ANCHOR)) {
+    let g = g0.slice(ABS_ANCHOR.length - "/".length);
+    // Windows: `//c/Users/x` is c:/Users/x (Claude Code's drive form).
+    if (platform === "win32" && isLetter(g[1]) && (g[DRIVE_SEGMENT.length] === "/" || g.length === DRIVE_SEGMENT.length)) g = g[1].toLowerCase() + DRIVE_SEP + g.slice(DRIVE_SEGMENT.length);
     // Windows: "//tmp/x" is drive-less; resolve() put the current drive in front of the target.
-    return globMatch(g, target, true) || globMatch(g, target.replace(DRIVE_PREFIX, ""), true);
+    const driveless = isLetter(target[0]) && target[1] === DRIVE_SEP ? target.slice(DRIVE.length) : target;
+    return globMatch(g, target, true) || globMatch(g, driveless, true);
   }
-  if (glob.startsWith(HOME_ANCHOR)) {
+  if (g0.startsWith(HOME_ANCHOR)) {
     const home = homeDirOf(process.env);
-    return home !== null && globMatch(toSlash(home) + glob.slice(HOME_ANCHOR.length - "/".length), target, true);
+    return home !== null && globMatch(normPath(home, platform) + g0.slice(HOME_ANCHOR.length - "/".length), target, true);
   }
-  return globMatch(toSlash(glob), target, true) || (!glob.startsWith("/") && relativeRuleHit(glob, absPath, projectDir));
+  if (globMatch(g0, target, true)) return true;
+  if (!g0.startsWith("/")) return !(isLetter(g0[0]) && g0[1] === DRIVE_SEP) && relativeRuleHit(g0, target, bases);
+  // `/path`: under each settings root.
+  const userDir = subject.userDir ?? userRulesDir(process.env);
+  const roots = userDir === null ? bases : [...bases, normPath(userDir, platform)];
+  return roots.some((r) => globMatch((r.endsWith("/") ? r.slice(0, r.length - 1) : r) + g0, target, true));
+}
+
+/**
+ * D-SEC-READ-MATCH-1 (S0): every name a Read of `abs` reaches the file by: the path as written, each link hop of its last
+ * part (a chain), and the real path (every link in every part followed; for a path that does not exist yet, the real
+ * path of its nearest existing parent plus the rest). A part that cannot be read ends the walk; nothing throws.
+ */
+export function resolvedForms(abs: string): string[] {
+  const real = realOrNearest(abs);
+  if (real === abs) return [abs]; // no part of the path is a link: the one name it has (the common case, one call)
+  const out = [abs];
+  let cur = abs;
+  for (let hop = 0; hop < MAX_LINK_HOPS; hop++) {
+    let link: string;
+    try {
+      if (lstatSync(cur, { throwIfNoEntry: false })?.isSymbolicLink() !== true) break;
+      link = readlinkSync(cur);
+    } catch {
+      break;
+    }
+    cur = resolve(dirname(cur), link);
+    if (out.includes(cur)) break;
+    out.push(cur);
+  }
+  if (real !== undefined && !out.includes(real)) out.push(real);
+  return out;
+}
+
+function realOrNearest(abs: string): string | undefined {
+  const rest: string[] = [];
+  for (let dir = abs; ; ) {
+    try {
+      const r = realpathSync.native(dir);
+      return rest.length === 0 ? r : join(r, ...rest);
+    } catch {
+      const up = dirname(dir);
+      if (up === dir) return undefined;
+      rest.unshift(basename(dir));
+      dir = up;
+    }
+  }
+}
+
+// The real path of a fixed dir (cwd, started folder, worktree) is asked on every Read check; only a found one is kept,
+// so a dir made later is still seen (the same rule as contain.ts realRoot).
+const realDirs = new Map<string, string>();
+function realDir(dir: string): string | undefined {
+  const hit = realDirs.get(dir);
+  if (hit !== undefined) return hit;
+  try {
+    const r = realpathSync.native(dir);
+    realDirs.set(dir, r);
+    return r;
+  } catch {
+    return undefined;
+  }
+}
+
+/** True when `rules` holds a rule for `tool` (the fast no before any file system call). */
+export function hasRuleFor(rules: readonly string[], tool: string): boolean {
+  return rules.some((r) => parsePattern(r)?.tool === tool);
+}
+
+/**
+ * D-SEC-READ-MATCH-1: the first Read rule that covers `abs` by any name it is read through (resolvedForms), with the
+ * relative rules read from each project dir and its real path. One shared check for the hook and the tools; null when
+ * no rule covers it. Costs no file system call when `rules` holds no Read rule.
+ */
+export function readRuleHit(abs: string, rules: readonly string[], subject: Omit<DenySubject, "tool">): string | null {
+  if (!hasRuleFor(rules, READ_TOOL)) return null;
+  const s = readSubject(subject);
+  for (const p of resolvedForms(abs)) {
+    const hit = matchesAnyDenyPattern(p, rules as string[], s);
+    if (hit !== null) return hit;
+  }
+  return null;
+}
+
+/** The Read subject readRuleHit matches with: each project dir and its real path. */
+function readSubject(subject: Omit<DenySubject, "tool">): DenySubject {
+  const bases = basesOf({ tool: READ_TOOL, ...subject });
+  for (const b of [...bases]) {
+    const r = realDir(b);
+    if (r !== undefined && !bases.includes(r)) bases.push(r);
+  }
+  return { ...subject, tool: READ_TOOL, projectDirs: bases };
+}
+
+/**
+ * D-SEC-SEARCH-LINK-1: readRuleHit for the paths a store holds text of (ctx_search and ctx_resume leave covered sources
+ * out), one scan over many paths; null when `rules` hold no Read rule. The names are the ones readRuleHit reads, at less
+ * cost per path: the subject (each project dir once, and its real path) is made once per dir list, a plain file is one
+ * lstat with its folder's real path read once per scan, and a link or a missing path gets resolvedForms. A missing path may
+ * sit under a link whose target was removed since the text was stored (alias.txt -> .env, then .env removed), and
+ * resolvedForms reads a dangling link by its own name only: readlink still names that target, so the nearest such link
+ * below `stopAt` is followed and the path under its target is checked the same way.
+ */
+export function storedRuleScan(rules: readonly string[]): ((abs: string, projectDirs: readonly string[], stopAt: string) => string | null) | null {
+  if (!hasRuleFor(rules, READ_TOOL)) return null;
+  const subjects = new Map<string, DenySubject>();
+  const dirReals = new Map<string, string | null>();
+  return (abs, projectDirs, stopAt) => {
+    const key = projectDirs.join("\n");
+    let s = subjects.get(key);
+    if (s === undefined) {
+      s = readSubject({ projectDirs: [...new Set(projectDirs)] });
+      subjects.set(key, s);
+    }
+    const paths = [abs];
+    for (let i = 0; i < paths.length && i < MAX_LINK_HOPS; i++) {
+      const p = paths[i] as string;
+      const st = lstatOrUndefined(p);
+      const link = st?.isSymbolicLink() === true;
+      const forms = st !== undefined && !link ? plainForms(p, dirReals) : resolvedForms(p);
+      for (const f of forms) {
+        const hit = matchesAnyDenyPattern(f, rules as string[], s);
+        if (hit !== null) return hit;
+      }
+      const next = st === undefined ? danglingTarget(p, stopAt) : link && forms.length === 1 ? linkTarget(p) : undefined;
+      if (next !== undefined && !paths.includes(next)) paths.push(next);
+    }
+    return null;
+  };
+}
+
+function lstatOrUndefined(p: string): import("node:fs").Stats | undefined {
+  try {
+    return lstatSync(p, { throwIfNoEntry: false });
+  } catch {
+    return undefined;
+  }
+}
+
+/** A path that is no link: as written, and under its folder's real path (a linked folder above it). */
+function plainForms(p: string, dirReals: Map<string, string | null>): string[] {
+  const dir = dirname(p);
+  let real = dirReals.get(dir);
+  if (real === undefined) {
+    try {
+      real = realpathSync.native(dir);
+    } catch {
+      real = null;
+    }
+    dirReals.set(dir, real);
+  }
+  const full = real === null ? p : join(real, basename(p));
+  return full === p ? [p] : [p, full];
+}
+
+/** The path under the target of the nearest link on a missing path, up to the first part that exists or `stopAt`. */
+function danglingTarget(p: string, stopAt: string): string | undefined {
+  for (let at = p; at !== stopAt && dirname(at) !== at; at = dirname(at)) {
+    const st = lstatOrUndefined(at);
+    if (st === undefined) continue;
+    if (!st.isSymbolicLink()) return undefined; // a part that exists: the rest is a plain missing path
+    const target = linkTarget(at);
+    return target === undefined ? undefined : join(target, relative(at, p));
+  }
+  return undefined;
+}
+
+function linkTarget(link: string): string | undefined {
+  try {
+    return resolve(dirname(link), readlinkSync(link));
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -401,11 +768,54 @@ function matchPath(glob: string, absPath: string, projectDir: string | undefined
  * Read: `text` is the resolved absolute path; V17 anchors `//`, `~/`, `./` apply (D-M3-E2-4).
  */
 export function matchesAnyDenyPattern(text: string, patterns: string[], subject: DenySubject = BASH_SUBJECT): string | null {
+  const read = subject.tool === READ_TOOL;
+  // D-SEC-SHELL-1 (M2): macOS and Windows find a command by any letter case, so a command rule's first word folds there.
+  const foldHead = !read && foldsCase(platformOf(subject));
+  const t = foldHead ? lowerHead(text) : text;
   for (const pattern of patterns) {
     const p = parsePattern(pattern);
     if (p === null || p.tool !== subject.tool) continue;
-    const hit = subject.tool === READ_TOOL ? matchPath(p.glob, text, subject.projectDir) : matchCommand(p.glob, text);
+    const hit = read ? matchPath(p.glob, text, subject) : matchCommand(foldHead ? (p.lowHead ??= lowerHead(p.glob)) : p.glob, t);
     if (hit) return pattern;
   }
   return null;
+}
+
+const WEBFETCH_TOOL = "WebFetch";
+const DOMAIN_PREFIX = "domain:";
+const SUBDOMAIN_MARK = "*.";
+
+/**
+ * D-SEC-WEBFETCH-1 (H4): the first `WebFetch(...)` rule of `patterns` that covers `url`, or null. `domain:host` is the host
+ * and every subdomain (`domain:*.host` too), any letter case; any other glob is matched against the URL as written; the
+ * bare name is every fetch. A URL that does not parse meets the globs only.
+ */
+export function webFetchRuleHit(url: string, patterns: readonly string[]): string | null {
+  let host: string | null = null;
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    host = null;
+  }
+  for (const pattern of patterns) {
+    const p = parsePattern(pattern);
+    if (p === null || p.tool !== WEBFETCH_TOOL) continue;
+    if (p.glob.startsWith(DOMAIN_PREFIX)) {
+      let want = p.glob.slice(DOMAIN_PREFIX.length).toLowerCase();
+      if (want.startsWith(SUBDOMAIN_MARK)) want = want.slice(SUBDOMAIN_MARK.length);
+      if (host !== null && want !== "" && (host === want || host.endsWith("." + want))) return pattern;
+      continue;
+    }
+    if (matchCommand(p.glob, url)) return pattern;
+  }
+  return null;
+}
+
+/** The text with its first word (up to the first whitespace) in lower case. */
+function lowerHead(text: string): string {
+  let k = 0;
+  while (k < text.length && !WHITESPACE.includes(text[k])) k++;
+  const head = text.slice(0, k);
+  const low = head.toLowerCase();
+  return low === head ? text : low + text.slice(k);
 }

@@ -38,6 +38,12 @@ const bytes = (s: string): number => Buffer.byteLength(s, "utf8");
 
 /** The digest of `text` within `budget` bytes, or null when no shape or no rare unit the query names. */
 export function shapeDigest(text: string, query: string, budget: number): string | null {
+  const parts = shapeParts(text, query, budget);
+  return parts === null ? null : parts.header + parts.units;
+}
+
+/** The digest in its two parts: the count line with its newline ("" when it does not fit), and the rare units. */
+export function shapeParts(text: string, query: string, budget: number): { header: string; units: string } | null {
   const shape = jsonShape(text, query) ?? jsonExtremes(text, query) ?? lineShape(text);
   if (shape === null || query.trim() === "") return null;
   const scores = shape.direct === true ? shape.units.map(() => 1) : rankTexts(shape.units.map((u) => u.rank), query, "any");
@@ -53,9 +59,8 @@ export function shapeDigest(text: string, query: string, budget: number): string
   }
   if (picked.length === 0) return null;
   picked.sort((a, b) => a.pos - b.pos);
-  const body = picked.map((p) => p.text);
-  if (used + bytes(SEP) + bytes(shape.header) <= budget) body.unshift(shape.header);
-  return body.join(SEP);
+  const header = used + bytes(SEP) + bytes(shape.header) <= budget ? shape.header + SEP : "";
+  return { header, units: picked.map((p) => p.text).join(SEP) };
 }
 
 // ---------- JSON ----------
