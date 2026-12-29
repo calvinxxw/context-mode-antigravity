@@ -20291,7 +20291,7 @@ var DECISION_ANSWERS_KEY = "answers";
 var DECISION_OPTION_KEY = "option";
 var DECISION_LABEL_JOIN = " | ";
 var RELEASE_REPO_URL = "https://github.com/mksglu/context-mode.git";
-var BUNDLE_SHA = true ? "7477d88f8c48c28bf9e672254bc431e60c1d8717" : void 0;
+var BUNDLE_SHA = true ? "adf7c3c05771dd3495974d67cac8937b008d6905" : void 0;
 var DOCTOR_CHECK_ORDER = Object.freeze(["D1", "D2", "D3", "D4", "D5", "D5b", "D6", "D7", "D8", "D9", "D10", "D11"]);
 var DOCTOR_LABEL = Object.freeze({
   D1: "version",
@@ -27584,6 +27584,91 @@ function clipLine(row5, s, e, hit, budget) {
 }
 
 // src/core/store/words.ts
+var STOPWORDS = /* @__PURE__ */ new Set([
+  "a",
+  "an",
+  "the",
+  "and",
+  "or",
+  "of",
+  "to",
+  "in",
+  "on",
+  "at",
+  "by",
+  "is",
+  "be",
+  "it",
+  "as",
+  "do",
+  "i",
+  "for",
+  "are",
+  "but",
+  "not",
+  "you",
+  "all",
+  "can",
+  "had",
+  "her",
+  "was",
+  "one",
+  "our",
+  "out",
+  "has",
+  "his",
+  "how",
+  "its",
+  "may",
+  "who",
+  "did",
+  "get",
+  "got",
+  "let",
+  "she",
+  "too",
+  "will",
+  "with",
+  "this",
+  "that",
+  "from",
+  "they",
+  "been",
+  "have",
+  "some",
+  "them",
+  "than",
+  "each",
+  "into",
+  "your",
+  "could",
+  "would",
+  "about",
+  "which",
+  "their",
+  "there",
+  "other",
+  "should",
+  "also",
+  "very",
+  "when",
+  "what",
+  "then",
+  "these",
+  "those",
+  "being",
+  "does",
+  "both",
+  "while",
+  "where",
+  "here",
+  "were",
+  "much",
+  "any",
+  "my",
+  "me",
+  "we"
+]);
 var WORD_RANGES = Object.freeze([
   170,
   170,
@@ -29405,91 +29490,6 @@ function toMatchAny(q) {
   const terms = new Set(toMatch(q).split(" ").filter((t) => t !== ""));
   return [...terms].join(" OR ");
 }
-var STOPWORDS = /* @__PURE__ */ new Set([
-  "a",
-  "an",
-  "the",
-  "and",
-  "or",
-  "of",
-  "to",
-  "in",
-  "on",
-  "at",
-  "by",
-  "is",
-  "be",
-  "it",
-  "as",
-  "do",
-  "i",
-  "for",
-  "are",
-  "but",
-  "not",
-  "you",
-  "all",
-  "can",
-  "had",
-  "her",
-  "was",
-  "one",
-  "our",
-  "out",
-  "has",
-  "his",
-  "how",
-  "its",
-  "may",
-  "who",
-  "did",
-  "get",
-  "got",
-  "let",
-  "she",
-  "too",
-  "will",
-  "with",
-  "this",
-  "that",
-  "from",
-  "they",
-  "been",
-  "have",
-  "some",
-  "them",
-  "than",
-  "each",
-  "into",
-  "your",
-  "could",
-  "would",
-  "about",
-  "which",
-  "their",
-  "there",
-  "other",
-  "should",
-  "also",
-  "very",
-  "when",
-  "what",
-  "then",
-  "these",
-  "those",
-  "being",
-  "does",
-  "both",
-  "while",
-  "where",
-  "here",
-  "were",
-  "much",
-  "any",
-  "my",
-  "me",
-  "we"
-]);
 function searchTerms(q) {
   const all = [...new Set(toMatch(q).split(" ").filter((t) => t !== ""))];
   const kept = all.filter((t) => !STOPWORDS.has(t.slice(1, -2).toLowerCase()));
@@ -31813,8 +31813,13 @@ function appendDetached(project, sessionId, row5) {
 }
 
 // src/core/hooks/handle-query.ts
+function rankWords(prompt) {
+  const out = /* @__PURE__ */ new Set();
+  for (const w of wordTokens(prompt.toLowerCase())) if ([...w].length > 1 && !STOPWORDS.has(w)) out.add(w);
+  return out;
+}
 function askedWords(intent, prompt, text) {
-  const want = new Set(wordTokens(prompt.toLowerCase()));
+  const want = rankWords(prompt);
   for (const w of wordTokens(intent.toLowerCase())) want.delete(w);
   if (want.size === 0) return "";
   const counts = /* @__PURE__ */ new Map();
@@ -32470,6 +32475,7 @@ async function postReplace(ev, row5, project, env, tool, result, text, persisted
     tool.input.file_path,
     tool.input.pattern,
     tool.input.url,
+    tool.input.query,
     ...READ_PATH_KEYS.map((k) => tool.input[k]),
     tool.input.i,
     tool.name
